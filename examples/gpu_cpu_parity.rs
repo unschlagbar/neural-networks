@@ -14,7 +14,7 @@ fn main() {
     use neural_networks::{segment, tokenizer_utf8::Utf8Tokenizer};
 
     let mut args = std::env::args().skip(1);
-    let path = args.next().unwrap_or_else(|| "models/s4.v2".into());
+    let path = args.next().unwrap_or_else(|| "models/s4".into());
     let file = args.next().unwrap_or_else(|| "src/checkpoint.rs".into());
     let budget: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(1500);
 

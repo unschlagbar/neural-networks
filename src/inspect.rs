@@ -51,6 +51,7 @@ fn print_v2(path: &str) -> std::io::Result<()> {
         layout,
         step,
         seen,
+        progress,
     } = r.header.clone();
     let tensors = r.remaining();
     let mut params = 0usize;
@@ -67,6 +68,12 @@ fn print_v2(path: &str) -> std::io::Result<()> {
     println!("{tensors} tensors, {params} parameters");
     println!("\ntrained on:");
     print!("{}", seen.report());
+    if !progress.entries.is_empty() {
+        println!("\nprogress:");
+        for (name, v) in &progress.entries {
+            println!("  {name} = {v}");
+        }
+    }
     for (name, blocks) in [
         ("encoder", &layout.encoder),
         ("backbone", &layout.backbone),

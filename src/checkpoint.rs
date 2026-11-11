@@ -151,6 +151,119 @@ pub struct Header {
     pub layout: Layout,
     pub step: u64,
     pub seen: Seen,
+    pub progress: Progress,
+}
+
+/// One value of the header's progress list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    U64(u64),
+    Str(String),
+}
+
+impl Value {
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::U64(v) => Some(*v),
+            Value::Str(_) => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        self.as_u64().and_then(|v| usize::try_from(v).ok())
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            Value::U64(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Value::U64(v) => write!(f, "{v}"),
+            Value::Str(s) => write!(f, "{s:?}"),
+        }
+    }
+}
+
+/// A training run's position in its data, stored in [`Progress`] as the fields
+/// `<NAME>.<field>`.
+pub trait Cursor: Sized {
+    const NAME: &'static str;
+    fn fields(&self) -> Vec<(&'static str, Value)>;
+    /// `None` if a field is missing or has the wrong type.
+    fn from_fields(get: &dyn Fn(&str) -> Option<Value>) -> Option<Self>;
+}
+
+/// Where the training runs stand in their data, so an interrupted run resumes
+/// there: named values, each run kind under its own [`Cursor::NAME`] prefix.
+/// Entries this build does not know are carried through a load and save.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub entries: Vec<(String, Value)>,
+}
+
+impl Progress {
+    pub fn get<C: Cursor>(&self) -> Option<C> {
+        C::from_fields(&|field| {
+            let name = format!("{}.{field}", C::NAME);
+            self.entries.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())
+        })
+    }
+
+    pub fn set<C: Cursor>(&mut self, c: &C) {
+        self.clear::<C>();
+        for (field, v) in c.fields() {
+            self.entries.push((format!("{}.{field}", C::NAME), v));
+        }
+    }
+
+    pub fn clear<C: Cursor>(&mut self) {
+        let prefix = format!("{}.", C::NAME);
+        self.entries.retain(|(n, _)| !n.starts_with(&prefix));
+    }
+
+    fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        put_u64(w, self.entries.len() as u64)?;
+        for (name, v) in &self.entries {
+            put_str(w, name)?;
+            match v {
+                Value::U64(x) => {
+                    w.write_all(&[0])?;
+                    put_u64(w, *x)?;
+                }
+                Value::Str(x) => {
+                    w.write_all(&[1])?;
+                    put_str(w, x)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut impl Read) -> io::Result<Self> {
+        let n = get_usize(r)?;
+        if n > 1 << 12 {
+            return Err(invalid(format!("{n} progress entries")));
+        }
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            let name = get_str(r)?;
+            let mut tag = [0; 1];
+            r.read_exact(&mut tag)?;
+            let v = match tag[0] {
+                0 => Value::U64(get_u64(r)?),
+                1 => Value::Str(get_str(r)?),
+                t => return Err(invalid(format!("progress entry '{name}': value type {t}"))),
+            };
+            entries.push((name, v));
+        }
+        Ok(Self { entries })
+    }
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -181,6 +294,22 @@ fn get_usize(r: &mut impl Read) -> io::Result<usize> {
     usize::try_from(get_u64(r)?).map_err(|_| invalid("size does not fit in usize".into()))
 }
 
+/// Length-prefixed UTF-8.
+fn put_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+    put_u64(w, s.len() as u64)?;
+    w.write_all(s.as_bytes())
+}
+
+fn get_str(r: &mut impl Read) -> io::Result<String> {
+    let n = get_usize(r)?;
+    if n > 1 << 16 {
+        return Err(invalid(format!("string of {n} bytes in the header")));
+    }
+    let mut b = vec![0; n];
+    r.read_exact(&mut b)?;
+    String::from_utf8(b).map_err(|_| invalid("header string is not UTF-8".into()))
+}
+
 impl Header {
     fn write(&self, w: &mut impl Write, tensors: usize) -> io::Result<()> {
         let c = &self.cfg;
@@ -204,6 +333,7 @@ impl Header {
         ] {
             put_u64(w, v)?;
         }
+        self.progress.write(w)?;
         put_u64(w, tensors as u64)
     }
 
@@ -252,6 +382,7 @@ impl Header {
             sft_resp_chars: get_u64(r)?,
             sft_resp_words: get_u64(r)?,
         };
+        let progress = Progress::read(r)?;
         let tensors = get_usize(r)?;
         Ok((
             Self {
@@ -259,6 +390,7 @@ impl Header {
                 layout,
                 step,
                 seen,
+                progress,
             },
             tensors,
         ))
@@ -608,6 +740,13 @@ mod tests {
             layout,
             step: 77,
             seen,
+            progress: Progress {
+                entries: vec![
+                    ("pretrain.corpus".into(), Value::Str("/data/my corpus".into())),
+                    ("pretrain.done".into(), Value::U64(9_478)),
+                    ("sft.seed".into(), Value::U64(0xDEAD_BEEF_1234_5678)),
+                ],
+            },
         };
         let a: Vec<f32> = (0..CHUNK + 5).map(|i| (i as f32).sin()).collect();
         let b = vec![-0.0, f32::from_bits(0x7fc0_1234), f32::MIN_POSITIVE / 2.0];
@@ -663,6 +802,7 @@ mod tests {
             layout: Layout::standard(&cfg()),
             step: 0,
             seen: Seen::default(),
+            progress: Progress::default(),
         };
         let mut w = Writer::create(path, &header, 2).unwrap();
         w.tensor(&[2, 3], &[0.0; 6]).unwrap();

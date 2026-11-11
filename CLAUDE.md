@@ -9,7 +9,10 @@ cargo build [--release]            # release: fat LTO, single codegen unit
 cargo run [--release] [--features cuda]
 cargo check --features cuda --examples --tests
 cargo test --release --features cuda --lib -- <module>::   # narrow filter, never the whole suite
+cargo run --release --no-default-features --example infer_bench -- models/s4   # CPU inference timing, no CUDA
 ```
+
+Reductions and multiply-adds in CPU hot loops use `f32::algebraic_*` (or `tensor::{dot, sum, sum_sq}`), so LLVM can vectorize and fuse them into FMAs.
 
 The binary reads one line from stdin to select its mode:
 
@@ -47,7 +50,7 @@ verbose than it is. A section heading is one plain comment line.
 
 ### Checkpoints (`src/checkpoint.rs`)
 
-Format v2: a header (`ModelCfg` widths, a `Layout` with every block's `BlockKind` as a one-byte tag, step, `Seen`), then every parameter tensor in `param_slots` order as rank + dims + raw f32, in the GPU layouts (fused projections, the mLSTM's 1/√dqk folded into `wk`/`bk`). A new cell type is a new tag. The GPU model reads/writes it from the device; `infer` and `cpu::hierarchical` convert on load and save. `examples/gpu_cpu_parity.rs` checks CPU against GPU loss on a real checkpoint. Every hierarchical mode reads `models/<name>.v2`.
+Format v2: a header (`ModelCfg` widths, a `Layout` with every block's `BlockKind` as a one-byte tag, step, `Seen`, then `Progress`: a count of named u64/string values, each run kind's resume cursor under its own `Cursor::NAME` prefix, `pretrain.*` and `sft.*`; unknown names are carried through), then every parameter tensor in `param_slots` order as rank + dims + raw f32, in the GPU layouts (fused projections, the mLSTM's 1/√dqk folded into `wk`/`bk`). A new cell type is a new tag. The GPU model reads/writes it from the device; `infer` and `cpu::hierarchical` convert on load and save. `examples/gpu_cpu_parity.rs` checks CPU against GPU loss on a real checkpoint. Every hierarchical mode reads `models/<name>`.
 
 ### Hierarchical model (`src/cpu/`, `src/gpu/`, `src/infer.rs`)
 
@@ -99,4 +102,4 @@ A mixture (`mixes/*.toml`, hand-parsed TOML subset, schema in `datamix/mixture.s
 
 ### Dataset (`src/batches.rs`, `src/parquet.rs`)
 
-`ChunkedWordDataSet` streams `TRAIN_DATA` in `CHUNK_BYTES` chunks from a text file (`<|endoftext|>` separators) or parquet (`text` column, `ALLOWED_LANGUAGES` filtered on `language`; dependency-free reader for flat BYTE_ARRAY columns, PLAIN/dictionary, UNCOMPRESSED/SNAPPY). A chunk's documents are packed into one stream, each closed by `<END>`, and cut into `WORDS_PER_SEQ`-word windows overlapping by one word. With `CARRY_WINDOW_STATE` the GPU pretrainer carries the backbone state across windows (truncated BPTT). `WordBatch::doc_starts` → `set_doc_starts`: every backbone cell restarts at a document border in place (sLSTM exactly; mLSTM by overwriting the border row's forget logit with `DOC_RESET_FGATE = -100`), and the document's first word and the closing `<END>` carry no loss. SFT stays unpacked and stateless. Packing makes window boundaries depend on `CHUNK_BYTES`; the `.pretrainprog` resume sidecar checks the window count.
+`ChunkedWordDataSet` streams `TRAIN_DATA` in `CHUNK_BYTES` chunks from a text file (`<|endoftext|>` separators) or parquet (`text` column, `ALLOWED_LANGUAGES` filtered on `language`; dependency-free reader for flat BYTE_ARRAY columns, PLAIN/dictionary, UNCOMPRESSED/SNAPPY). A chunk's documents are packed into one stream, each closed by `<END>`, and cut into `WORDS_PER_SEQ`-word windows overlapping by one word. With `CARRY_WINDOW_STATE` the GPU pretrainer carries the backbone state across windows (truncated BPTT). `WordBatch::doc_starts` → `set_doc_starts`: every backbone cell restarts at a document border in place (sLSTM exactly; mLSTM by overwriting the border row's forget logit with `DOC_RESET_FGATE = -100`), and the document's first word and the closing `<END>` carry no loss. SFT stays unpacked and stateless. Packing makes window boundaries depend on `CHUNK_BYTES`; the `pretrain.*` cursor in the checkpoint header checks the window count.

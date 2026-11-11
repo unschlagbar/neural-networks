@@ -16,9 +16,9 @@ use crate::gpu::Gpu;
 use crate::gpu::audio_train::{AudioPretrain, SftAudio};
 use crate::gpu::hierarchical::{Hierarchical, ModelCfg};
 use crate::cpu::optim::AdamCfg;
-use crate::pretrain_progress;
+use crate::pretrain_progress::{self, PretrainProgress};
 use crate::sft;
-use crate::sft_progress;
+use crate::sft_progress::{self, SftProgress};
 use crate::tokenizer_utf8::Utf8Tokenizer;
 use crate::training::TrainingState;
 
@@ -77,13 +77,8 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         );
     }
 
-    let corpus_root = match pretrain_progress::load(model_path) {
-        Some(p) => {
-            println!("Found a progress file — continuing on '{}'.", p.corpus);
-            p.corpus
-        }
-        None => pretrain_progress::ask_corpus(TRAIN_DATA),
-    };
+    let cursor = model.progress.get::<PretrainProgress>();
+    let corpus_root = pretrain_progress::choose_corpus(cursor.as_ref(), EPOCHS, TRAIN_DATA);
     let corpus = match pretrain_progress::Corpus::open(&corpus_root) {
         Ok(c) => c,
         Err(e) => {
@@ -124,7 +119,7 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
 
     model.set_stateful(CARRY_WINDOW_STATE);
 
-    let start = pretrain_progress::resume_or_fresh(model_path, &corpus, model.step_count, EPOCHS);
+    let start = pretrain_progress::resume_or_fresh(cursor.as_ref(), &corpus, EPOCHS);
     let mut progress = start.progress;
     let start_epoch = progress.epoch;
     let start_file = start.file;
@@ -262,6 +257,7 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                         if let Some(a) = audio.as_mut() {
                             a.save(&gpu);
                         }
+                        model.progress.set(&progress);
                         match model.save(&gpu, state.save_path()) {
                             Ok(()) => {
                                 state.flush_log();
@@ -270,12 +266,6 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                                     println!("  bpb {bpb:.3} | word loss {word:.3}");
                                 }
                                 println!("  trained on: {}", model.seen.save_line());
-                                progress.step = state.step;
-                                if let Err(e) =
-                                    pretrain_progress::save(state.save_path(), &progress)
-                                {
-                                    eprintln!("progress save failed: {e}");
-                                }
                             }
                             Err(e) => eprintln!("save failed: {e}"),
                         }
@@ -287,10 +277,6 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
             progress.file = corpus.name_of(file_index + 1);
             progress.done = 0;
             progress.windows = 0;
-            progress.step = state.step;
-            if let Err(e) = pretrain_progress::save(state.save_path(), &progress) {
-                eprintln!("progress save failed: {e}");
-            }
         } // files
 
         println!("Epoch {epoch} took {:.1?}", epoch_start.elapsed());
@@ -298,15 +284,12 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         progress.files_done = 0;
         progress.file = corpus.name_of(0);
         progress.done = 0;
-        progress.step = state.step;
-        if let Err(e) = pretrain_progress::save(state.save_path(), &progress) {
-            eprintln!("progress save failed: {e}");
-        }
     }
 
     if let Some(a) = audio.as_mut() {
         a.save(&gpu);
     }
+    model.progress.set(&progress);
     match model.save(&gpu, state.save_path()) {
         Ok(()) => {
             state.flush_log();
@@ -319,9 +302,9 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         Err(e) => eprintln!("final save failed: {e}"),
     }
     println!(
-        "Run complete — '{}' says the corpus is finished; delete it or point the \
-         next run at another corpus.",
-        pretrain_progress::progress_path(state.save_path()).display()
+        "Run complete — the checkpoint records '{}' as finished; point the next run \
+         at another corpus.",
+        corpus.root
     );
 }
 
@@ -488,8 +471,12 @@ pub fn train_sft_gpu(model_path: &str) {
 
     let mut opt = AdamCfg::new(SFT_LR, crate::config::BACKBONE_WEIGHT_DECAY);
 
-    let mut progress =
-        sft_progress::resume_or_fresh(model_path, examples.len(), model.step_count, SFT_EPOCHS);
+    let mut progress = sft_progress::resume_or_fresh(
+        model.progress.get::<SftProgress>().as_ref(),
+        examples.len(),
+        model.step_count,
+        SFT_EPOCHS,
+    );
     state.schedule = crate::training::LrSchedule::sft(progress.origin);
     let start_epoch = progress.epoch;
     let start_done = progress.done;
@@ -563,13 +550,10 @@ pub fn train_sft_gpu(model_path: &str) {
                 if let Some(a) = audio.as_mut() {
                     a.save(&gpu);
                 }
+                model.progress.set(&progress);
                 match model.save(&gpu, model_path) {
                     Ok(()) => {
                         state.flush_log();
-                        progress.step = state.step;
-                        if let Err(e) = sft_progress::save(model_path, &progress) {
-                            eprintln!("progress save failed: {e}");
-                        }
                         println!("saved -> {model_path}");
                         println!("  trained on: {}", model.seen.save_line());
                     }
@@ -581,16 +565,13 @@ pub fn train_sft_gpu(model_path: &str) {
         if let Some(a) = audio.as_mut() {
             a.save(&gpu);
         }
+        progress.epoch = epoch + 1;
+        progress.done = 0;
+        model.progress.set(&progress);
         if let Err(e) = model.save(&gpu, model_path) {
             eprintln!("epoch save failed: {e}");
         } else {
             state.flush_log();
-            progress.epoch = epoch + 1;
-            progress.done = 0;
-            progress.step = state.step;
-            if let Err(e) = sft_progress::save(model_path, &progress) {
-                eprintln!("progress save failed: {e}");
-            }
             println!("  trained on: {}", model.seen.save_line());
         }
     }
@@ -598,10 +579,11 @@ pub fn train_sft_gpu(model_path: &str) {
     if let Some(a) = audio.as_mut() {
         a.save(&gpu);
     }
+    // Every epoch done: the next run starts a new fine-tune.
+    model.progress.clear::<SftProgress>();
     match model.save(&gpu, model_path) {
         Ok(()) => {
             state.flush_log();
-            sft_progress::clear(model_path);
             println!("final SFT save -> {model_path}");
             println!("  trained on: {}", model.seen.save_line());
         }

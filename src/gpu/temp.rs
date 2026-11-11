@@ -19,8 +19,8 @@ pub fn widest_small(rows: usize, heads: usize) -> usize {
 }
 
 /// How many chunk-state slots: `dcst` and `dnst`, live together inside one
-/// `mlstm_fused_bw` and nowhere else.
-pub const CHUNK_SLOTS: usize = 2;
+/// `mlstm_fused_bw`, and the chunk states `cst` of a cell that rebuilds them.
+pub const CHUNK_SLOTS: usize = 3;
 
 /// Elements the chunk-state gradients need for one call.
 pub fn widest_chunk(

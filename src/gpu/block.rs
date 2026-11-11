@@ -161,6 +161,9 @@ pub trait Cell {
         cache: &TrainingCache,
     );
     fn zero_grad(&mut self, gpu: &Gpu);
+    /// Leave out of the frame what backward can rebuild cheaply. Set for an
+    /// offloaded block, where every frame byte is PCIe time.
+    fn set_recompute(&mut self, _on: bool) {}
     /// Every parameter with its gradient and AdamW moments, in a fixed order.
     /// A model binds these into its [`ParamArena`](super::arena::ParamArena).
     fn param_slots(&mut self) -> Vec<ParamSlot<'_>>;
@@ -575,6 +578,7 @@ impl<C: Cell> Block<C> {
     /// on the device with `None`.
     pub fn set_offload(&mut self, off: Option<SharedOffload>) {
         self.recompute_ffn = off.is_some();
+        self.cell.set_recompute(off.is_some());
         self.frames = match off {
             Some(o) => FrameStack::Offload(o),
             None => FrameStack::default(),
@@ -1205,47 +1209,69 @@ mod tests {
         }
     }
 
-    /// A **chunked** sLSTM sweep, bit-exact under offload: several frames on the stack
-    /// at once, unwound in reverse.
-    #[test]
-    fn slstm_chunked_offload_matches_resident_exactly() {
-        let Some(gpu) = super::super::test_gpu() else {
-            return;
-        };
-        let tc = test_cache(&gpu);
-        let (h, u, b, t) = (8, 12, 1, 6);
-        let cpu = CpuSLstmBlock::new_slstm(h, u);
-        let mut resident = Block::<SLstm>::from_cpu(&gpu, &cpu);
-        let mut parked = Block::<SLstm>::from_cpu(&gpu, &cpu);
-        parked.set_offload(Some(Offload::shared(&gpu, 0)));
+    /// A **chunked** sweep, bit-exact under offload: several frames on the stack at
+    /// once, unwound in reverse, with the recurrent state carried across chunks.
+    fn chunked_offload_matches_resident<C: Cell>(gpu: &Gpu, build: impl Fn() -> Block<C>, name: &str) {
+        let tc = test_cache(gpu);
+        let (h, b, t) = (8, 1, 6);
+        let mut resident = build();
+        let mut parked = build();
+        parked.set_offload(Some(Offload::shared(gpu, 0)));
 
         // Three chunks of one sequence: carry on, all forwards, then all backwards.
         let xs: Vec<Tensor> = (0..3).map(|_| Tensor::random(&[b, t, h], 0.5)).collect();
         let gs: Vec<Tensor> = (0..3).map(|_| Tensor::random(&[b, t, h], 1.0)).collect();
 
-        let run = |dev: &mut Block<SLstm>| {
+        let run = |dev: &mut Block<C>| {
             dev.set_carry(false);
-            dev.reset_state(&gpu);
+            dev.reset_state(gpu);
             dev.set_carry(true);
             let mut ys = Vec::new();
             for x in &xs {
-                let dx = GTensor::from_host(&gpu, x);
-                ys.push(dev.forward_alloc(&gpu, &dx, &tc).to_host(&gpu).data);
+                let dx = GTensor::from_host(gpu, x);
+                ys.push(dev.forward_alloc(gpu, &dx, &tc).to_host(gpu).data);
             }
             // Unwind right to left; the rightmost chunk starts with no incoming grad.
-            dev.reset_bptt(&gpu);
+            dev.reset_bptt(gpu);
             let mut dxs = Vec::new();
             for g in gs.iter().rev() {
-                let dg = GTensor::from_host(&gpu, g);
-                dxs.push(dev.backward_alloc(&gpu, &dg, &tc).to_host(&gpu).data);
+                let dg = GTensor::from_host(gpu, g);
+                dxs.push(dev.backward_alloc(gpu, &dg, &tc).to_host(gpu).data);
             }
-            (ys, dxs, dev.lin_down.dw.to_host(&gpu).data)
+            let dw: Vec<Vec<f32>> = dev.param_slots().iter().map(|s| s.grad.to_host(gpu).data).collect();
+            (ys, dxs, dw)
         };
 
         let r = run(&mut resident);
         let p = run(&mut parked);
-        assert_eq!(p.0, r.0, "chunked sLSTM: y differs under offload");
-        assert_eq!(p.1, r.1, "chunked sLSTM: dx differs under offload");
-        assert_eq!(p.2, r.2, "chunked sLSTM: lin_down.dw differs under offload");
+        assert_eq!(p.0, r.0, "chunked {name}: y differs under offload");
+        assert_eq!(p.1, r.1, "chunked {name}: dx differs under offload");
+        assert_eq!(p.2, r.2, "chunked {name}: a grad differs under offload");
+    }
+
+    #[test]
+    fn slstm_chunked_offload_matches_resident_exactly() {
+        let Some(gpu) = super::super::test_gpu() else {
+            return;
+        };
+        let cpu = CpuSLstmBlock::new_slstm(8, 12);
+        chunked_offload_matches_resident(&gpu, || Block::<SLstm>::from_cpu(&gpu, &cpu), "sLSTM");
+    }
+
+    #[test]
+    fn mlstm_chunked_offload_matches_resident_exactly() {
+        let Some(gpu) = super::super::test_gpu() else {
+            return;
+        };
+        let mut cpu = CpuMLstmBlock::new_mlstm(8, 12, 2, 4);
+        cpu.cell.wi = Tensor::random(&[8, 2], 0.3);
+        cpu.cell.wf = Tensor::random(&[8, 2], 0.3);
+        // L = 2 puts three chunks in each call, so the rebuilt chunk states scan.
+        let build = || {
+            let mut blk = Block::<MLstm>::from_cpu(&gpu, &cpu);
+            blk.cell.set_chunk(2);
+            blk
+        };
+        chunked_offload_matches_resident(&gpu, build, "mLSTM");
     }
 }

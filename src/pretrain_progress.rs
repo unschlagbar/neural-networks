@@ -1,10 +1,12 @@
-// Resume state for pretraining runs.
+// Resume state for pretraining runs, stored in the checkpoint header.
 
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+use crate::checkpoint::{Cursor, Value};
 
 /// Where an interrupted pretraining run left off.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,13 +24,11 @@ pub struct PretrainProgress {
     pub epoch: usize,
     /// Windows already trained on within `file`.
     pub done: usize,
-    /// Trainer step count at the time of writing.
-    pub step: usize,
 }
 
 impl PretrainProgress {
     /// A fresh run over `corpus`: epoch 1, first file, nothing done.
-    pub fn fresh(corpus: &str, step: usize) -> Self {
+    pub fn fresh(corpus: &str) -> Self {
         Self {
             corpus: corpus.to_string(),
             files_done: 0,
@@ -37,13 +37,40 @@ impl PretrainProgress {
             windows: 0,
             epoch: 1,
             done: 0,
-            step,
         }
     }
 
     /// Whether this progress asks the trainer to skip anything at all.
     pub fn is_fresh(&self) -> bool {
         self.epoch == 1 && self.done == 0 && self.files_done == 0
+    }
+}
+
+impl Cursor for PretrainProgress {
+    const NAME: &'static str = "pretrain";
+
+    fn fields(&self) -> Vec<(&'static str, Value)> {
+        vec![
+            ("corpus", Value::Str(self.corpus.clone())),
+            ("files_done", Value::U64(self.files_done as u64)),
+            ("file", Value::Str(self.file.clone())),
+            ("windows", Value::U64(self.windows as u64)),
+            ("epoch", Value::U64(self.epoch as u64)),
+            ("done", Value::U64(self.done as u64)),
+        ]
+    }
+
+    fn from_fields(get: &dyn Fn(&str) -> Option<Value>) -> Option<Self> {
+        let n = |f: &str| get(f)?.as_usize();
+        let s = |f: &str| Some(get(f)?.as_str()?.to_string());
+        Some(Self {
+            corpus: s("corpus")?,
+            files_done: n("files_done")?,
+            file: s("file")?,
+            windows: n("windows")?,
+            epoch: n("epoch")?,
+            done: n("done")?,
+        })
     }
 }
 
@@ -100,7 +127,7 @@ impl Corpus {
         self.files.is_empty()
     }
 
-    /// The name recorded in the sidecar for a file, and looked up on resume.
+    /// The name recorded in the cursor for a file, and looked up on resume.
     pub fn name_of(&self, index: usize) -> String {
         self.files
             .get(index)
@@ -113,80 +140,6 @@ impl Corpus {
     }
 }
 
-/// Sidecar path for a checkpoint path.
-pub fn progress_path(model_path: &str) -> PathBuf {
-    PathBuf::from(format!("{model_path}.pretrainprog"))
-}
-
-/// Write the sidecar. Called right after a checkpoint save so the two agree.
-pub fn save(model_path: &str, p: &PretrainProgress) -> io::Result<()> {
-    let path = progress_path(model_path);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).ok();
-    }
-    let mut f = fs::File::create(&path)?;
-    writeln!(f, "version 2")?;
-    writeln!(f, "corpus {}", p.corpus)?;
-    writeln!(f, "files_done {}", p.files_done)?;
-    writeln!(f, "file {}", p.file)?;
-    writeln!(f, "windows {}", p.windows)?;
-    writeln!(f, "epoch {}", p.epoch)?;
-    writeln!(f, "done {}", p.done)?;
-    writeln!(f, "step {}", p.step)?;
-    Ok(())
-}
-
-/// Read the sidecar, or `None` if it is absent or malformed. A version-1 file
-/// (single-corpus, no file list) reads as a run on the first and only file.
-pub fn load(model_path: &str) -> Option<PretrainProgress> {
-    let text = fs::read_to_string(progress_path(model_path)).ok()?;
-    let mut corpus = None;
-    let mut files_done = 0usize;
-    let mut file = String::new();
-    let mut windows = None;
-    let mut epoch = None;
-    let mut done = None;
-    let mut step = None;
-    let mut version = None;
-    for line in text.lines() {
-        let mut it = line.splitn(2, char::is_whitespace);
-        let (Some(key), Some(val)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let val = val.trim();
-        match key {
-            "version" => version = val.parse::<u32>().ok(),
-            // A corpus path may contain spaces, so it is taken verbatim.
-            "corpus" => corpus = Some(val.to_string()),
-            "files_done" => files_done = val.parse::<usize>().unwrap_or(0),
-            "file" => file = val.to_string(),
-            "windows" => windows = val.parse::<usize>().ok(),
-            "epoch" => epoch = val.parse::<usize>().ok(),
-            "done" => done = val.parse::<usize>().ok(),
-            "step" => step = val.parse::<usize>().ok(),
-            _ => {}
-        }
-    }
-    let version = version?;
-    if version != 1 && version != 2 {
-        return None;
-    }
-    let corpus = corpus?;
-    // Version 1 named the single corpus file; it is both the root and the file.
-    if version == 1 {
-        file = corpus.clone();
-    }
-    Some(PretrainProgress {
-        corpus,
-        files_done,
-        file,
-        windows: windows?,
-        epoch: epoch?,
-        done: done?,
-        step: step?,
-    })
-}
-
 /// Where a run should start. `file` indexes into [`Corpus::files`];
 /// `file == corpus.len()` means every file of this epoch is already done.
 pub struct Start {
@@ -195,55 +148,36 @@ pub struct Start {
 }
 
 /// Decide the starting point for a run: either a validated resume from the
-/// sidecar, or a fresh start. `corpus` is what is about to be trained on and
-/// `step` the checkpoint's step count; both are cross-checked, and any mismatch
-/// falls back to a fresh run with a printed reason. Resuming into a corpus the
-/// offset was not measured against would skip the wrong windows.
-pub fn resume_or_fresh(
-    model_path: &str,
-    corpus: &Corpus,
-    step: usize,
-    epochs: usize,
-) -> Start {
+/// checkpoint's cursor, or a fresh start. `corpus` is what is about to be trained
+/// on; any mismatch with the cursor falls back to a fresh run with a printed
+/// reason. Resuming into a corpus the offset was not measured against would skip
+/// the wrong windows.
+pub fn resume_or_fresh(cursor: Option<&PretrainProgress>, corpus: &Corpus, epochs: usize) -> Start {
     let fresh = |reason: Option<String>| {
         if let Some(r) = reason {
             println!("Pretrain resume: {r}");
         }
         Start {
-            progress: PretrainProgress::fresh(&corpus.root, step),
+            progress: PretrainProgress::fresh(&corpus.root),
             file: 0,
         }
     };
 
-    let Some(p) = load(model_path) else {
-        return fresh((step > 0).then(|| {
-            format!(
-                "no progress file next to '{model_path}' — starting at the beginning of \
-                 '{}' (weights and step {step} are kept).",
-                corpus.root
-            )
-        }));
+    let Some(p) = cursor.cloned() else {
+        return fresh(None);
     };
     if p.corpus != corpus.root {
         return fresh(Some(format!(
-            "progress file is for corpus '{}' but training on '{}' — starting a fresh pass.",
+            "checkpoint was walking '{}', now training on '{}' — starting a fresh pass.",
             p.corpus, corpus.root
-        )));
-    }
-    if p.step != step {
-        return fresh(Some(format!(
-            "checkpoint is at step {step} but progress file says {} — starting a fresh pass.",
-            p.step
         )));
     }
     if p.epoch > epochs {
         println!(
-            "Pretrain resume: corpus '{}' is complete ({} files, {} epochs). Delete '{}' \
-             or point the run at another corpus to start again.",
+            "Pretrain resume: corpus '{}' is complete ({} files, {epochs} epochs). Point \
+             the run at another corpus to train further.",
             corpus.root,
             corpus.len(),
-            epochs,
-            progress_path(model_path).display()
         );
         return Start {
             file: corpus.len(),
@@ -252,7 +186,7 @@ pub fn resume_or_fresh(
     }
     if p.files_done > corpus.len() {
         return fresh(Some(format!(
-            "progress file says {} files done but '{}' holds {} — starting a fresh pass.",
+            "checkpoint says {} files done but '{}' holds {} — starting a fresh pass.",
             p.files_done,
             corpus.root,
             corpus.len()
@@ -261,7 +195,7 @@ pub fn resume_or_fresh(
     let at = p.files_done;
     if at < corpus.len() && !p.file.is_empty() && p.file != corpus.name_of(at) {
         return fresh(Some(format!(
-            "progress file was in '{}' but file {at} of '{}' is now '{}' — starting a \
+            "checkpoint was in '{}' but file {at} of '{}' is now '{}' — starting a \
              fresh pass.",
             p.file,
             corpus.root,
@@ -283,7 +217,7 @@ pub fn resume_or_fresh(
         );
     } else {
         println!(
-            "Pretrain resume: epoch {}, file {}/{} ('{}') at window {} (step {step}).",
+            "Pretrain resume: epoch {}, file {}/{} ('{}') at window {}.",
             p.epoch,
             at + 1,
             corpus.len(),
@@ -297,10 +231,24 @@ pub fn resume_or_fresh(
     }
 }
 
-/// Ask for the corpus to train on. Called only when there is no sidecar — a
-/// resumed run already knows which corpus it is walking, and asking again would
-/// invite pointing it at a different one by accident.
-pub fn ask_corpus(default: &str) -> String {
+/// The corpus to train on: the one the checkpoint is partway through, without
+/// asking (asking would invite pointing it at a different one by accident), or
+/// otherwise the user's answer with `default` offered.
+pub fn choose_corpus(cursor: Option<&PretrainProgress>, epochs: usize, default: &str) -> String {
+    match cursor {
+        Some(p) if p.epoch <= epochs => {
+            println!("Checkpoint is partway through '{}' — continuing there.", p.corpus);
+            p.corpus.clone()
+        }
+        Some(p) => {
+            println!("Checkpoint has finished '{}'.", p.corpus);
+            ask_corpus(default)
+        }
+        None => ask_corpus(default),
+    }
+}
+
+fn ask_corpus(default: &str) -> String {
     print!("Training data (file or directory) [{default}]: ");
     io::stdout().flush().ok();
     let mut line = String::new();
@@ -319,13 +267,6 @@ pub fn ask_corpus(default: &str) -> String {
 mod tests {
     use super::*;
 
-    fn temp_path(name: &str) -> String {
-        let dir = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("model").to_str().unwrap().to_string()
-    }
-
     /// A corpus directory of shards, plus the report and eval file a build
     /// leaves beside them.
     fn temp_corpus(name: &str, shards: usize) -> String {
@@ -338,22 +279,6 @@ mod tests {
         fs::write(dir.join("report.md"), b"# report").unwrap();
         fs::write(dir.join("shard.txt.eval"), b"held out").unwrap();
         dir.to_str().unwrap().to_string()
-    }
-
-    #[test]
-    fn round_trips() {
-        let path = temp_path("pretrainprog_round_trip");
-        let p = PretrainProgress {
-            corpus: "data/mix/pretrain_en".to_string(),
-            files_done: 3,
-            file: "data/mix/pretrain_en/shard.003.txt".to_string(),
-            windows: 120_000,
-            epoch: 1,
-            done: 45_678,
-            step: 45_678,
-        };
-        save(&path, &p).unwrap();
-        assert_eq!(load(&path), Some(p));
     }
 
     /// A corpus is its sorted data files — the report and the eval holdout a
@@ -377,11 +302,34 @@ mod tests {
         assert_eq!(one.len(), 1);
     }
 
+    /// The cursor round-trips through the header's progress list, beside an
+    /// entry this build does not know.
+    #[test]
+    fn round_trips_through_progress() {
+        use crate::checkpoint::Progress;
+        let p = PretrainProgress {
+            corpus: "/data/my corpus".to_string(),
+            files_done: 3,
+            file: "/data/my corpus/shard 003.txt".to_string(),
+            windows: 120_000,
+            epoch: 1,
+            done: 45_678,
+        };
+        let mut progress = Progress::default();
+        progress.entries.push(("future.x".into(), Value::U64(5)));
+        progress.set(&p);
+        progress.set(&p);
+        assert_eq!(progress.entries.len(), 7);
+        assert_eq!(progress.get::<PretrainProgress>(), Some(p));
+        progress.clear::<PretrainProgress>();
+        assert_eq!(progress.get::<PretrainProgress>(), None);
+        assert_eq!(progress.entries, vec![("future.x".into(), Value::U64(5))]);
+    }
+
     /// The point of the walk: a run that stopped inside shard 2 resumes inside
     /// shard 2, not at the start of the corpus.
     #[test]
     fn resumes_at_the_file_it_stopped_in() {
-        let path = temp_path("pretrainprog_resume_file");
         let dir = temp_corpus("pretrainprog_resume_corpus", 4);
         let c = Corpus::open(&dir).unwrap();
         let p = PretrainProgress {
@@ -391,16 +339,12 @@ mod tests {
             windows: 500,
             epoch: 1,
             done: 137,
-            step: 900,
         };
-        save(&path, &p).unwrap();
-
-        let start = resume_or_fresh(&path, &c, 900, 1);
+        let start = resume_or_fresh(Some(&p), &c, 1);
         assert_eq!(start.file, 2);
         assert_eq!(start.progress.done, 137);
 
-        // A different checkpoint step means the pair is inconsistent.
-        let start = resume_or_fresh(&path, &c, 12, 1);
+        let start = resume_or_fresh(None, &c, 1);
         assert_eq!(start.file, 0);
         assert!(start.progress.is_fresh());
     }
@@ -409,7 +353,6 @@ mod tests {
     /// resumed into at the old offset.
     #[test]
     fn a_renamed_shard_forces_a_fresh_pass() {
-        let path = temp_path("pretrainprog_renamed");
         let dir = temp_corpus("pretrainprog_renamed_corpus", 3);
         let c = Corpus::open(&dir).unwrap();
         let p = PretrainProgress {
@@ -419,10 +362,8 @@ mod tests {
             windows: 10,
             epoch: 1,
             done: 5,
-            step: 5,
         };
-        save(&path, &p).unwrap();
-        let start = resume_or_fresh(&path, &c, 5, 1);
+        let start = resume_or_fresh(Some(&p), &c, 1);
         assert!(start.progress.is_fresh());
         assert_eq!(start.file, 0);
     }
@@ -430,7 +371,6 @@ mod tests {
     /// Pointing the trainer at a different corpus must not reuse the offset.
     #[test]
     fn corpus_change_forces_fresh() {
-        let path = temp_path("pretrainprog_corpus_change");
         let dir = temp_corpus("pretrainprog_change_a", 2);
         let other = temp_corpus("pretrainprog_change_b", 2);
         let p = PretrainProgress {
@@ -440,18 +380,14 @@ mod tests {
             windows: 100,
             epoch: 1,
             done: 50,
-            step: 50,
         };
-        save(&path, &p).unwrap();
-        let start = resume_or_fresh(&path, &Corpus::open(&other).unwrap(), 50, 1);
+        let start = resume_or_fresh(Some(&p), &Corpus::open(&other).unwrap(), 1);
         assert!(start.progress.is_fresh());
     }
 
-    /// A finished run keeps its sidecar and reports the corpus as done, instead
-    /// of silently starting over.
+    /// A finished corpus is reported as done instead of silently starting over.
     #[test]
     fn a_finished_corpus_stays_finished() {
-        let path = temp_path("pretrainprog_finished");
         let dir = temp_corpus("pretrainprog_finished_corpus", 2);
         let c = Corpus::open(&dir).unwrap();
         let p = PretrainProgress {
@@ -461,47 +397,9 @@ mod tests {
             windows: 0,
             epoch: 2, // past EPOCHS = 1
             done: 0,
-            step: 700,
         };
-        save(&path, &p).unwrap();
-        let start = resume_or_fresh(&path, &c, 700, 1);
+        let start = resume_or_fresh(Some(&p), &c, 1);
         assert_eq!(start.file, c.len(), "nothing left to train on");
-        assert!(load(&path).is_some(), "the sidecar is never deleted");
-    }
-
-    /// A version-1 sidecar (single corpus file, no walk) still resumes.
-    #[test]
-    fn version_1_sidecar_still_loads() {
-        let path = temp_path("pretrainprog_v1");
-        let file = progress_path(&path);
-        fs::write(
-            &file,
-            "version 1\ncorpus data/c.txt\nwindows 500\nepoch 1\ndone 300\nstep 300\n",
-        )
-        .unwrap();
-        let p = load(&path).unwrap();
-        assert_eq!(p.corpus, "data/c.txt");
-        assert_eq!(p.file, "data/c.txt");
-        assert_eq!(p.files_done, 0);
-        assert_eq!(p.done, 300);
-    }
-
-    /// A corpus path containing spaces survives the round trip.
-    #[test]
-    fn corpus_with_spaces() {
-        let path = temp_path("pretrainprog_spaces");
-        let p = PretrainProgress {
-            corpus: "/data/my corpus".to_string(),
-            files_done: 0,
-            file: "/data/my corpus/000 1.txt".to_string(),
-            windows: 10,
-            epoch: 2,
-            done: 3,
-            step: 13,
-        };
-        save(&path, &p).unwrap();
-        let got = load(&path).unwrap();
-        assert_eq!(got.corpus, p.corpus);
-        assert_eq!(got.file, p.file);
+        assert_eq!(start.progress, p);
     }
 }

@@ -172,7 +172,7 @@ fn main() {
             h_prev: act(),
         };
         let mut g = GTensor::zeros(&gpu, &[b, t, h4]);
-        let mut gh = GTensor::zeros(&gpu, &[b, h4]);
+        let gh = GTensor::zeros(&gpu, &[b, h4]);
         let mut dgh = SlabBuf::new(&gpu, &[b, h4]);
         let bcat = GTensor::zeros(&gpu, &[h4]);
         let (mut cs, mut ns, mut ms, mut hs2) = (

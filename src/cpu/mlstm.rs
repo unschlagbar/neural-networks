@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::cpu::ops;
 use crate::cpu::optim::{AdamCfg, AdamState, ensure_states};
-use crate::tensor::{Tensor, gemm};
+use crate::tensor::{Tensor, dot, gemm};
 
 const EPS: f32 = 1e-6;
 
@@ -29,28 +29,6 @@ fn log_sigmoid(x: f32) -> f32 {
     } else {
         x - (1.0 + x.exp()).ln()
     }
-}
-
-/// Lane-accumulated dot product. `f32` addition doesn't reassociate, so a plain
-/// `iter().sum()` compiles to a serial dependency chain; the 8 independent lanes
-/// let the vectorizer emit FMA.
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let n = a.len();
-    let mut acc = [0.0f32; 8];
-    let chunks = n / 8;
-    for c in 0..chunks {
-        let o = c * 8;
-        for l in 0..8 {
-            acc[l] = a[o + l].mul_add(b[o + l], acc[l]);
-        }
-    }
-    let mut s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    for i in chunks * 8..n {
-        s += a[i] * b[i];
-    }
-    s
 }
 
 /// `x·W + bias` over `rows` rows, times `scale`, optionally through σ.

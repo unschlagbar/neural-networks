@@ -14,6 +14,14 @@ use crate::gpu::arena::TrainingCache;
 use crate::cpu::optim::AdamCfg;
 use crate::tensor::Tensor;
 
+/// The frame's copy when it has one, else the scratch the caller rebuilt it into.
+fn saved_or<'a, T>(saved: &'a mut Option<T>, scratch: Option<&'a mut T>) -> &'a mut T {
+    match saved {
+        Some(s) => s,
+        None => scratch.expect("a tensor left out of the frame needs scratch"),
+    }
+}
+
 /// Lay `[rows, ·]` weight (or `[·]` bias) tensors side by side into the one matrix
 /// a fused projection holds.
 fn concat_cols(parts: &[&Tensor]) -> Tensor {
@@ -52,12 +60,14 @@ fn chunk_len() -> usize {
 
 /// What a forward saves for its backward, carved from a frame — see [`MLstm::carve`].
 pub struct MlstmSaved {
-    xh: ops::SlabBuf,
+    /// `q ‖ k ‖ v ‖ o`; `None` when the cell recomputes it (see [`MLstm::recompute`]).
+    xh: Option<ops::SlabBuf>,
     gates: GTensor<f32>,
     fused: ops::MlstmFused,
     /// The head norm's output: read by `ogate_bwd`, what the norm's backward rebuilds
     /// `x̂` from, and — with `o` — what `lin_out`'s input `σ(o) ⊙ yhat` is rebuilt from.
-    yhat: GTensor<f32>,
+    /// `None` when the cell recomputes it from `ytil`.
+    yhat: Option<GTensor<f32>>,
     headnorm: GpuRmsForward,
 }
 
@@ -87,6 +97,11 @@ pub struct MLstm {
     carry_dstate: Option<ops::MlstmDState>,
     /// Rows of the next call where a document starts. See [`set_resets`](Self::set_resets).
     resets: Vec<usize>,
+    /// Leave `xh`, `yhat` and the chunk states out of the frame and rebuild them in
+    /// backward: one GEMM from `x`, the head norm of `ytil`, and the state launches
+    /// from the saved entering state, all bit-exact. On for an offloaded block, whose
+    /// forward is PCIe-bound.
+    recompute: bool,
 }
 
 /// The forget-gate logit forced onto a document's first row, which makes the state
@@ -145,6 +160,7 @@ impl MLstm {
             carry_state: None,
             carry_dstate: None,
             resets: Vec::new(),
+            recompute: false,
         }
     }
 
@@ -217,19 +233,25 @@ impl MLstm {
         }
     }
 
+    fn xh_dims(&self, rows: usize) -> [usize; 2] {
+        [rows, self.lin_qkvo.output_size()]
+    }
+
     /// This cell's saved tensors for a `[B, T, ·]` call, carved from `f` in the one order
     /// its forward and backward share.
     pub fn carve(&self, gpu: &Gpu, f: &mut Frame, b: usize, t: usize) -> MlstmSaved {
         let rows = b * t;
         MlstmSaved {
-            xh: f.slab(
-                gpu,
-                &[rows, self.lin_qkvo.output_size()],
-                gpu.kernels.slab_bf16,
-            ),
+            xh: (!self.recompute).then(|| f.slab(gpu, &self.xh_dims(rows), gpu.kernels.slab_bf16)),
             gates: f.f32(gpu, &[rows, self.lin_gates.output_size()]),
-            fused: ops::MlstmFused::carve(gpu, f, self.shape(b, t), self.fused_chunk(gpu, t)),
-            yhat: f.f32(gpu, &[rows, self.d]),
+            fused: ops::MlstmFused::carve(
+                gpu,
+                f,
+                self.shape(b, t),
+                self.fused_chunk(gpu, t),
+                !self.recompute,
+            ),
+            yhat: (!self.recompute).then(|| f.f32(gpu, &[rows, self.d])),
             headnorm: self.headnorm.carve(gpu, f, rows),
         }
     }
@@ -278,19 +300,32 @@ impl MLstm {
 
         let xv = x.view(gpu, &[rows, inp]);
 
+        let mut xh_tmp = sv
+            .xh
+            .is_none()
+            .then(|| ops::SlabAt::temp(gpu, &cache.temps, &self.xh_dims(rows), gpu.kernels.slab_bf16));
+        let mut yhat_tmp = sv.yhat.is_none().then(|| cache.temps.get::<f32>(gpu, &[rows, dim]));
+        let xh = saved_or(&mut sv.xh, xh_tmp.as_mut().map(|t| &mut t.x));
+        let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
+
         let xf = xv.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
-        self.lin_qkvo.forward_slab_slab(gpu, &xf.x, &mut sv.xh);
+        self.lin_qkvo.forward_slab_slab(gpu, &xf.x, xh);
         self.lin_gates.forward_slab_lhs(gpu, &xf.x, &mut sv.gates);
         drop(xf);
         // The frame keeps the forced logits, so backward's recompute sees the same gates.
         self.force_forget(gpu, &mut sv.gates, batch);
 
+        let cst_tmp = sv.fused.states_len().map(|n| {
+            let t = cache.temps.get_chunk::<f32>(gpu, &[n]);
+            sv.fused.bind_states(gpu, &t);
+            t
+        });
         let mut avec = cache
             .temps
             .get_small::<f32>(gpu, &[shape.bh(), sv.fused.nc, sv.fused.l]);
         ops::mlstm_fused_fw_into(
             gpu,
-            &sv.xh,
+            xh,
             &sv.gates,
             if self.carry {
                 self.carry_state.as_ref()
@@ -306,21 +341,29 @@ impl MLstm {
             sv.fused
                 .final_state_into(gpu, shape.bh(), self.dhv, self.dqk, &mut self.carry_state);
         }
+        sv.fused.unbind_states();
+        drop(cst_tmp);
         // `ytil` comes out `[rows, d]` already; the head norm only needs it widened.
         let mut h_tilde = cache.temps.get::<f32>(gpu, &[rows, dim]);
         self.headnorm.forward_saved(
             gpu,
             sv.fused.ytil.as_f32(gpu, &mut h_tilde),
-            &mut sv.yhat,
+            yhat,
             &mut sv.headnorm,
         );
         drop(h_tilde);
         // Narrow when `lin_out`'s GEMM reads bf16: it is the only reader.
         let mut hconcat = ops::SlabAt::temp(gpu, &cache.temps, &[rows, dim], self.hconcat_narrow(gpu));
-        ops::ogate_fwd(gpu, &sv.xh, &sv.yhat, &mut hconcat.x, self.o_off());
+        ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
         out.reshape_to(&[rows, dim]);
         self.lin_out.forward_slab_lhs(gpu, &hconcat.x, out);
         out.reshape_to(&[batch, t, dim]);
+    }
+
+    /// Leave out of the frame what backward can rebuild — see [`recompute`](Self::recompute).
+    /// Fixed between a forward and its backward, which carve the same layout.
+    pub fn set_recompute(&mut self, on: bool) {
+        self.recompute = on;
     }
 
     /// Device bytes held, split `(params, activations)`. Diagnostic — see
@@ -465,8 +508,29 @@ impl MLstm {
         );
 
         let dy_flat = GTensor::view(gpu, &dy.buf, 0, &[n, d]);
+        let xv = x.view(gpu, &[n, inp]);
+        let mut xh_tmp = sv.xh.is_none().then(|| {
+            let mut t = ops::SlabAt::temp(gpu, &cache.temps, &self.xh_dims(n), gpu.kernels.slab_bf16);
+            let xf = xv.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
+            self.lin_qkvo.forward_slab_slab(gpu, &xf.x, &mut t.x);
+            t
+        });
+        let mut yhat_tmp = sv.yhat.is_none().then(|| {
+            let mut t = cache.temps.get::<f32>(gpu, &[n, d]);
+            let mut h_tilde = cache.temps.get::<f32>(gpu, &[n, d]);
+            self.headnorm.forward_saved(
+                gpu,
+                sv.fused.ytil.as_f32(gpu, &mut h_tilde),
+                &mut t,
+                &mut sv.headnorm,
+            );
+            t
+        });
+        let xh = saved_or(&mut sv.xh, xh_tmp.as_mut().map(|t| &mut t.x));
+        let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
+
         let mut hconcat = ops::SlabAt::temp(gpu, &cache.temps, &[n, d], self.hconcat_narrow(gpu));
-        ops::ogate_fwd(gpu, &sv.xh, &sv.yhat, &mut hconcat.x, self.o_off());
+        ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
         let mut d_hconcat = cache.temps.get::<f32>(gpu, &[n, d]);
         self.lin_out
             .backward_slab_x(gpu, &hconcat.x, &dy_flat, &mut d_hconcat, 0.0, cache);
@@ -478,8 +542,8 @@ impl MLstm {
         ops::ogate_bwd(
             gpu,
             &d_hconcat,
-            &sv.xh,
-            &sv.yhat,
+            xh,
+            yhat,
             &mut dxh,
             &mut d_yhat,
             self.o_off(),
@@ -487,14 +551,24 @@ impl MLstm {
         drop(d_hconcat);
         let mut d_ytil = cache.temps.get::<f32>(gpu, &[n, d]);
         self.headnorm
-            .backward_saved(gpu, &d_yhat, &sv.yhat, &sv.headnorm, None, &mut d_ytil, cache);
-        drop(d_yhat);
+            .backward_saved(gpu, &d_yhat, yhat, &sv.headnorm, None, &mut d_ytil, cache);
+        drop((d_yhat, yhat_tmp));
 
+        let shape = self.shape(b, t);
+        let cst_tmp = sv.fused.states_len().map(|len| {
+            let tmp = cache.temps.get_chunk::<f32>(gpu, &[len]);
+            sv.fused.bind_states(gpu, &tmp);
+            let mut avec = cache
+                .temps
+                .get_small::<f32>(gpu, &[shape.bh(), sv.fused.nc, sv.fused.l]);
+            ops::mlstm_fused_rebuild_states(gpu, xh, &sv.gates, shape, &mut sv.fused, &mut avec);
+            tmp
+        });
         let mut dgates = cache.temps.get_small::<f32>(gpu, &[n, 2 * h]);
         let dstate = ops::mlstm_fused_bw(
             gpu,
             &sv.fused,
-            &sv.xh,
+            xh,
             &sv.gates,
             &mut dxh,
             &d_ytil,
@@ -514,6 +588,8 @@ impl MLstm {
             },
         );
         drop(d_ytil);
+        sv.fused.unbind_states();
+        drop(cst_tmp);
         if self.carry {
             self.carry_dstate = Some(dstate);
         }
@@ -521,8 +597,8 @@ impl MLstm {
             ops::fill_f32(gpu, &mut dgates, r * 2 * h + h, h, 0.0);
         }
 
+        drop(xh_tmp);
         let mut acc = GTensor::view(gpu, &dx.buf, 0, &[n, inp]);
-        let xv = x.view(gpu, &[n, inp]);
         let xf = xv.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
         self.lin_qkvo
             .backward_slab_x(gpu, &xf.x, &dxh, &mut acc, 0.0, cache);
@@ -600,6 +676,9 @@ impl Cell for MLstm {
     }
     fn zero_grad(&mut self, gpu: &Gpu) {
         MLstm::zero_grad(self, gpu)
+    }
+    fn set_recompute(&mut self, on: bool) {
+        MLstm::set_recompute(self, on)
     }
     fn param_slots(&mut self) -> Vec<ParamSlot<'_>> {
         MLstm::param_slots(self)

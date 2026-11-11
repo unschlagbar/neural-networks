@@ -815,7 +815,7 @@ mod tests {
             let all = embed(&mut enc, &segments);
             let mut k = 0;
             for (b, utt) in segments.iter().enumerate() {
-                for (i, s) in utt.0.iter().enumerate() {
+                for i in 0..utt.0.len() {
                     let mut alone = vec![WordSegments::default(); batch];
                     alone[b] = WordSegments(utt.0[i.saturating_sub(1)..=i].to_vec());
                     let one = embed(&mut enc, &alone);

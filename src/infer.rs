@@ -7,7 +7,8 @@ use rayon::prelude::*;
 use crate::checkpoint::{self, BlockKind, ModelCfg, Seen};
 use crate::config::up_of;
 use crate::segment;
-use crate::tensor::gemm::gemm_nn;
+use crate::tensor::gemm::{gemm_nn, vec_mat_acc};
+use crate::tensor::{sum, sum_sq};
 use crate::tokenizer_utf8::{BYTE_TOKENS, TOOL_CLOSE_TOKEN, TOOL_OPEN_TOKEN, Utf8Tokenizer};
 
 const EPS: f32 = 1e-6;
@@ -42,7 +43,7 @@ fn log_sigmoid(x: f32) -> f32 {
 fn rms_norm(x: &mut [f32], gamma: &[f32], group: usize) {
     for row in x.chunks_mut(gamma.len()) {
         for (g, chunk) in row.chunks_mut(group).enumerate() {
-            let ss: f32 = chunk.iter().map(|v| v * v).sum();
+            let ss = sum_sq(chunk);
             let inv = 1.0 / (ss / group as f32 + EPS).sqrt();
             let gm = &gamma[g * group..(g + 1) * group];
             for (v, &w) in chunk.iter_mut().zip(gm) {
@@ -73,17 +74,14 @@ fn matmul(x: &[f32], rows: usize, w: &[f32], k: usize, n: usize, y: &mut [f32]) 
     if k * n < PAR_MIN {
         gemm_nn(rows, k, n, x, w, y, 0.0);
     } else if rows == 1 {
+        // One slab per thread: finer slabs for work stealing measured slower.
         let per = k.div_ceil(rayon::current_num_threads()).max(SLAB_MIN);
         let partial = x
             .par_chunks(per)
             .zip(w.par_chunks(per * n))
             .map(|(xs, ws)| {
                 let mut acc = vec![0.0; n];
-                for (&a, w) in xs.iter().zip(ws.chunks_exact(n)) {
-                    for (o, &wv) in acc.iter_mut().zip(w) {
-                        *o = a.mul_add(wv, *o);
-                    }
-                }
+                vec_mat_acc(xs, ws, &mut acc);
                 acc
             })
             .reduce_with(|mut a, b| {
@@ -229,7 +227,7 @@ impl MLstm {
                 let mut nq = 0.0;
                 for j in 0..dqk {
                     nh[j] = fp.mul_add(nh[j], ip * kh[j]);
-                    nq += nh[j] * qh[j];
+                    nq = nh[j].algebraic_mul(qh[j]).algebraic_add(nq);
                 }
                 // max(|n_trueᵀq|, 1) in stabilized terms
                 let inv_psi = 1.0 / nq.abs().max((-mh).exp());
@@ -241,7 +239,7 @@ impl MLstm {
                     let mut s = 0.0;
                     for j in 0..dqk {
                         row[j] = fp.mul_add(row[j], iv * kh[j]);
-                        s += row[j] * qh[j];
+                        s = row[j].algebraic_mul(qh[j]).algebraic_add(s);
                     }
                     out[i] = s * inv_psi;
                 }
@@ -416,6 +414,7 @@ impl Hierarchical {
             layout,
             step,
             seen,
+            ..
         } = r.header.clone();
         let tokenizer = Utf8Tokenizer::new();
         if cfg.w_token != tokenizer.w_token() as usize {
@@ -743,8 +742,8 @@ pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32) -> usize {
     }
     let max = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
     let mut q: Vec<f32> = logits.iter().map(|&v| ((v - max) / temperature).exp()).collect();
-    let sum: f32 = q.iter().sum();
-    q.iter_mut().for_each(|v| *v /= sum);
+    let total = sum(&q);
+    q.iter_mut().for_each(|v| *v /= total);
 
     let mut idx: Vec<usize> = (0..q.len()).collect();
     idx.sort_unstable_by(|&a, &b| q[b].total_cmp(&q[a]));
@@ -910,6 +909,20 @@ mod tests {
         randomize(&mut b.cell.gamma, 0.2);
         let blk = block(&b, Cell::M(mlstm(&b.cell)));
         check(|x| b.forward(x), &blk);
+    }
+
+    #[test]
+    fn single_row_parallel_matmul() {
+        let (k, n) = (1023, 97);
+        assert!(k * n >= PAR_MIN);
+        let x = Tensor::random(&[1, k], 1.0);
+        let w = Tensor::random(&[k, n], 1.0);
+        let mut got = vec![0.0; n];
+        matmul(&x.data, 1, &w.data, k, n, &mut got);
+        for (j, g) in got.iter().enumerate() {
+            let want: f64 = (0..k).map(|p| x.data[p] as f64 * w.data[p * n + j] as f64).sum();
+            assert!((*g as f64 - want).abs() < 1e-3 * want.abs().max(1.0), "{j}: {g} vs {want}");
+        }
     }
 
     #[test]

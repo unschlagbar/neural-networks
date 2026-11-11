@@ -410,6 +410,8 @@ pub struct Hierarchical {
     /// Cumulative chars/words this model has trained on (see `format::Seen`).
     /// Advanced by the training loops, persisted in the checkpoint.
     pub seen: Seen,
+    /// Where the training runs stand in their data; saved in the header.
+    pub progress: checkpoint::Progress,
 
     /// Debug/benchmark switches, read from the environment once at construction
     /// rather than per window — `std::env::var` takes a process-wide lock and
@@ -601,6 +603,7 @@ impl Hierarchical {
             arenas: None,
             step_count: 0,
             seen: Seen::default(),
+            progress: checkpoint::Progress::default(),
             timer: PhaseTimer::new(&flags),
             flags,
             scratch: None,
@@ -2246,6 +2249,7 @@ impl Hierarchical {
             layout: self.layout.clone(),
             step: self.step_count as u64,
             seen: self.seen,
+            progress: self.progress.clone(),
         };
         let slots = self.param_slots();
         let mut w = checkpoint::Writer::create(path, &header, slots.len())?;
@@ -2266,6 +2270,7 @@ impl Hierarchical {
             layout,
             step,
             seen,
+            progress,
         } = r.header.clone();
         if cfg.w_token != w_token {
             return Err(err(format!(
@@ -2293,6 +2298,7 @@ impl Hierarchical {
         r.finish().map_err(|e| err(e.to_string()))?;
         model.step_count = step as _;
         model.seen = seen;
+        model.progress = progress;
         Ok(model)
     }
 }

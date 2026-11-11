@@ -1,10 +1,6 @@
-// Resume state for SFT fine-tuning runs.
+// Resume state for SFT fine-tuning runs, stored in the checkpoint header.
 
-use std::{
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+use crate::checkpoint::{Cursor, Value};
 
 /// Where an interrupted SFT run left off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,8 +11,6 @@ pub struct SftProgress {
     pub epoch: usize,
     /// Examples already trained on within `epoch`.
     pub done: usize,
-    /// Trainer step count at the time of writing.
-    pub step: usize,
     /// Step the run started at; the LR warmup is counted from here.
     pub origin: usize,
     /// Number of examples the run loaded, to detect a changed dataset.
@@ -24,101 +18,55 @@ pub struct SftProgress {
 }
 
 impl SftProgress {
-    /// A fresh run: epoch 1, nothing done, with a newly drawn shuffle seed.
+    /// A fresh run starting at `step`: epoch 1, nothing done, with a newly drawn
+    /// shuffle seed.
     pub fn fresh(examples: usize, step: usize) -> Self {
         Self {
             seed: rand::random::<u64>(),
             epoch: 1,
             done: 0,
-            step,
             origin: step,
             examples,
         }
     }
 }
 
-/// Sidecar path for a checkpoint path.
-pub fn progress_path(model_path: &str) -> PathBuf {
-    PathBuf::from(format!("{model_path}.sftprog"))
-}
+impl Cursor for SftProgress {
+    const NAME: &'static str = "sft";
 
-/// Write the sidecar. Called right after a checkpoint save so the two agree.
-pub fn save(model_path: &str, p: &SftProgress) -> io::Result<()> {
-    let path = progress_path(model_path);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).ok();
+    fn fields(&self) -> Vec<(&'static str, Value)> {
+        vec![
+            ("seed", Value::U64(self.seed)),
+            ("epoch", Value::U64(self.epoch as u64)),
+            ("done", Value::U64(self.done as u64)),
+            ("origin", Value::U64(self.origin as u64)),
+            ("examples", Value::U64(self.examples as u64)),
+        ]
     }
-    let mut f = fs::File::create(&path)?;
-    writeln!(f, "version 1")?;
-    writeln!(f, "seed {}", p.seed)?;
-    writeln!(f, "epoch {}", p.epoch)?;
-    writeln!(f, "done {}", p.done)?;
-    writeln!(f, "step {}", p.step)?;
-    writeln!(f, "origin {}", p.origin)?;
-    writeln!(f, "examples {}", p.examples)?;
-    Ok(())
-}
 
-/// Read the sidecar, or `None` if it is absent or malformed.
-pub fn load(model_path: &str) -> Option<SftProgress> {
-    let text = fs::read_to_string(progress_path(model_path)).ok()?;
-    let mut seed = None;
-    let mut epoch = None;
-    let mut done = None;
-    let mut step = None;
-    let mut origin = None;
-    let mut examples = None;
-    let mut version = None;
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(key), Some(val)) = (it.next(), it.next()) else {
-            continue;
-        };
-        match key {
-            "version" => version = val.parse::<u32>().ok(),
-            "seed" => seed = val.parse::<u64>().ok(),
-            "epoch" => epoch = val.parse::<usize>().ok(),
-            "done" => done = val.parse::<usize>().ok(),
-            "step" => step = val.parse::<usize>().ok(),
-            "origin" => origin = val.parse::<usize>().ok(),
-            "examples" => examples = val.parse::<usize>().ok(),
-            _ => {}
-        }
-    }
-    if version? != 1 {
-        return None;
-    }
-    Some(SftProgress {
-        seed: seed?,
-        epoch: epoch?,
-        done: done?,
-        step: step?,
-        origin: origin.unwrap_or(step?),
-        examples: examples?,
-    })
-}
-
-/// Delete the sidecar — done when a run finishes all its epochs, so the next
-/// invocation starts a genuinely new run rather than resuming a finished one.
-pub fn clear(model_path: &str) {
-    let path = progress_path(model_path);
-    if Path::new(&path).exists() {
-        let _ = fs::remove_file(path);
+    fn from_fields(get: &dyn Fn(&str) -> Option<Value>) -> Option<Self> {
+        let n = |f: &str| get(f)?.as_usize();
+        Some(Self {
+            seed: get("seed")?.as_u64()?,
+            epoch: n("epoch")?,
+            done: n("done")?,
+            origin: n("origin")?,
+            examples: n("examples")?,
+        })
     }
 }
 
 /// Decide the starting point for a run: either a validated resume from the
-/// sidecar, or a fresh start. `examples` is the size of the freshly loaded SFT
-/// set and `step` the checkpoint's step count; both are cross-checked, and any
-/// mismatch falls back to a fresh run with a printed reason (silently resuming
-/// into a changed dataset would skip the wrong examples).
+/// checkpoint's cursor, or a fresh run from `step`. `examples` is the size of the
+/// freshly loaded SFT set; a mismatch falls back to a fresh run with a printed
+/// reason (silently resuming into a changed dataset would skip the wrong examples).
 pub fn resume_or_fresh(
-    model_path: &str,
+    cursor: Option<&SftProgress>,
     examples: usize,
     step: usize,
     epochs: usize,
 ) -> SftProgress {
-    let Some(p) = load(model_path) else {
+    let Some(&p) = cursor else {
         return SftProgress::fresh(examples, step);
     };
     if p.examples != examples {
@@ -126,14 +74,6 @@ pub fn resume_or_fresh(
             "SFT resume: dataset changed ({} examples recorded, {examples} loaded) \
              — starting a fresh run.",
             p.examples
-        );
-        return SftProgress::fresh(examples, step);
-    }
-    if p.step != step {
-        println!(
-            "SFT resume: checkpoint is at step {step} but progress file says {} \
-             — starting a fresh run.",
-            p.step
         );
         return SftProgress::fresh(examples, step);
     }
@@ -155,51 +95,35 @@ pub fn resume_or_fresh(
 mod tests {
     use super::*;
 
-    /// A written sidecar reads back identically.
     #[test]
-    fn round_trips() {
-        let dir = std::env::temp_dir().join("sftprog_round_trip");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("model").to_str().unwrap().to_string();
+    fn round_trips_through_progress() {
         let p = SftProgress {
             seed: 0xDEAD_BEEF_1234_5678,
             epoch: 3,
             done: 421,
-            step: 90_210,
             origin: 88_000,
             examples: 15_011,
         };
-        save(&path, &p).unwrap();
-        assert_eq!(load(&path), Some(p));
-        clear(&path);
-        assert_eq!(load(&path), None);
+        let mut progress = crate::checkpoint::Progress::default();
+        progress.set(&p);
+        assert_eq!(progress.get::<SftProgress>(), Some(p));
     }
 
     /// A changed dataset size must not resume into the middle of a different
     /// permutation — it falls back to a fresh run.
     #[test]
     fn dataset_change_forces_fresh() {
-        let dir = std::env::temp_dir().join("sftprog_dataset_change");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("model").to_str().unwrap().to_string();
         let p = SftProgress {
             seed: 7,
             epoch: 2,
             done: 10,
-            step: 100,
             origin: 40,
             examples: 500,
         };
-        save(&path, &p).unwrap();
-
-        // Same size + step resumes exactly.
-        assert_eq!(resume_or_fresh(&path, 500, 100, 3), p);
-        // A different example count starts over.
-        let fresh = resume_or_fresh(&path, 400, 100, 3);
+        assert_eq!(resume_or_fresh(Some(&p), 500, 100, 3), p);
+        let fresh = resume_or_fresh(Some(&p), 400, 100, 3);
+        assert_eq!((fresh.epoch, fresh.done, fresh.origin), (1, 0, 100));
+        let fresh = resume_or_fresh(None, 500, 100, 3);
         assert_eq!((fresh.epoch, fresh.done), (1, 0));
-        // A step mismatch starts over.
-        let fresh = resume_or_fresh(&path, 500, 999, 3);
-        assert_eq!((fresh.epoch, fresh.done), (1, 0));
-        clear(&path);
     }
 }

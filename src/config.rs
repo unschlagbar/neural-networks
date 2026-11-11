@@ -28,7 +28,7 @@ pub const WARMUP_WINDOWS: usize = 1_200;
 pub const DECAY_WINDOWS: usize = 1_500_000;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
-pub const BATCH_SIZE: usize = 12;
+pub const BATCH_SIZE: usize = 8;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
 pub const RESUME_WARMUP_WINDOWS: usize = 960;
@@ -68,8 +68,8 @@ pub const TOOL_TEMPERATURE: f32 = 0.1;
 
 // Model dimensions
 
-pub const CHAR_HIDDEN: usize = 256;
-pub const OUT_HIDDEN: usize = 256;
+pub const CHAR_HIDDEN: usize = 320;
+pub const OUT_HIDDEN: usize = 320;
 pub const WORD_HIDDEN: usize = 1280;
 
 /// SwiGLU inner width: the `8·hidden/3` paper default rounded up to a multiple

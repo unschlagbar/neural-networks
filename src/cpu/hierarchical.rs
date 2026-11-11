@@ -96,6 +96,8 @@ pub struct Hierarchical {
     pub layout: Layout,
     pub step_count: usize,
     pub seen: Seen,
+    /// Where the training runs stand in their data; saved in the header.
+    pub progress: checkpoint::Progress,
     /// tied char table `[vocab, hc]`
     pub table: Embedding,
     pub encoder: Vec<AnyBlock>,
@@ -141,6 +143,7 @@ impl Hierarchical {
             layout,
             step_count: 0,
             seen: Seen::default(),
+            progress: checkpoint::Progress::default(),
             doc_starts: Vec::new(),
             last_word_loss: 0.0,
             last_rows: 0,
@@ -402,6 +405,7 @@ impl Hierarchical {
             layout: self.layout.clone(),
             step: self.step_count as u64,
             seen: self.seen,
+            progress: self.progress.clone(),
         };
         let blocks = self.encoder.iter().chain(&self.backbone).chain(&self.decoder);
         let count = 1 + 2 + 2 + 1 + 2 + blocks.map(v2::tensor_count).sum::<usize>();
@@ -432,6 +436,7 @@ impl Hierarchical {
             layout,
             step,
             seen,
+            progress,
         } = r.header.clone();
         let w_token = Utf8Tokenizer::new().w_token() as usize;
         if cfg.w_token != w_token {
@@ -462,6 +467,7 @@ impl Hierarchical {
         r.r.finish().map_err(err)?;
         m.step_count = step as usize;
         m.seen = seen;
+        m.progress = progress;
         Ok(m)
     }
 }
@@ -877,10 +883,12 @@ mod tests {
         let mut m = model();
         m.step_count = 42;
         m.seen.add_pretrain(100, 20);
+        m.progress.set(&crate::sft_progress::SftProgress::fresh(7, 42));
         m.save(path).unwrap();
         let mut back = Hierarchical::load(path).unwrap();
         assert_eq!(back.step_count, 42);
         assert_eq!(back.seen, m.seen);
+        assert_eq!(back.progress, m.progress);
         assert_eq!(back.layout, m.layout);
         let (tokens, words) = window("impl Foo for Bar { fn baz(&self) {} }");
         assert_eq!(m.eval_loss(&tokens, &words).to_bits(), back.eval_loss(&tokens, &words).to_bits());

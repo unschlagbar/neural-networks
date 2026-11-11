@@ -1,6 +1,6 @@
 //! Backend op seam for the `cpu` layers.
 
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, sum_sq};
 
 // Elementwise
 
@@ -102,7 +102,7 @@ pub fn rms_norm_forward(x: &Tensor, gamma: &Tensor, group: usize, eps: f32) -> R
             let off = r * f + g * group;
             let g_off = g * group; // column offset for gamma
             let xin = &x.data[off..off + group];
-            let ss: f32 = xin.iter().map(|&v| v * v).sum();
+            let ss = sum_sq(xin);
             let inv = 1.0 / (ss / group as f32 + eps).sqrt();
             inv_rms[r * groups_per_row + g] = inv;
             for i in 0..group {

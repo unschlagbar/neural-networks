@@ -82,8 +82,8 @@ pub fn gemm_tn(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32]
 
 /// Number of C rows a micro-kernel updates together. Each B row loaded from
 /// memory is reused across `MR` output rows, cutting weight-matrix bandwidth by
-/// `MR×`. The contiguous inner `n` loop auto-vectorizes (AVX2 FMA); an explicit
-/// register tile makes LLVM spill the accumulators.
+/// `MR×`. The contiguous inner `n` loop auto-vectorizes, and algebraic ops let
+/// it contract to FMA; an explicit register tile makes LLVM spill the accumulators.
 const MR: usize = 4;
 
 #[inline]
@@ -113,25 +113,43 @@ fn nn_serial(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32], 
             let a3 = a[(i + 3) * k + p];
             for j in 0..n {
                 let bj = brow[j];
-                r0[j] += a0 * bj;
-                r1[j] += a1 * bj;
-                r2[j] += a2 * bj;
-                r3[j] += a3 * bj;
+                r0[j] = a0.algebraic_mul(bj).algebraic_add(r0[j]);
+                r1[j] = a1.algebraic_mul(bj).algebraic_add(r1[j]);
+                r2[j] = a2.algebraic_mul(bj).algebraic_add(r2[j]);
+                r3[j] = a3.algebraic_mul(bj).algebraic_add(r3[j]);
             }
         }
         i += MR;
     }
     // Remainder rows (M not a multiple of MR).
     while i < m {
-        let crow = &mut c[i * n..i * n + n];
-        for p in 0..k {
-            let aik = a[i * k + p];
-            let brow = &b[p * n..p * n + n];
-            for j in 0..n {
-                crow[j] += aik * brow[j];
-            }
-        }
+        vec_mat_acc(&a[i * k..(i + 1) * k], b, &mut c[i * n..(i + 1) * n]);
         i += 1;
+    }
+}
+
+/// `acc += x · W` for one row `x` (`[k]`) and `W` (`[k, n]`). Four weight rows
+/// per pass over `acc`, so its L1 traffic is a quarter of the weight stream's.
+pub fn vec_mat_acc(x: &[f32], w: &[f32], acc: &mut [f32]) {
+    let n = acc.len();
+    debug_assert_eq!(w.len(), x.len() * n);
+    let mut xs = x.chunks_exact(4);
+    let mut ws = w.chunks_exact(4 * n);
+    for (x4, w4) in (&mut xs).zip(&mut ws) {
+        let (w0, rest) = w4.split_at(n);
+        let (w1, rest) = rest.split_at(n);
+        let (w2, w3) = rest.split_at(n);
+        let (a0, a1, a2, a3) = (x4[0], x4[1], x4[2], x4[3]);
+        for ((((o, &b0), &b1), &b2), &b3) in acc.iter_mut().zip(w0).zip(w1).zip(w2).zip(w3) {
+            let s = a0.algebraic_mul(b0).algebraic_add(a1.algebraic_mul(b1));
+            let t = a2.algebraic_mul(b2).algebraic_add(a3.algebraic_mul(b3));
+            *o = o.algebraic_add(s.algebraic_add(t));
+        }
+    }
+    for (&a, wr) in xs.remainder().iter().zip(ws.remainder().chunks_exact(n)) {
+        for (o, &b) in acc.iter_mut().zip(wr) {
+            *o = a.algebraic_mul(b).algebraic_add(*o);
+        }
     }
 }
 
@@ -148,10 +166,10 @@ fn nt_serial(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32], 
             let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
             for p in 0..k {
                 let bp = brow[p];
-                s0 += a0[p] * bp;
-                s1 += a1[p] * bp;
-                s2 += a2[p] * bp;
-                s3 += a3[p] * bp;
+                s0 = a0[p].algebraic_mul(bp).algebraic_add(s0);
+                s1 = a1[p].algebraic_mul(bp).algebraic_add(s1);
+                s2 = a2[p].algebraic_mul(bp).algebraic_add(s2);
+                s3 = a3[p].algebraic_mul(bp).algebraic_add(s3);
             }
             for (r, s) in [s0, s1, s2, s3].into_iter().enumerate() {
                 let idx = (i + r) * n + j;
@@ -164,10 +182,7 @@ fn nt_serial(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32], 
         let arow = &a[i * k..i * k + k];
         for j in 0..n {
             let brow = &b[j * k..j * k + k];
-            let mut acc = 0.0;
-            for p in 0..k {
-                acc += arow[p] * brow[p];
-            }
+            let acc = super::dot(arow, brow);
             let idx = i * n + j;
             c[idx] = if beta == 0.0 {
                 acc
@@ -205,10 +220,10 @@ fn tn_rows(
             let (a0, a1, a2, a3) = (arow[0], arow[1], arow[2], arow[3]);
             for j in 0..n {
                 let bj = brow[j];
-                r0[j] += a0 * bj;
-                r1[j] += a1 * bj;
-                r2[j] += a2 * bj;
-                r3[j] += a3 * bj;
+                r0[j] = a0.algebraic_mul(bj).algebraic_add(r0[j]);
+                r1[j] = a1.algebraic_mul(bj).algebraic_add(r1[j]);
+                r2[j] = a2.algebraic_mul(bj).algebraic_add(r2[j]);
+                r3[j] = a3.algebraic_mul(bj).algebraic_add(r3[j]);
             }
         }
         i += MR;
@@ -219,7 +234,7 @@ fn tn_rows(
             let akm = a[p * m + i0 + i];
             let brow = &b[p * n..p * n + n];
             for j in 0..n {
-                crow[j] += akm * brow[j];
+                crow[j] = akm.algebraic_mul(brow[j]).algebraic_add(crow[j]);
             }
         }
         i += 1;

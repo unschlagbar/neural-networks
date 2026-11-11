@@ -18,6 +18,28 @@ pub struct Tensor {
     pub data: Vec<f32>,
 }
 
+/// `Σ a·b`. Algebraic ops let LLVM reassociate the sum into vector lanes and
+/// fuse each product into an FMA; plain `+` keeps a serial dependency chain.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .fold(0.0, |s, (&x, &y)| s.algebraic_add(x.algebraic_mul(y)))
+}
+
+/// `Σ x²`, vectorized like [`dot`].
+#[inline]
+pub fn sum_sq(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |s, &v| s.algebraic_add(v.algebraic_mul(v)))
+}
+
+/// `Σ x`, vectorized like [`dot`].
+#[inline]
+pub fn sum(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |s, &v| s.algebraic_add(v))
+}
+
 /// Copy `dims` into a zero-filled `[usize; MAX_RANK]`, checking the rank bound.
 #[inline]
 fn shape_array(dims: &[usize]) -> [usize; MAX_RANK] {

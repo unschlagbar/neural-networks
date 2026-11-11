@@ -19,7 +19,9 @@ use crate::{
         TRAIN_DATA, VAL_DATA, WARMUP_WINDOWS, WORDS_PER_SEQ,
     },
     cpu::{hierarchical::Hierarchical, optim::AdamCfg},
-    pretrain_progress, sft, sft_progress,
+    pretrain_progress::{self, PretrainProgress},
+    sft,
+    sft_progress::{self, SftProgress},
     tokenizer_utf8::Utf8Tokenizer,
 };
 
@@ -51,13 +53,8 @@ pub fn train_hierarchical(model_path: &str) {
     }
 
     // A resumed run already knows which corpus it walks; only a new one asks.
-    let corpus_root = match pretrain_progress::load(model_path) {
-        Some(p) => {
-            println!("Found a progress file — continuing on '{}'.", p.corpus);
-            p.corpus
-        }
-        None => pretrain_progress::ask_corpus(TRAIN_DATA),
-    };
+    let cursor = model.progress.get::<PretrainProgress>();
+    let corpus_root = pretrain_progress::choose_corpus(cursor.as_ref(), EPOCHS, TRAIN_DATA);
     let corpus = match pretrain_progress::Corpus::open(&corpus_root) {
         Ok(c) => c,
         Err(e) => {
@@ -81,7 +78,7 @@ pub fn train_hierarchical(model_path: &str) {
     state.set_defer_log_flush(true);
     let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY);
 
-    let start = pretrain_progress::resume_or_fresh(model_path, &corpus, model.step_count, EPOCHS);
+    let start = pretrain_progress::resume_or_fresh(cursor.as_ref(), &corpus, EPOCHS);
     let mut progress = start.progress;
     let start_epoch = progress.epoch;
     let start_file = start.file;
@@ -186,7 +183,7 @@ pub fn train_hierarchical(model_path: &str) {
                         time = Instant::now();
                     }
                     if state.save() {
-                        save_pretrain(&model, &mut state, &mut progress);
+                        save_pretrain(&mut model, &mut state, &progress);
                     }
                 }
                 skip = 0;
@@ -196,10 +193,6 @@ pub fn train_hierarchical(model_path: &str) {
             progress.file = corpus.name_of(file_index + 1);
             progress.done = 0;
             progress.windows = 0;
-            progress.step = state.step;
-            if let Err(e) = pretrain_progress::save(state.save_path(), &progress) {
-                eprintln!("progress save failed: {e}");
-            }
         }
 
         println!("Epoch {epoch} took {:.1?}", epoch_start.elapsed());
@@ -207,27 +200,20 @@ pub fn train_hierarchical(model_path: &str) {
         progress.files_done = 0;
         progress.file = corpus.name_of(0);
         progress.done = 0;
-        progress.step = state.step;
-        if let Err(e) = pretrain_progress::save(state.save_path(), &progress) {
-            eprintln!("progress save failed: {e}");
-        }
     }
 
-    save_pretrain(&model, &mut state, &mut progress);
+    save_pretrain(&mut model, &mut state, &progress);
     println!(
-        "Run complete — '{}' says the corpus is finished; delete it or point the \
-         next run at another corpus.",
-        pretrain_progress::progress_path(state.save_path()).display()
+        "Run complete — the checkpoint records '{}' as finished; point the next run \
+         at another corpus.",
+        corpus.root
     );
 }
 
-/// Save the weights, then the log rows and the progress sidecar, so neither runs
-/// ahead of the checkpoint.
-fn save_pretrain(
-    model: &Hierarchical,
-    state: &mut TrainingState,
-    progress: &mut pretrain_progress::PretrainProgress,
-) {
+/// Save the weights with the corpus position in the header, then the log rows,
+/// so the log never runs ahead of the checkpoint.
+fn save_pretrain(model: &mut Hierarchical, state: &mut TrainingState, progress: &PretrainProgress) {
+    model.progress.set(progress);
     match model.save(state.save_path()) {
         Ok(()) => {
             state.flush_log();
@@ -236,10 +222,6 @@ fn save_pretrain(
                 println!("  bpb {bpb:.3} | word loss {word:.3}");
             }
             println!("  trained on: {}", model.seen.save_line());
-            progress.step = state.step;
-            if let Err(e) = pretrain_progress::save(state.save_path(), progress) {
-                eprintln!("progress save failed: {e}");
-            }
         }
         Err(e) => eprintln!("save failed: {e}"),
     }
@@ -304,8 +286,12 @@ pub fn train_sft(model_path: &str) {
     state.set_defer_log_flush(true);
     let mut opt = AdamCfg::new(SFT_LR, crate::config::BACKBONE_WEIGHT_DECAY);
 
-    let mut progress =
-        sft_progress::resume_or_fresh(model_path, examples.len(), model.step_count, SFT_EPOCHS);
+    let mut progress = sft_progress::resume_or_fresh(
+        model.progress.get::<SftProgress>().as_ref(),
+        examples.len(),
+        model.step_count,
+        SFT_EPOCHS,
+    );
     // Warmup counts from where this fine-tune began, not from the checkpoint's step.
     state.schedule = LrSchedule::sft(progress.origin);
     let start_epoch = progress.epoch;
@@ -364,32 +350,28 @@ pub fn train_sft(model_path: &str) {
                 time = Instant::now();
             }
             if state.save() {
-                save_sft(&model, model_path, &mut state, &mut progress);
+                save_sft(&mut model, model_path, &mut state, &progress);
             }
         }
         println!("SFT epoch {epoch} took {:.1?}", epoch_start.elapsed());
         // The recorded position is the START of the next epoch.
         progress.epoch = epoch + 1;
         progress.done = 0;
-        save_sft(&model, model_path, &mut state, &mut progress);
+        save_sft(&mut model, model_path, &mut state, &progress);
     }
-    // Every epoch done: drop the sidecar so the next run starts fresh.
-    sft_progress::clear(model_path);
 }
 
-fn save_sft(
-    model: &Hierarchical,
-    model_path: &str,
-    state: &mut TrainingState,
-    progress: &mut sft_progress::SftProgress,
-) {
+/// Save the weights with the SFT position in the header. Once every epoch is done
+/// the position is dropped, so the next run starts a new fine-tune.
+fn save_sft(model: &mut Hierarchical, model_path: &str, state: &mut TrainingState, progress: &SftProgress) {
+    if progress.epoch > SFT_EPOCHS {
+        model.progress.clear::<SftProgress>();
+    } else {
+        model.progress.set(progress);
+    }
     match model.save(model_path) {
         Ok(()) => {
             state.flush_log();
-            progress.step = state.step;
-            if let Err(e) = sft_progress::save(model_path, progress) {
-                eprintln!("progress save failed: {e}");
-            }
             println!("saved -> {model_path}");
             println!("  trained on: {}", model.seen.save_line());
         }
