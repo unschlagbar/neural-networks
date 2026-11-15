@@ -1,5 +1,4 @@
 use std::{
-    f32::consts::PI,
     fs::File,
     io::{BufWriter, Write},
     time::Instant,
@@ -13,8 +12,8 @@ use crate::{
     batches::ChunkedWordDataSet,
     checkpoint::ModelCfg,
     config::{
-        BATCH_SIZE, CHUNK_BYTES, DECAY_WINDOWS, EPOCHS, GRAD_CLIP_NORM, LOG_EVERY, LR,
-        MAX_WINDOW_TOKENS, MIN_LR, MIN_WORDS_PER_SEQ, RESUME_WARMUP_WINDOWS, SAVE_EVERY, SEQ_LEN,
+        BATCH_SIZE, CHUNK_BYTES, EPOCHS, GRAD_CLIP_NORM, LOG_EVERY, LR,
+        MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, RESUME_WARMUP_WINDOWS, SAVE_EVERY, SEQ_LEN,
         SFT_BATCH_SIZE, SFT_DATA, SFT_EPOCHS, SFT_LR, SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS,
         TRAIN_DATA, VAL_DATA, WARMUP_WINDOWS, WORDS_PER_SEQ,
     },
@@ -437,14 +436,12 @@ pub fn validate_hierarchical(model_path: &str) {
 
 /// The LR curve a run follows. Positions are counted in windows since
 /// `origin`, so a fine-tune that resumes a checkpoint at step 400k still warms
-/// up from the start of its own run. `warmup_windows == 0` disables the ramp
-/// and `decay_windows == 0` the cosine, each leaving the rate at `lr`.
+/// up from the start of its own run. After the warmup the rate holds at `lr`
+/// (the stable phase of WSD); `warmup_windows == 0` disables the ramp.
 #[derive(Clone, Copy, Debug)]
 pub struct LrSchedule {
     pub origin: usize,
     pub warmup_windows: usize,
-    pub decay_windows: usize,
-    pub min_lr: f32,
     /// A second linear ramp from `rewarm_origin`, multiplied onto the curve above;
     /// `rewarm_windows == 0` disables it. A resumed run restarts its AdamW moments at
     /// zero, so its first steps are sign-like and need a low rate.
@@ -453,13 +450,11 @@ pub struct LrSchedule {
 }
 
 impl LrSchedule {
-    /// Pretraining: long warmup, cosine decay to `MIN_LR`, counted from step 0.
+    /// Pretraining: warmup counted from step 0, then hold.
     pub fn pretrain() -> Self {
         Self {
             origin: 0,
             warmup_windows: WARMUP_WINDOWS,
-            decay_windows: DECAY_WINDOWS,
-            min_lr: MIN_LR,
             rewarm_origin: 0,
             rewarm_windows: 0,
         }
@@ -479,8 +474,6 @@ impl LrSchedule {
         Self {
             origin,
             warmup_windows: crate::config::SFT_WARMUP_WINDOWS,
-            decay_windows: 0,
-            min_lr: 0.0,
             rewarm_origin: 0,
             rewarm_windows: 0,
         }
@@ -493,8 +486,6 @@ pub struct TrainingState {
     pub lr: f32,
     pub schedule: LrSchedule,
     current_lr: f32,
-    warmup_lr: f32,
-    decay_lr: f32,
     loss: f32,
     loss_steps: usize,
     pub print_interval: usize,
@@ -530,8 +521,6 @@ impl TrainingState {
             lr: LR,
             schedule: LrSchedule::pretrain(),
             current_lr: LR,
-            warmup_lr: LR,
-            decay_lr: LR,
             loss: 0.0,
             loss_steps: 0,
             batch_size: BATCH_SIZE,
@@ -644,18 +633,11 @@ impl TrainingState {
         if self.step.is_multiple_of(self.batch_size) {
             let sched = self.schedule;
             let windows = self.step.saturating_sub(sched.origin) as f32;
-            self.warmup_lr = if sched.warmup_windows == 0 {
+            self.current_lr = if sched.warmup_windows == 0 {
                 self.lr
             } else {
                 self.lr * (windows / sched.warmup_windows as f32).min(1.0)
             };
-            self.decay_lr = if sched.decay_windows == 0 {
-                self.lr
-            } else {
-                let t = (windows / sched.decay_windows as f32).min(1.0);
-                sched.min_lr + 0.5 * (self.lr - sched.min_lr) * (1.0 + (PI * t).cos())
-            };
-            self.current_lr = self.warmup_lr.min(self.decay_lr);
             if sched.rewarm_windows > 0 {
                 let since = self.step.saturating_sub(sched.rewarm_origin) as f32;
                 self.current_lr *= (since / sched.rewarm_windows as f32).min(1.0);

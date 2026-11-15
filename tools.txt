@@ -1,0 +1,43 @@
+Time and planning
+
+get_time: current date, time, weekday, timezone
+date_calc: “days until Dec 24,” “what date is in 3 weeks”
+set_timer / set_alarm / list_timers / cancel_timer
+add_reminder / list_reminders (stored in SQLite)
+calendar_read / calendar_add (local .ics file)
+todo_add / todo_list / todo_done
+
+
+Math and conversion
+
+calculate: expression evaluator (the Rust crate meval or evalexpr)
+convert_units: length, weight, temperature, data sizes, time
+
+
+Files and code
+
+list_dir / read_file / search_files / write_file (ask for confirmation before overwriting)
+cargo_run / cargo_test / cargo_check / cargo_clippy: returns compiler errors to the model
+run_shell: with an allowlist plus confirmation for anything destructive
+git_status / git_diff / git_log
+
+
+System
+
+system_status: CPU, RAM, disk, battery, temperatures (the sysinfo crate)
+network_status: online or offline, IP address
+open_app / media_control (play, pause, next, volume)
+clipboard_read / clipboard_write
+screenshot plus local OCR (optional, using Tesseract)
+
+
+Home
+
+Home controll lights...
+
+
+Internet
+
+Wheater
+Websearch
+News

@@ -21,11 +21,10 @@ pub const MAX_WINDOW_TOKENS: usize = WORDS_PER_SEQ * 7;
 // Training schedule
 
 pub const LR: f32 = 1e-4;
-pub const MIN_LR: f32 = 1e-5;
-// Warmup/decay horizons count *windows* (data seen), not optimizer steps, so
+// WSD schedule: warmup, then `LR` held until a cooldown is branched off a
+// checkpoint. Warmup counts *windows* (data seen), not optimizer steps, so
 // BATCH_SIZE does not reshape the curve over the corpus.
 pub const WARMUP_WINDOWS: usize = 1_200;
-pub const DECAY_WINDOWS: usize = 1_500_000;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
 pub const BATCH_SIZE: usize = 8;
@@ -68,8 +67,8 @@ pub const TOOL_TEMPERATURE: f32 = 0.1;
 
 // Model dimensions
 
-pub const CHAR_HIDDEN: usize = 320;
-pub const OUT_HIDDEN: usize = 320;
+pub const CHAR_HIDDEN: usize = 384;
+pub const OUT_HIDDEN: usize = 384;
 pub const WORD_HIDDEN: usize = 1280;
 
 /// SwiGLU inner width: the `8·hidden/3` paper default rounded up to a multiple

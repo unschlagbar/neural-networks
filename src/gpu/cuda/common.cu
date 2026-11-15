@@ -407,26 +407,39 @@ extern "C" __global__ void grad_clip_scale(const float* part, int count, float m
 #define ADAM_QPT (ADAM_QBLOCK / ADAM_QTHREADS)
 #define ADAM_QWARPS (ADAM_QTHREADS / 32)
 
-// Smallest code >= x in a sorted 256-entry map, for x in [0, 1]. Used for `v`: a
-// stored `v` below the true one divides the update by too little, and one rounded to
-// zero next to a surviving `m` moves the element by up to ~30x lr every step. Rounding
-// up can only shrink an update.
-__device__ __forceinline__ unsigned char q_encode_up(const float* map, float x) {
+// Smallest code >= x in a sorted 256-entry map, for x in [0, 1].
+__device__ __forceinline__ int q_ceil(const float* map, float x) {
     int lo = 0, hi = 255;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
         if (map[mid] < x) lo = mid + 1; else hi = mid;
     }
-    return (unsigned char)lo;
+    return lo;
+}
+
+__device__ __forceinline__ float q_uniform(unsigned int k, unsigned int seed) {
+    unsigned int h = k * 0x9e3779b1u ^ seed * 0x85ebca77u;
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return (h >> 8) * (1.0f / 16777216.0f);
+}
+
+// Stochastic rounding between the two codes around x, for `v`. Beta2 moves `v` by at
+// most 0.1% a step, far below a code's spacing, so any deterministic rounding freezes
+// it; only an unbiased one lets it decay. A live `v` never takes code 0: zero next to a
+// surviving `m` would step the element by up to ~30x lr.
+__device__ __forceinline__ unsigned char q_encode_sr(const float* map, float x, float u) {
+    int hi = q_ceil(map, x);
+    if (hi == 0) return 0;
+    float lo_v = map[hi - 1], hi_v = map[hi];
+    int c = (u * (hi_v - lo_v) < x - lo_v) ? hi : hi - 1;
+    return (unsigned char)(c == 0 && x > 0.0f ? 1 : c);
 }
 
 // Nearest code in a sorted 256-entry map.
 __device__ __forceinline__ unsigned char q_encode(const float* map, float x) {
-    int lo = 0, hi = 255;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (map[mid] < x) lo = mid + 1; else hi = mid;
-    }
+    int lo = q_ceil(map, x);
     if (lo > 0 && (x - map[lo - 1]) < (map[lo] - x)) lo--;
     return (unsigned char)lo;
 }
@@ -487,7 +500,7 @@ extern "C" __global__ void adamw_arena_q8(float* param, const float* grad,
                                           const float* smap, const float* umap,
                                           float lr, float b1, float b2, float eps, float wd,
                                           float bc1, float bc2, float clip,
-                                          int decay_end, int n) {
+                                          int decay_end, int n, unsigned int seed) {
     __shared__ float red[2 * (ADAM_QWARPS + 1)];
     __shared__ float map_s[512];
     for (int i = threadIdx.x; i < 256; i += ADAM_QTHREADS) {
@@ -530,7 +543,7 @@ extern "C" __global__ void adamw_arena_q8(float* param, const float* grad,
         int k = base + i * ADAM_QTHREADS + threadIdx.x;
         if (k < n) {
             mq[k] = q_encode(map_s, mn[i] * rm);
-            vq[k] = q_encode_up(map_s + 256, vn[i] * rv);
+            vq[k] = q_encode_sr(map_s + 256, vn[i] * rv, q_uniform(k, seed));
         }
     }
 }

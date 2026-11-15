@@ -220,6 +220,7 @@ impl ParamArena {
         let (lr, b1, b2, eps, wd) = (cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.weight_decay);
         let clip = cfg.clip;
         let (decay_end, n) = (self.decay_end as i32, self.step_end as i32);
+        let seed = cfg.t as u32;
         let Moments {
             m,
             v,
@@ -249,7 +250,8 @@ impl ParamArena {
             .arg(&bc2)
             .arg(&clip)
             .arg(&decay_end)
-            .arg(&n);
+            .arg(&n)
+            .arg(&seed);
         unsafe { lb.launch(qblock_cfg(self.step_end)) }.expect("adamw_arena_q8");
         self.zero_grad(gpu);
     }
@@ -766,7 +768,7 @@ mod tests {
     }
 
     /// An element far below its range's absmax must not step further than fp32 AdamW
-    /// steps it: `v` rounds up, so quantization can only shrink a step.
+    /// steps it: a live `v` below the smallest code is stored as that code, never 0.
     #[test]
     fn small_moments_never_step_further_than_fp32() {
         let Some(gpu) = super::super::test_gpu() else {
@@ -817,6 +819,63 @@ mod tests {
                 "element {i}: q8 moved {dq}, fp32 {df}"
             );
         }
+    }
+
+    /// Over thousands of steps a quantized `v` must keep tracking the fp32 one. With
+    /// beta2 = 0.999 one step moves `v` by at most 0.1%, far below a code's spacing,
+    /// so a biased rounding of `v` freezes it at its running maximum relative to the
+    /// range absmax and every non-max element steps several times too short.
+    #[test]
+    fn q8_v_tracks_fp32_over_a_long_run() {
+        let Some(gpu) = super::super::test_gpu() else {
+            return;
+        };
+        let n = QBLOCK;
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut uniform = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let mut normal = move || {
+            let (a, b) = (uniform(), uniform());
+            (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+        };
+        // Log-normal per-element gradient scales and a mean, so the displacement is
+        // drift rather than a random walk.
+        let sig: Vec<f32> = (0..n).map(|_| normal().exp()).collect();
+        let zeros = || GTensor::zeros(&gpu, &[n]);
+        let mut q8 = [zeros(), zeros(), zeros(), zeros()];
+        let mut fp32 = [zeros(), zeros(), zeros(), zeros()];
+        let [p, g, m, v] = &mut q8;
+        let mut arena =
+            ParamArena::bind(&gpu, vec![ParamSlot::new(p, g, m, v, ParamKind::NoDecay)]);
+        // Small enough that the parameters cannot feed back into anything.
+        let mut cfg = AdamCfg::new(1e-6, 0.0);
+        cfg.clip = f32::INFINITY;
+        for step in 0..3000 {
+            let grad: Vec<f32> = sig.iter().map(|s| s * (0.5 + normal())).collect();
+            let src = GTensor::from_host(&gpu, &Tensor::new(&[n], grad));
+            q8[1].copy_from(&gpu, &src);
+            fp32[1].copy_from(&gpu, &src);
+            cfg.t = step + 1;
+            arena.step(&gpu, &cfg);
+            let [p, g, m, v] = &mut fp32;
+            step_slots(
+                &gpu,
+                &mut [ParamSlot::new(p, g, m, v, ParamKind::NoDecay)],
+                &cfg,
+            );
+        }
+        let (a, b) = (q8[0].to_host(&gpu).data, fp32[0].to_host(&gpu).data);
+        let mut ratio: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x / y).collect();
+        ratio.sort_by(f32::total_cmp);
+        let median = ratio[n / 2];
+        assert!(
+            (0.9..1.1).contains(&median),
+            "q8 displacement is {median}x the fp32 one (median over the range)"
+        );
     }
 
     /// What the 8-bit moments actually cost, over a run rather than a step: the two
