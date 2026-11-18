@@ -323,6 +323,8 @@ extern "C" __global__ void rms_norm_backward_slab(const float* dy, const slab_t*
 
 // Fused softmax + cross-entropy. One thread per row. Writes dlogits = (p - onehot)/B
 // in place and the per-row loss -ln p_target into row_loss (host sums * inv_b).
+// The target's gradient is -sum_{j!=t} p_j, not p_t - 1: once every margin passes
+// ~16.6 the fp32 sum rounds to 1 and p_t - 1 would be exactly 0.
 extern "C" __global__ void softmax_ce(const float* logits, const unsigned* targets,
                                       float* dlogits, float* row_loss,
                                       int c, float inv_b, int b) {
@@ -330,16 +332,18 @@ extern "C" __global__ void softmax_ce(const float* logits, const unsigned* targe
     if (r >= b) return;
     const float* z = logits + r * c;
     float* d = dlogits + r * c;
+    unsigned t = targets[r];
     float mx = -1e30f;
     for (int j = 0; j < c; ++j) mx = fmaxf(mx, z[j]);
-    float sum = 0.0f;
-    for (int j = 0; j < c; ++j) sum += expf(z[j] - mx);
-    unsigned t = targets[r];
-    float p_t = expf(z[t] - mx) / sum;
-    row_loss[r] = -logf(fmaxf(p_t, 1e-30f));
+    float sum = 0.0f, off = 0.0f;
     for (int j = 0; j < c; ++j) {
-        float p = expf(z[j] - mx) / sum;
-        if ((unsigned)j == t) p -= 1.0f;
+        float e = expf(z[j] - mx);
+        sum += e;
+        if ((unsigned)j != t) off += e;
+    }
+    row_loss[r] = z[t] == mx ? log1pf(off) : (mx - z[t]) + logf(sum);
+    for (int j = 0; j < c; ++j) {
+        float p = (unsigned)j == t ? -off / sum : expf(z[j] - mx) / sum;
         d[j] = p * inv_b;
     }
 }

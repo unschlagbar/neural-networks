@@ -1,10 +1,16 @@
 //! One contiguous device allocation holding every parameter of a model.
 
+use std::io::{self, Read, Write};
+
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
 use super::temp::TempCache;
 use super::{GTensor, Gpu, ops};
+use crate::checkpoint::ArenaExtent;
 use crate::cpu::optim::AdamCfg;
+
+/// Moment bytes staged through host memory per copy when saving or loading.
+const MOMENT_CHUNK: usize = 64 << 20;
 
 /// How the optimizer treats a parameter.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -271,6 +277,79 @@ impl ParamArena {
             ..
         } = &self.moments;
         m.len() + v.len() + (m_scale.len() + v_scale.len()) * 4
+    }
+
+    /// The extent the optimizer trailer records, so a load can refuse moments that
+    /// belong to a different parameter order.
+    pub fn extent(&self) -> ArenaExtent {
+        ArenaExtent {
+            decay_end: self.decay_end as u64,
+            step_end: self.step_end as u64,
+        }
+    }
+
+    /// Write the raw quantized moments: `m` and `v` bytes, then the `m` and `v`
+    /// scales as little-endian f32, each `step_end` elements long.
+    pub fn write_moments(&self, gpu: &Gpu, w: &mut impl Write) -> io::Result<()> {
+        let n = self.step_end;
+        let blocks = n.div_ceil(QBLOCK);
+        let Moments { m, v, m_scale, v_scale, .. } = &self.moments;
+        for q in [m, v] {
+            for at in (0..n).step_by(MOMENT_CHUNK) {
+                let end = (at + MOMENT_CHUNK).min(n);
+                let host = gpu.stream.clone_dtoh(&q.slice(at..end)).expect("moment D2H");
+                w.write_all(&host)?;
+            }
+        }
+        for s in [m_scale, v_scale] {
+            let host = gpu.stream.clone_dtoh(&s.slice(..blocks)).expect("moment scale D2H");
+            let bytes: Vec<u8> = host.iter().flat_map(|x| x.to_le_bytes()).collect();
+            w.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the moments with what [`write_moments`](Self::write_moments) wrote
+    /// for an arena of the same [`extent`](Self::extent). On an error the moments are
+    /// left partly written; [`reset_moments`](Self::reset_moments) restores a clean start.
+    pub fn read_moments(&mut self, gpu: &Gpu, r: &mut impl Read) -> io::Result<()> {
+        let n = self.step_end;
+        let blocks = n.div_ceil(QBLOCK);
+        let Moments { m, v, m_scale, v_scale, .. } = &mut self.moments;
+        let mut host = vec![0u8; MOMENT_CHUNK.min(n)];
+        for q in [m, v] {
+            for at in (0..n).step_by(MOMENT_CHUNK) {
+                let end = (at + MOMENT_CHUNK).min(n);
+                let h = &mut host[..end - at];
+                r.read_exact(h)?;
+                gpu.stream
+                    .memcpy_htod(&*h, &mut q.slice_mut(at..end))
+                    .expect("moment H2D");
+            }
+        }
+        let mut bytes = vec![0u8; blocks * 4];
+        for s in [m_scale, v_scale] {
+            r.read_exact(&mut bytes)?;
+            let host: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            gpu.stream
+                .memcpy_htod(&host, &mut s.slice_mut(..blocks))
+                .expect("moment scale H2D");
+        }
+        Ok(())
+    }
+
+    /// Zero both moments, as a fresh run starts them.
+    pub fn reset_moments(&mut self, gpu: &Gpu) {
+        let Moments { m, v, m_scale, v_scale, .. } = &mut self.moments;
+        for s in [m_scale, v_scale] {
+            gpu.stream.memset_zeros(s).expect("zero moment scales");
+        }
+        for q in [m, v] {
+            gpu.stream.memset_zeros(q).expect("zero moments");
+        }
     }
 
     /// Clear every gradient, frozen parameters included.

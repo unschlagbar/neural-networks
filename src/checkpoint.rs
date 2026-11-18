@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::Path,
 };
 
@@ -10,6 +10,55 @@ use crate::tensor::Tensor;
 
 pub const MAGIC: [u8; 4] = *b"HCK2";
 pub const VERSION: u32 = 2;
+/// Opens the optional trailer after the last tensor: the AdamW state of a training
+/// run. Readers that only want the parameters never read past the tensors.
+pub const OPTIM_MAGIC: [u8; 4] = *b"ADM1";
+
+/// One parameter arena's extent in the optimizer trailer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaExtent {
+    pub decay_end: u64,
+    pub step_end: u64,
+}
+
+/// The optimizer trailer's header: the AdamW step `t` the moments belong to, and each
+/// arena's extent. The arenas' raw moment bytes follow in the same order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimHeader {
+    pub t: u64,
+    pub arenas: Vec<ArenaExtent>,
+}
+
+impl OptimHeader {
+    fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(&OPTIM_MAGIC)?;
+        put_u64(w, self.t)?;
+        put_u64(w, self.arenas.len() as u64)?;
+        for a in &self.arenas {
+            put_u64(w, a.decay_end)?;
+            put_u64(w, a.step_end)?;
+        }
+        Ok(())
+    }
+
+    /// The rest of the header, after the magic.
+    fn read(r: &mut impl Read) -> io::Result<Self> {
+        let t = get_u64(r)?;
+        let n = get_usize(r)?;
+        if n > 64 {
+            return Err(invalid(format!("{n} arenas in the optimizer trailer")));
+        }
+        let arenas = (0..n)
+            .map(|_| {
+                Ok(ArenaExtent {
+                    decay_end: get_u64(r)?,
+                    step_end: get_u64(r)?,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { t, arenas })
+    }
+}
 
 /// The hierarchical model's widths and block counts. The kind of every block is
 /// [`Layout`]'s; [`Layout::standard`] is the pattern a new model is built with.
@@ -407,6 +456,23 @@ pub fn is_v2(path: impl AsRef<Path>) -> io::Result<bool> {
     }
 }
 
+/// Cut the optimizer trailer off the checkpoint at `path`, leaving the parameters
+/// only. Returns the bytes removed; 0 when there was no trailer.
+pub fn strip_optim(path: impl AsRef<Path>) -> io::Result<u64> {
+    let mut r = Reader::open(&path)?;
+    r.skip_rest()?;
+    let end = r.r.stream_position()?;
+    if r.optim()?.is_none() {
+        return Ok(0);
+    }
+    drop(r);
+    let f = std::fs::OpenOptions::new().write(true).open(&path)?;
+    let len = f.metadata()?.len();
+    f.set_len(end)?;
+    f.sync_all()?;
+    Ok(len - end)
+}
+
 /// Elements converted per write or read call.
 const CHUNK: usize = 1 << 18;
 
@@ -450,6 +516,16 @@ impl Writer {
             self.w.write_all(&self.bytes)?;
         }
         Ok(())
+    }
+
+    /// Start the optimizer trailer after the last tensor; the arenas' moment bytes go
+    /// into the returned writer, in `header.arenas` order.
+    pub fn optim(&mut self, header: &OptimHeader) -> io::Result<&mut impl Write> {
+        if self.left != 0 {
+            return Err(invalid(format!("{} declared tensors were never written", self.left)));
+        }
+        header.write(&mut self.w)?;
+        Ok(&mut self.w)
     }
 
     pub fn finish(mut self) -> io::Result<()> {
@@ -547,16 +623,44 @@ impl Reader {
         Ok(Tensor::new(&dims, data))
     }
 
-    /// Errors unless every tensor was read and nothing follows the last one.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// Skip every tensor not read yet.
+    pub fn skip_rest(&mut self) -> io::Result<()> {
+        while self.left > 0 {
+            self.skip()?;
+        }
+        Ok(())
+    }
+
+    /// After the last tensor: the optimizer trailer's header, with the reader
+    /// positioned at the first arena's moment bytes, or `None` at the end of the file.
+    pub fn optim(&mut self) -> io::Result<Option<OptimHeader>> {
         if self.left != 0 {
             return Err(invalid(format!("{} checkpoint tensors left unread", self.left)));
         }
-        let mut probe = [0u8; 1];
-        match self.r.read(&mut probe)? {
-            0 => Ok(()),
+        let mut magic = [0u8; 4];
+        let mut got = 0;
+        while got < 4 {
+            match self.r.read(&mut magic[got..])? {
+                0 => break,
+                k => got += k,
+            }
+        }
+        match got {
+            0 => Ok(None),
+            4 if magic == OPTIM_MAGIC => OptimHeader::read(&mut self.r).map(Some),
             _ => Err(invalid("trailing bytes after the last tensor".into())),
         }
+    }
+
+    /// The reader the optimizer trailer's moment bytes come from.
+    pub fn raw(&mut self) -> &mut impl Read {
+        &mut self.r
+    }
+
+    /// Errors unless every tensor was read and what follows the last one is nothing
+    /// or an optimizer trailer, which is not read.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.optim().map(drop)
     }
 }
 
@@ -768,6 +872,59 @@ mod tests {
         assert!(t.data.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
         r.finish().unwrap();
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The optimizer trailer round-trips, parameter-only readers pass over it, and
+    /// stripping it leaves a file without one.
+    #[test]
+    fn optim_trailer_is_optional_and_strippable() {
+        let path = std::env::temp_dir().join("checkpoint_v2_optim_trailer");
+        let path = path.to_str().unwrap();
+        let header = Header {
+            cfg: cfg(),
+            layout: Layout::standard(&cfg()),
+            step: 3,
+            seen: Seen::default(),
+            progress: Progress::default(),
+        };
+        let a = [1.0, 2.0, 3.0];
+        let optim = OptimHeader {
+            t: 41,
+            arenas: vec![
+                ArenaExtent { decay_end: 2, step_end: 3 },
+                ArenaExtent { decay_end: 0, step_end: 0 },
+            ],
+        };
+        let mut w = Writer::create(path, &header, 1).unwrap();
+        w.tensor(&[3], &a).unwrap();
+        w.optim(&optim).unwrap().write_all(&[7, 8, 9]).unwrap();
+        w.finish().unwrap();
+        let plain_len = {
+            let mut w = Writer::create(&format!("{path}.plain"), &header, 1).unwrap();
+            w.tensor(&[3], &a).unwrap();
+            w.finish().unwrap();
+            std::fs::metadata(format!("{path}.plain")).unwrap().len()
+        };
+
+        let mut r = Reader::open(path).unwrap();
+        r.next_tensor().unwrap();
+        r.finish().unwrap();
+
+        let mut r = Reader::open(path).unwrap();
+        r.skip_rest().unwrap();
+        assert_eq!(r.optim().unwrap(), Some(optim));
+        let mut bytes = Vec::new();
+        r.raw().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [7, 8, 9]);
+
+        assert!(strip_optim(path).unwrap() > 0);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), plain_len);
+        let mut r = Reader::open(path).unwrap();
+        r.skip_rest().unwrap();
+        assert_eq!(r.optim().unwrap(), None);
+        assert_eq!(strip_optim(path).unwrap(), 0);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.plain"));
     }
 
     /// A layout that disagrees with its config, or a tag this build does not know,

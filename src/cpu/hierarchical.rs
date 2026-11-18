@@ -9,7 +9,7 @@ use crate::config::{
     ENCODER_WEIGHT_DECAY, GROUP_MAX_ROWS, up_of,
 };
 use crate::cpu::block::{MLstmBlock, SLstmBlock};
-use crate::cpu::loss::softmax_rows;
+use crate::cpu::loss::ce_row;
 use crate::cpu::optim::AdamCfg;
 use crate::cpu::{Embedding, Linear, RmsNorm, SoftCap};
 use crate::tensor::Tensor;
@@ -475,14 +475,12 @@ impl Hierarchical {
 /// Summed cross-entropy of every row and its gradient `(softmax − onehot) · scale`.
 fn cross_entropy(capped: &Tensor, targets: &[usize], scale: f32) -> (f64, Tensor) {
     let vocab = capped.cols();
-    let mut probs = softmax_rows(capped);
+    let mut grad = Tensor::zeros(&[capped.rows(), vocab]);
     let mut loss = 0.0f64;
-    for (row, &t) in probs.data.chunks_mut(vocab).zip(targets) {
-        loss -= (row[t].max(1e-30) as f64).ln();
-        row[t] -= 1.0;
-        row.iter_mut().for_each(|v| *v *= scale);
+    for ((row, g), &t) in capped.data.chunks(vocab).zip(grad.data.chunks_mut(vocab)).zip(targets) {
+        loss += ce_row(row, g, t, scale) as f64;
     }
-    (loss, probs)
+    (loss, grad)
 }
 
 /// The cpu layers in the v2 checkpoint's layouts, which are the GPU model's: the

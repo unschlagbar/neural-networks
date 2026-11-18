@@ -66,14 +66,16 @@ def read(path):
 
 
 class Aligner:
-    def __init__(self, shift=0.0):
+    def __init__(self, shift=0.0, cpu=False):
         self.shift = shift
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device("cuda" if torch.cuda.is_available() and not cpu else "cpu")
+        # Half precision is a GPU saving; on the CPU it is slower, where it runs at all.
+        self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         if self.device.type == "cuda":
             # Next to a training run: the allocator's cache grew to 2.7 GB per
             # process on its own and pushed the trainer out of memory.
             torch.cuda.set_per_process_memory_fraction(0.25)
-        self.model = MMS_FA.get_model(with_star=False).to(self.device).half().eval()
+        self.model = MMS_FA.get_model(with_star=False).to(self.device, self.dtype).eval()
         self.tokenizer = MMS_FA.get_tokenizer()
         self.aligner = MMS_FA.get_aligner()
 
@@ -82,7 +84,7 @@ class Aligner:
         """Each word's end in seconds, or None."""
         if len(audio) > MAX_SECONDS * SR:
             return None
-        wave = torch.from_numpy(audio).to(self.device).half()[None]
+        wave = torch.from_numpy(audio).to(self.device, self.dtype)[None]
         try:
             emission, _ = self.model(wave)
         except torch.OutOfMemoryError:
@@ -234,11 +236,13 @@ def main():
     p.add_argument("--lengths-dir", help="the take dir as the trainer names it (e.g. ../../training_data/common_voice)")
     p.add_argument("--only-new", action="store_true",
                    help="leave takes that already have an alignment as they are")
+    p.add_argument("--cpu", action="store_true",
+                   help="align on the CPU, leaving the GPU to a training run")
     p.add_argument("--shift", type=float, default=0.0,
                    help="seconds added to every word end (MMS ends ~30 ms before MFA), "
                         "never past the next word's start")
     args = p.parse_args()
-    al = Aligner(args.shift)
+    al = Aligner(args.shift, args.cpu)
     if args.librispeech:
         librispeech(args, al)
     if args.takes:

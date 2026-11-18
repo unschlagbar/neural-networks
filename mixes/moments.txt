@@ -1,0 +1,33 @@
+# Moments from the user's own day, one per line, read as seeds by
+# ideas.matrix. Write the situation, not the request: what is going on and
+# what is in front of them. Add one whenever real use of Jarvis shows a gap.
+a training run has been going for hours and the loss curve just jumped
+cargo build fails after pulling changes in a project they have not touched for a week
+it is late at night, they are still at the desk and should have stopped an hour ago
+they just sat down with coffee and do not remember where they left off yesterday
+a friend wants to play Minecraft but a training job is still holding the GPU
+the room got dark while they were reading and they did not notice
+they are cooking from an American recipe that measures in cups and Fahrenheit
+music is too loud while a call is about to start
+they cannot decide what to eat tonight and are tired of deciding
+they wrote a kernel that is slower than the one it replaced
+a test passes locally but they suspect it is flaky
+they are about to leave the house and it looks grey outside
+they keep forgetting to buy something and remembered it again just now
+the fan is loud and the machine feels slow for no obvious reason
+they read a paper abstract and are not sure it applies to their model
+they are reviewing a diff they wrote yesterday and do not like it
+a clipboard full of an error message they copied from another window
+they set a timer earlier and cannot remember what it was for
+they are bored between two compile runs
+something went wrong with the network and a download stalled
+they finished a big refactor and want to know if anything broke
+they have a meeting in a few days and keep losing track of how many
+an app they just installed does not show up where they expect it
+they told Jarvis something wrong a minute ago and only now noticed
+they are explaining their project to a friend and want a simple way to say it
+they are tired, a little frustrated, and just want to talk for a minute
+they want a second opinion on a design choice they already made
+the lamp is on although nobody is in the room anymore
+they are planning tomorrow and the to-do list has grown too long
+a headline caught their eye and they want to know what it is about

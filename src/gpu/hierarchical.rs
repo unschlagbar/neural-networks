@@ -407,6 +407,8 @@ pub struct Hierarchical {
 
     /// Optimizer step count, persisted with the checkpoint so training resumes.
     pub step_count: usize,
+    /// The AdamW `t` the moments were last stepped at; 0 while they are empty.
+    pub adam_t: u64,
     /// Cumulative chars/words this model has trained on (see `format::Seen`).
     /// Advanced by the training loops, persisted in the checkpoint.
     pub seen: Seen,
@@ -602,6 +604,7 @@ impl Hierarchical {
             dec_head,
             arenas: None,
             step_count: 0,
+            adam_t: 0,
             seen: Seen::default(),
             progress: checkpoint::Progress::default(),
             timer: PhaseTimer::new(&flags),
@@ -2206,6 +2209,7 @@ impl Hierarchical {
         );
         arenas.clip_pending = false;
         self.step_count += 1;
+        self.adam_t = cfg.t;
     }
 
     /// Clip the global L2 norm of the accumulated gradients to `max_norm` in the next
@@ -2242,7 +2246,8 @@ impl Hierarchical {
 
     /// Write a v2 checkpoint (`src/checkpoint.rs`): the config, the counters and
     /// every parameter in [`param_slots`](Self::param_slots) order, copied off the
-    /// device one tensor at a time.
+    /// device one tensor at a time, then the AdamW moments as the optimizer trailer
+    /// once a step has filled them.
     pub fn save(&mut self, gpu: &Gpu, path: &str) -> io::Result<()> {
         let header = checkpoint::Header {
             cfg: self.cfg,
@@ -2257,7 +2262,59 @@ impl Hierarchical {
             let t = slot.param.to_host(gpu);
             w.tensor(t.dims(), &t.data)?;
         }
+        drop(slots);
+        if let Some(arenas) = self.arenas.as_ref().filter(|_| self.adam_t > 0) {
+            let stages = arenas.stages();
+            let header = checkpoint::OptimHeader {
+                t: self.adam_t,
+                arenas: stages.iter().map(|(_, a)| a.extent()).collect(),
+            };
+            let out = w.optim(&header)?;
+            for (_, a) in stages {
+                a.write_moments(gpu, out)?;
+            }
+        }
         w.finish()
+    }
+
+    /// Restore the AdamW moments from the optimizer trailer of the checkpoint at
+    /// `path`, which must be the one this model was loaded from. Returns the `t` they
+    /// belong to, or `None` when the file has no trailer. On an error the moments are
+    /// zeroed, as if there had been none.
+    pub fn load_moments(&mut self, gpu: &Gpu, path: &str) -> io::Result<Option<u64>> {
+        let err = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{path}: {m}"));
+        let arenas = self
+            .arenas
+            .as_mut()
+            .expect("parameters were never bound — see Hierarchical::bind_params");
+        let mut r = checkpoint::Reader::open(path)?;
+        r.skip_rest()?;
+        let Some(header) = r.optim()? else {
+            return Ok(None);
+        };
+        let ours: Vec<_> = arenas.stages().iter().map(|(_, a)| a.extent()).collect();
+        if header.arenas != ours {
+            return Err(err(format!(
+                "optimizer moments are for arenas {:?}, the model has {ours:?}",
+                header.arenas
+            )));
+        }
+        let StageArenas {
+            encoder,
+            backbone,
+            decoder,
+            ..
+        } = arenas;
+        let mut stages = [encoder, backbone, decoder];
+        let read = stages.iter_mut().try_for_each(|a| a.read_moments(gpu, r.raw()));
+        if let Err(e) = read {
+            for a in stages.iter_mut() {
+                a.reset_moments(gpu);
+            }
+            return Err(err(format!("optimizer moments: {e}")));
+        }
+        self.adam_t = header.t;
+        Ok(Some(header.t))
     }
 
     /// Load a v2 checkpoint. `w_token` comes from the tokenizer and must agree with
@@ -2707,6 +2764,22 @@ mod tests {
             again.to_bits(),
             "reloaded model gives a different loss: {again} -> {reloaded}"
         );
+
+        assert_eq!(back.adam_t, 0, "load alone must not restore moments");
+        assert_eq!(back.load_moments(&gpu, path).expect("moments"), Some(opt.t));
+        let moments = |m: &Hierarchical| -> Vec<u8> {
+            let mut out = Vec::new();
+            for (_, a) in m.arenas.as_ref().unwrap().stages() {
+                a.write_moments(&gpu, &mut out).unwrap();
+            }
+            out
+        };
+        assert!(moments(&back) == moments(&model), "a moment changed in the round-trip");
+        opt.t += 1;
+        model.step(&gpu, &opt);
+        back.step(&gpu, &opt);
+        assert!(bits(&mut back) == bits(&mut model), "a resumed step differs");
+
         assert!(Hierarchical::load(&gpu, path, cfg.w_token + 1).is_err(), "[W] mismatch accepted");
         let _ = std::fs::remove_file(path);
     }

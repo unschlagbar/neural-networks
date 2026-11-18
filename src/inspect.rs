@@ -58,7 +58,7 @@ fn print_v2(path: &str) -> std::io::Result<()> {
     while r.remaining() > 0 {
         params += r.skip()?.iter().product::<usize>();
     }
-    r.finish()?;
+    let optim = r.optim()?;
 
     println!("\n{path}  (v2, hierarchical)");
     println!(
@@ -66,6 +66,17 @@ fn print_v2(path: &str) -> std::io::Result<()> {
         cfg.vocab, cfg.hc, cfg.wh, cfg.w_token, cfg.cap,
     );
     println!("{tensors} tensors, {params} parameters");
+    match optim {
+        Some(o) => {
+            let stepped: u64 = o.arenas.iter().map(|a| a.step_end).sum();
+            println!(
+                "AdamW moments at t = {}: {:.0} MB",
+                o.t,
+                (2 * stepped) as f64 / 1e6
+            );
+        }
+        None => println!("no AdamW moments"),
+    }
     println!("\ntrained on:");
     print!("{}", seen.report());
     if !progress.entries.is_empty() {

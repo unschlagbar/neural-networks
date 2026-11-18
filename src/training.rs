@@ -443,8 +443,8 @@ pub struct LrSchedule {
     pub origin: usize,
     pub warmup_windows: usize,
     /// A second linear ramp from `rewarm_origin`, multiplied onto the curve above;
-    /// `rewarm_windows == 0` disables it. A resumed run restarts its AdamW moments at
-    /// zero, so its first steps are sign-like and need a low rate.
+    /// `rewarm_windows == 0` disables it. A run resumed without saved AdamW moments
+    /// restarts them at zero, so its first steps are sign-like and need a low rate.
     pub rewarm_origin: usize,
     pub rewarm_windows: usize,
 }

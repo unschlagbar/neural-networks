@@ -133,13 +133,23 @@ extern "C" __global__ void ogate_fwd(const slab_t* o, const float* yhat, float* 
 
 // `ogate_fwd` writing `hconcat` narrow: its only reader is the output projection's
 // bf16 GEMM, forward and backward.
+// Four columns per thread.
 extern "C" __global__ void ogate_fwd_slab(const slab_t* o, const float* yhat, slab_t* hconcat,
                                           int d, int stride, int off) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int c = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= d) return;
     long long i = (long long)blockIdx.y * d + c;
-    float g = stable_sigmoid(slab_ld(o, (long long)blockIdx.y * stride + off + c));
-    slab_st(hconcat, i, g * yhat[i]);
+    long long oi = (long long)blockIdx.y * stride + off + c;
+    if (c + 4 <= d && (d & 3) == 0 && (stride & 3) == 0 && (off & 3) == 0 && slab4_ok(o)
+        && slab4_ok(hconcat) && ((unsigned long long)yhat & 15ull) == 0) {
+        float4 g = slab_ld4w(o, oi);
+        float4 y = *reinterpret_cast<const float4*>(yhat + i);
+        slab_st4w(hconcat, i, make_float4(stable_sigmoid(g.x) * y.x, stable_sigmoid(g.y) * y.y,
+                                          stable_sigmoid(g.z) * y.z, stable_sigmoid(g.w) * y.w));
+        return;
+    }
+    for (int k = 0; k < 4 && c + k < d; ++k)
+        slab_st(hconcat, i + k, stable_sigmoid(slab_ld(o, oi + k)) * yhat[i + k]);
 }
 
 // mLSTM chunking (inter-chunk state carry; see gpu/mlstm.rs)
@@ -299,7 +309,9 @@ extern "C" __global__ void unpack_rows(float* dst, const float* src, const unsig
 
 // Masked softmax cross-entropy (the hierarchical decode loss). Rows with mask==0
 // are padding: zero grad, zero loss. `inv` = 1/num_valid (computed host-side), so
-// the caller's loss is sum(row_loss)*inv and dlogits = (p − onehot)*inv.
+// the caller's loss is sum(row_loss)*inv and dlogits = (p − onehot)*inv. The target's
+// gradient is −Σ_{j≠t} p_j, not p_t − 1: once every margin passes ~16.6 the fp32 sum
+// rounds to 1 and p_t − 1 would be exactly 0.
 extern "C" __global__ void masked_softmax_ce(const float* logits, const unsigned* targets,
                                              const unsigned* mask, float* dlogits, float* row_loss,
                                              int C, float inv, int R) {
@@ -312,16 +324,18 @@ extern "C" __global__ void masked_softmax_ce(const float* logits, const unsigned
         row_loss[r] = 0.0f;
         return;
     }
+    unsigned t = targets[r];
     float mx = -1e30f;
     for (int j = 0; j < C; ++j) mx = fmaxf(mx, z[j]);
-    float sum = 0.0f;
-    for (int j = 0; j < C; ++j) sum += expf(z[j] - mx);
-    unsigned t = targets[r];
-    float pt = expf(z[t] - mx) / sum;
-    row_loss[r] = -logf(fmaxf(pt, 1e-30f));
+    float sum = 0.0f, off = 0.0f;
     for (int j = 0; j < C; ++j) {
-        float p = expf(z[j] - mx) / sum;
-        if ((unsigned)j == t) p -= 1.0f;
+        float e = expf(z[j] - mx);
+        sum += e;
+        if ((unsigned)j != t) off += e;
+    }
+    row_loss[r] = z[t] == mx ? log1pf(off) : (mx - z[t]) + logf(sum);
+    for (int j = 0; j < C; ++j) {
+        float p = (unsigned)j == t ? -off / sum : expf(z[j] - mx) / sum;
         d[j] = p * inv;
     }
 }
@@ -347,22 +361,27 @@ extern "C" __global__ void masked_softmax_ce_block(const float* logits, const un
     __syncthreads();
     mx = s_mx;
 
-    float sum = 0.0f;
-    for (int j = threadIdx.x; j < C; j += blockDim.x) sum += expf(z[j] - mx);
+    unsigned t = targets[r];
+    float sum = 0.0f, off = 0.0f;
+    for (int j = threadIdx.x; j < C; j += blockDim.x) {
+        float e = expf(z[j] - mx);
+        sum += e;
+        if ((unsigned)j != t) off += e;
+    }
     sum = block_reduce_sum(sum);
-    __shared__ float s_sum;
-    if (threadIdx.x == 0) s_sum = sum;
+    off = block_reduce_sum(off);
+    __shared__ float s_sum, s_off;
+    if (threadIdx.x == 0) {
+        s_sum = sum;
+        s_off = off;
+    }
     __syncthreads();
     sum = s_sum;
+    off = s_off;
 
-    unsigned t = targets[r];
-    if (threadIdx.x == 0) {
-        float pt = expf(z[t] - mx) / sum;
-        row_loss[r] = -logf(fmaxf(pt, 1e-30f));
-    }
+    if (threadIdx.x == 0) row_loss[r] = z[t] == mx ? log1pf(off) : (mx - z[t]) + logf(sum);
     for (int j = threadIdx.x; j < C; j += blockDim.x) {
-        float p = expf(z[j] - mx) / sum;
-        if ((unsigned)j == t) p -= 1.0f;
+        float p = (unsigned)j == t ? -off / sum : expf(z[j] - mx) / sum;
         d[j] = p * inv;
     }
 }
@@ -392,13 +411,31 @@ extern "C" __global__ void mlstm_chunk_ab_bwd_block(const float* db, const float
 extern "C" __global__ void ogate_bwd(const float* d_hconcat, const slab_t* o, const float* yhat,
                                      float* do_pre, float* d_yhat,
                                      int d, int stride, int off) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    // Four columns per thread.
+    int c = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= d) return;
     long long i = (long long)blockIdx.y * d + c;
     long long oi_idx = (long long)blockIdx.y * stride + off + c;
-    float dch = d_hconcat[i], oi = stable_sigmoid(slab_ld(o, oi_idx));
-    do_pre[oi_idx] = dch * yhat[i] * oi * (1.0f - oi);
-    d_yhat[i] = dch * oi;
+    if (c + 4 <= d && (d & 3) == 0 && (stride & 3) == 0 && (off & 3) == 0 && slab4_ok(o)
+        && (((unsigned long long)d_hconcat | (unsigned long long)yhat
+             | (unsigned long long)do_pre | (unsigned long long)d_yhat) & 15ull) == 0) {
+        float4 dch = *reinterpret_cast<const float4*>(d_hconcat + i);
+        float4 y = *reinterpret_cast<const float4*>(yhat + i);
+        float4 g = slab_ld4w(o, oi_idx);
+        float4 s = make_float4(stable_sigmoid(g.x), stable_sigmoid(g.y),
+                               stable_sigmoid(g.z), stable_sigmoid(g.w));
+        *reinterpret_cast<float4*>(do_pre + oi_idx) = make_float4(
+            dch.x * y.x * s.x * (1.0f - s.x), dch.y * y.y * s.y * (1.0f - s.y),
+            dch.z * y.z * s.z * (1.0f - s.z), dch.w * y.w * s.w * (1.0f - s.w));
+        *reinterpret_cast<float4*>(d_yhat + i) =
+            make_float4(dch.x * s.x, dch.y * s.y, dch.z * s.z, dch.w * s.w);
+        return;
+    }
+    for (int k = 0; k < 4 && c + k < d; ++k) {
+        float dc = d_hconcat[i + k], s = stable_sigmoid(slab_ld(o, oi_idx + k));
+        do_pre[oi_idx + k] = dc * yhat[i + k] * s * (1.0f - s);
+        d_yhat[i + k] = dc * s;
+    }
 }
 
 // Reduce P into the cumulative-log-forget and input-gate grads (m held const):
@@ -462,5 +499,40 @@ extern "C" __global__ void swiglu_backward_slab(const float* d_mixed, const floa
     slab_st(d_value, i, dm * (gp * s));
     float sp = s * (1.0f + gp * (1.0f - s));
     slab_st(d_gate, i, dm * value[i] * sp);
+}
+
+// `swiglu_backward_slab` reading `gate_pre` and `value` at the slab width. Four
+// elements per thread, as `swiglu_forward_ss`.
+__device__ __forceinline__ void swiglu_grad(float dm, float gp, float v, float* dg, float* dv) {
+    float s = stable_sigmoid(gp);
+    *dv = dm * (gp * s);
+    float sp = s * (1.0f + gp * (1.0f - s));
+    *dg = dm * v * sp;
+}
+
+extern "C" __global__ void swiglu_backward_ss(const float* d_mixed, const slab_t* value,
+                                              const slab_t* gate_pre, slab_t* d_gate,
+                                              slab_t* d_value, int n) {
+    long long i = 4ll * (blockIdx.x * (long long)blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    if (i + 4 <= n && slab4_ok(value) && slab4_ok(gate_pre) && slab4_ok(d_gate)
+        && slab4_ok(d_value) && ((unsigned long long)d_mixed & 15ull) == 0) {
+        float4 dm = *reinterpret_cast<const float4*>(d_mixed + i);
+        float4 g = slab_ld4w(gate_pre, i), v = slab_ld4w(value, i);
+        float4 dg, dv;
+        swiglu_grad(dm.x, g.x, v.x, &dg.x, &dv.x);
+        swiglu_grad(dm.y, g.y, v.y, &dg.y, &dv.y);
+        swiglu_grad(dm.z, g.z, v.z, &dg.z, &dv.z);
+        swiglu_grad(dm.w, g.w, v.w, &dg.w, &dv.w);
+        slab_st4w(d_gate, i, dg);
+        slab_st4w(d_value, i, dv);
+        return;
+    }
+    for (long long j = i; j < i + 4 && j < n; ++j) {
+        float dg, dv;
+        swiglu_grad(d_mixed[j], slab_ld(gate_pre, j), slab_ld(value, j), &dg, &dv);
+        slab_st(d_gate, j, dg);
+        slab_st(d_value, j, dv);
+    }
 }
 

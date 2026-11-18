@@ -880,6 +880,12 @@ impl ParquetColumnReader {
         self.next_group = 0;
     }
 
+    /// Continue from row group `group`, so a random row costs one group's
+    /// decode rather than every group before it.
+    pub fn seek_row_group(&mut self, group: usize) {
+        self.next_group = group.min(self.meta.chunks.len());
+    }
+
     /// Decode the next row group's values for the first requested column.
     /// Returns `None` at the end of the file. Null entries are skipped, so the
     /// result may be shorter than the group's row count.

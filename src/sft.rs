@@ -83,6 +83,9 @@ pub struct Turn {
     /// set). Where the take is not given to the loader the turn is read as
     /// its `content`.
     pub audio: Option<String>,
+    /// The turn is meant to be heard: `scripts/speak_corpus.py` renders and
+    /// aligns a take for it and sets `audio`. Until then it is read.
+    pub speak: bool,
 }
 
 impl Turn {
@@ -92,6 +95,7 @@ impl Turn {
             content: content.into(),
             no_loss: Vec::new(),
             audio: None,
+            speak: false,
         }
     }
 
@@ -209,6 +213,7 @@ pub fn parse_messages(line: &str) -> Option<Vec<Turn>> {
             content,
             no_loss: json_pairs(obj, "no_loss"),
             audio: json_string_field(obj, "audio"),
+            speak: json_bool_field(obj, "speak"),
         });
     }
     (!turns.is_empty()).then_some(turns)
@@ -579,6 +584,12 @@ fn key_position(line: &str, key: &str) -> Option<usize> {
         }
         from = from + rel + needle.len();
     }
+}
+
+/// `true` only for a literal `"key": true`; anything else, absent included,
+/// is `false`.
+fn json_bool_field(obj: &str, key: &str) -> bool {
+    key_position(obj, key).is_some_and(|at| obj[at..].trim_start().starts_with("true"))
 }
 
 pub(crate) fn json_string_field(line: &str, key: &str) -> Option<String> {

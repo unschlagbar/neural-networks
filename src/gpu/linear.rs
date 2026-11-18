@@ -216,10 +216,10 @@ impl Linear {
     /// [`forward`](Self::forward) and [`forward_shared`](Self::forward_shared) so the
     /// two cannot drift apart.
     fn forward_raw(&mut self, gpu: &Gpu, x: &GTensor<f32>, y: &mut GTensor<f32>) {
-        ops::broadcast_row(gpu, y, &self.b);
         if self.bf16 {
-            self.gemm.run_wb(gpu, ops::MmForm::Nn, x, &self.w, y, 1.0);
+            self.gemm.run_wb_bias_f32(gpu, x, &self.w, &self.b, y);
         } else {
+            ops::broadcast_row(gpu, y, &self.b);
             ops::matmul_nn_into(gpu, x, &self.w, y, 1.0);
         }
     }
@@ -248,11 +248,11 @@ impl Linear {
         if !self.x.is_empty() {
             self.x = GTensor::uninit(gpu, &[0, self.input]);
         }
-        ops::broadcast_row(gpu, out, &self.b);
         if self.bf16 {
             self.gemm
-                .run_staged_lhs(gpu, ops::MmForm::Nn, x_b, &self.w, out, 1.0);
+                .run_staged_lhs_bias_f32(gpu, x_b, &self.w, &self.b, out);
         } else {
+            ops::broadcast_row(gpu, out, &self.b);
             ops::matmul_nn_into(gpu, x, &self.w, out, 1.0);
         }
     }
@@ -272,9 +272,8 @@ impl Linear {
                 if !self.x.is_empty() {
                     self.x = GTensor::uninit(gpu, &[0, self.input]);
                 }
-                ops::broadcast_row(gpu, out, &self.b);
                 self.gemm
-                    .run_staged_lhs(gpu, ops::MmForm::Nn, b, &self.w, out, 1.0);
+                    .run_staged_lhs_bias_f32(gpu, b, &self.w, &self.b, out);
             }
         }
     }

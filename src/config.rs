@@ -20,7 +20,7 @@ pub const MAX_WINDOW_TOKENS: usize = WORDS_PER_SEQ * 7;
 
 // Training schedule
 
-pub const LR: f32 = 1e-4;
+pub const LR: f32 = 8e-5;
 // WSD schedule: warmup, then `LR` held until a cooldown is branched off a
 // checkpoint. Warmup counts *windows* (data seen), not optimizer steps, so
 // BATCH_SIZE does not reshape the curve over the corpus.

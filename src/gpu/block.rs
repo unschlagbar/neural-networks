@@ -493,10 +493,10 @@ pub struct Block<C: Cell> {
     /// Whether this block is part of a chunked sweep, i.e. whether its frame must
     /// survive the next chunk's forward. Set alongside the cell's own carry.
     carry: bool,
-    /// Rebuild the FFN's `gate_pre`, `value` and `mixed` from `norm2_out` in backward
-    /// instead of saving them. On for an offloaded block: they are ~60% of its frame,
-    /// and the forward is PCIe-bound, so the two GEMMs cost less than the copy.
-    recompute_ffn: bool,
+    /// Rebuild the FFN's `mixed` from the saved `gate_pre` and `value` in backward
+    /// instead of saving it. On for an offloaded block, whose frame crosses PCIe; one
+    /// elementwise pass is cheaper than the copy.
+    recompute_mixed: bool,
     /// `(B, T)` of the last forward, for [`state_extremes`](Self::state_extremes).
     last_shape: (usize, usize),
 }
@@ -506,45 +506,18 @@ struct BlockSaved<S> {
     norm1_out: ops::SlabBuf,        // [B, T, H], at the width the cell's GEMMs read
     cell_out: Option<GTensor<f32>>, // [B, T, H], only when `C::NEEDS_Y`
     norm2_out: ops::SlabBuf,        // [N, H], kept once for both projections
-    ffn: Option<FfnSaved>,
+    ffn: FfnSaved,
     norm1: ops::GpuRmsForward,
     norm2: ops::GpuRmsForward,
     cell: S,
 }
 
+/// The FFN's activations, at the slab width: the projections' GEMM epilogue writes
+/// `gate_pre` and `value` narrow, and every reader takes them that way.
 struct FfnSaved {
-    gate_pre: GTensor<f32>, // [N, U]
-    value: GTensor<f32>,    // [N, U]
-    mixed: ops::SlabBuf,    // [N, U]
-}
-
-/// The FFN tensors in `temps` slots, for a block that does not save them.
-struct FfnScratch<'c> {
-    gate_pre: super::temp::Temp<'c, f32>,
-    value: super::temp::Temp<'c, f32>,
-    mixed: ops::SlabAt<'c>,
-}
-
-impl<'c> FfnScratch<'c> {
-    fn new(gpu: &Gpu, temps: &'c super::temp::TempCache, n: usize, u: usize, narrow: bool) -> Self {
-        Self {
-            gate_pre: temps.get::<f32>(gpu, &[n, u]),
-            value: temps.get::<f32>(gpu, &[n, u]),
-            mixed: ops::SlabAt::temp(gpu, temps, &[n, u], narrow),
-        }
-    }
-}
-
-/// `(gate_pre, value, mixed)` from the frame, or from `scratch` when the frame has none.
-fn ffn_parts<'a, 'c: 'a>(
-    saved: &'a mut Option<FfnSaved>,
-    scratch: &'a mut Option<FfnScratch<'c>>,
-) -> (&'a mut GTensor<f32>, &'a mut GTensor<f32>, &'a mut ops::SlabBuf) {
-    match (saved, scratch) {
-        (Some(s), _) => (&mut s.gate_pre, &mut s.value, &mut s.mixed),
-        (None, Some(t)) => (&mut t.gate_pre, &mut t.value, &mut t.mixed.x),
-        (None, None) => unreachable!("an FFN without a frame slot needs scratch"),
-    }
+    gate_pre: ops::SlabBuf,       // [N, U]
+    value: ops::SlabBuf,          // [N, U]
+    mixed: Option<ops::SlabBuf>, // [N, U], unless rebuilt in backward
 }
 
 impl<C: Cell> Block<C> {
@@ -569,7 +542,7 @@ impl<C: Cell> Block<C> {
             frames: FrameStack::default(),
             narrow: gpu.kernels.slab_bf16 && ops::gemm_bf16_enabled(gpu),
             carry: false,
-            recompute_ffn: false,
+            recompute_mixed: false,
             last_shape: (0, 0),
         }
     }
@@ -577,7 +550,7 @@ impl<C: Cell> Block<C> {
     /// Keep this block's frames in the shared `off` instead of on the device, or back
     /// on the device with `None`.
     pub fn set_offload(&mut self, off: Option<SharedOffload>) {
-        self.recompute_ffn = off.is_some();
+        self.recompute_mixed = off.is_some();
         self.cell.set_recompute(off.is_some());
         self.frames = match off {
             Some(o) => FrameStack::Offload(o),
@@ -593,11 +566,11 @@ impl<C: Cell> Block<C> {
             norm1_out: f.slab(gpu, &[b, t, h], self.narrow),
             cell_out: C::NEEDS_Y.then(|| f.f32(gpu, &[b, t, h])),
             norm2_out: f.slab(gpu, &[n, h], self.narrow),
-            ffn: (!self.recompute_ffn).then(|| FfnSaved {
-                gate_pre: f.f32(gpu, &[n, u]),
-                value: f.f32(gpu, &[n, u]),
-                mixed: f.slab(gpu, &[n, u], self.narrow),
-            }),
+            ffn: FfnSaved {
+                gate_pre: f.slab(gpu, &[n, u], self.narrow),
+                value: f.slab(gpu, &[n, u], self.narrow),
+                mixed: (!self.recompute_mixed).then(|| f.slab(gpu, &[n, u], self.narrow)),
+            },
             norm1: self.pre_norm1.carve(gpu, f, n),
             norm2: self.pre_norm2.carve(gpu, f, n),
             cell: self.cell.carve(gpu, f, b, t),
@@ -773,33 +746,28 @@ impl<C: Cell> Block<C> {
             &mut sv.norm2,
         );
         drop((cell_flat, cell_tmp));
-        let mut scratch = sv
+        let mut mixed_tmp = sv
             .ffn
+            .mixed
             .is_none()
-            .then(|| FfnScratch::new(gpu, &cache.temps, n, self.up, self.narrow));
-        let (gate_pre, value, mixed) = ffn_parts(&mut sv.ffn, &mut scratch);
+            .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, self.up], self.narrow));
+        let FfnSaved { gate_pre, value, mixed } = &mut sv.ffn;
+        let mixed = match (mixed, &mut mixed_tmp) {
+            (Some(m), _) => m,
+            (None, Some(t)) => &mut t.x,
+            (None, None) => unreachable!("carve keeps `mixed` unless it is rebuilt"),
+        };
+        let norm2_out = &sv.norm2_out;
         phase::timed(gpu, phase::Bucket::FfnFwd, || {
-            self.ffn_up(gpu, &sv.norm2_out, gate_pre, value, mixed);
+            self.lin_gate.forward_slab_slab(gpu, norm2_out, gate_pre);
+            self.lin_value.forward_slab_slab(gpu, norm2_out, value);
+            ops::swiglu_forward_slab(gpu, gate_pre, value, mixed);
             out.reshape_to(&[n, h]);
             self.lin_down.forward_slab_lhs_resid(gpu, mixed, &z, out);
         });
         out.reshape_to(&[b, t, h]);
-        drop((z, scratch, sv));
+        drop((z, mixed_tmp, sv));
         self.frames.pushed(gpu);
-    }
-
-    /// `gate_pre`, `value` and `mixed` from `norm2_out`: the FFN up to `lin_down`.
-    fn ffn_up(
-        &mut self,
-        gpu: &Gpu,
-        norm2_out: &ops::SlabBuf,
-        gate_pre: &mut GTensor<f32>,
-        value: &mut GTensor<f32>,
-        mixed: &mut ops::SlabBuf,
-    ) {
-        self.lin_gate.forward_slab_lhs(gpu, norm2_out, gate_pre);
-        self.lin_value.forward_slab_lhs(gpu, norm2_out, value);
-        ops::swiglu_forward_slab(gpu, gate_pre, value, mixed);
     }
 
     /// Backward over `[B, T, H]` → `dx` `[B, T, H]`.
@@ -826,21 +794,26 @@ impl<C: Cell> Block<C> {
             gpu.stream.synchronize().expect("sync");
             std::time::Instant::now()
         });
-        let mut scratch = sv
+        let mut mixed_tmp = sv
             .ffn
+            .mixed
             .is_none()
-            .then(|| FfnScratch::new(gpu, &cache.temps, n, u, self.narrow));
-        let recompute = scratch.is_some();
-        let (gate_pre, value, mixed) = ffn_parts(&mut sv.ffn, &mut scratch);
-        if recompute {
-            self.ffn_up(gpu, &sv.norm2_out, gate_pre, value, mixed);
-        }
+            .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow));
+        let FfnSaved { gate_pre, value, mixed } = &sv.ffn;
+        let mixed = match (mixed, &mut mixed_tmp) {
+            (Some(m), _) => m,
+            (None, Some(t)) => {
+                ops::swiglu_forward_slab(gpu, gate_pre, value, &mut t.x);
+                &t.x
+            }
+            (None, None) => unreachable!("carve keeps `mixed` unless it is rebuilt"),
+        };
         self.lin_down
             .backward_slab_x(gpu, mixed, &dy_flat, &mut d_mixed, 0.0, cache);
         let mut d_gate = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
         let mut d_value = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
         ops::swiglu_backward_into_slab(gpu, &d_mixed, value, gate_pre, &mut d_gate.x, &mut d_value.x);
-        drop((d_mixed, scratch));
+        drop((d_mixed, mixed_tmp));
         let mut d_norm2_out = cache.temps.get::<f32>(gpu, &[n, h]);
         self.lin_gate
             .backward_slab_xy(gpu, &sv.norm2_out, &d_gate.x, &mut d_norm2_out, 0.0, cache);

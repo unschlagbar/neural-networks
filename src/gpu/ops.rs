@@ -287,6 +287,242 @@ pub fn matmul_bf16_bias_into(
     .expect("cublasLt matmul bf16 + bias");
 }
 
+/// What a [`matmul_bf16_lt`] does after the product.
+pub enum LtEpilogue<'a> {
+    None,
+    /// `D += bias`, one entry per output column.
+    Bias(&'a GTensor<f32>),
+    /// [`MmForm::Tn`] only: also WRITE the column sums of the right operand (`dY`)
+    /// into `db` — the bias gradient, reduced inside the `dW` GEMM.
+    BgradA(&'a mut GTensor<f32>),
+}
+
+/// One cached cuBLASLt plan: descriptors and the heuristic's algorithm for a shape.
+/// Pointers (operands, bias) are bound per call, so a plan is reused across buffers.
+struct LtPlan {
+    desc: cudarc::cublaslt::sys::cublasLtMatmulDesc_t,
+    la: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
+    lb: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
+    lc: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
+    algo: cudarc::cublaslt::sys::cublasLtMatmulAlgo_t,
+}
+
+impl Drop for LtPlan {
+    fn drop(&mut self) {
+        use cudarc::cublaslt::result;
+        // SAFETY: each handle was created by `lt_plan` and is destroyed only here.
+        unsafe {
+            let _ = result::destroy_matrix_layout(self.la);
+            let _ = result::destroy_matrix_layout(self.lb);
+            let _ = result::destroy_matrix_layout(self.lc);
+            let _ = result::destroy_matmul_desc(self.desc);
+        }
+    }
+}
+
+/// Plans kept per thread before the cache starts over.
+const LT_PLANS_MAX: usize = 4096;
+
+thread_local! {
+    /// `(handle, form, m, n, k, epilogue tag, beta == 0)` → plan; `None` remembers a
+    /// shape the heuristic has no algorithm for.
+    static LT_PLANS: RefCell<HashMap<(usize, u8, usize, usize, usize, u8, bool), Option<LtPlan>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `D = op(A)·op(B) + beta·C` with bf16 operands, fp32 `C`/`D` and an epilogue, via
+/// cuBLASLt. Same forms and operand swap as [`matmul_bf16_into`]. `c` is the addend
+/// when it is not `D` itself (a residual); `None` means `D` is read when `beta != 0`.
+/// Returns `false`, having done nothing, when cuBLASLt has no algorithm for the shape
+/// or an operand is not 16-byte aligned; the caller then takes its unfused path.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_bf16_lt(
+    gpu: &Gpu,
+    form: MmForm,
+    a: &super::GTensor<u16>,
+    b: &super::GTensor<u16>,
+    c: Option<&GTensor<f32>>,
+    d: &mut GTensor<f32>,
+    beta: f32,
+    epi: LtEpilogue<'_>,
+) -> bool {
+    use cudarc::cublaslt::sys::cublasLtMatmulDescAttributes_t as Attr;
+    use cudarc::cublaslt::{result, safe::MatmulShared};
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+
+    let (m, ka, n, kb) = match form {
+        MmForm::Nn => (a.dims()[0], a.dims()[1], b.dims()[1], b.dims()[0]),
+        MmForm::Nt => (a.dims()[0], a.dims()[1], b.dims()[0], b.dims()[1]),
+        MmForm::Tn => (a.dims()[1], a.dims()[0], b.dims()[1], b.dims()[0]),
+    };
+    assert_eq!(ka, kb, "matmul_bf16_lt: inner dims {ka} != {kb}");
+    assert_eq!((d.rows(), d.cols()), (m, n), "matmul_bf16_lt: D shape");
+    if let Some(c) = c {
+        assert_eq!((c.rows(), c.cols()), (m, n), "matmul_bf16_lt: C shape");
+    }
+    let tag = match &epi {
+        LtEpilogue::None => 0u8,
+        LtEpilogue::Bias(bias) => {
+            assert_eq!(bias.len(), n, "matmul_bf16_lt: bias width");
+            1
+        }
+        LtEpilogue::BgradA(db) => {
+            assert!(form == MmForm::Tn, "matmul_bf16_lt: BgradA needs the Tn form");
+            assert_eq!(db.len(), n, "matmul_bf16_lt: bias-gradient width");
+            2
+        }
+    };
+
+    let stream = &gpu.stream;
+    let (pa, _ra) = a.buf.device_ptr(stream);
+    let (pb, _rb) = b.buf.device_ptr(stream);
+    let (pd, _rd) = d.buf.device_ptr_mut(stream);
+    let (pc, _rc) = match c {
+        Some(c) => {
+            let (p, r) = c.buf.device_ptr(stream);
+            (p, Some(r))
+        }
+        None => (pd, None),
+    };
+    let (pbias, _rbias) = match &epi {
+        LtEpilogue::None => (0, None),
+        LtEpilogue::Bias(t) => {
+            let (p, r) = t.buf.device_ptr(stream);
+            (p, Some(r))
+        }
+        LtEpilogue::BgradA(t) => {
+            let (p, r) = t.buf.device_ptr(stream);
+            (p, Some(r))
+        }
+    };
+    if [pa, pb, pc, pd].iter().any(|p| p % 16 != 0) || (tag != 0 && pbias % 16 != 0) {
+        return false;
+    }
+
+    let handle = *gpu.blas_lt.handle();
+    let form_tag = match form {
+        MmForm::Nn => 0u8,
+        MmForm::Nt => 1,
+        MmForm::Tn => 2,
+    };
+    let key = (handle as usize, form_tag, m, n, ka, tag, beta == 0.0);
+
+    LT_PLANS.with(|plans| {
+        let mut plans = plans.borrow_mut();
+        // Encoder and decoder groups bring a new row count most windows.
+        if plans.len() >= LT_PLANS_MAX && !plans.contains_key(&key) {
+            plans.clear();
+        }
+        let plan = plans
+            .entry(key)
+            .or_insert_with(|| lt_plan(handle, form, m, n, ka, tag));
+        let Some(plan) = plan.as_ref() else {
+            return false;
+        };
+        // SAFETY: the plan's descriptors are live; the pointers are device
+        // allocations of the sizes asserted above, recorded on `stream`, the stream
+        // the Lt handle was built on. Plans are built without a workspace.
+        unsafe {
+            if tag != 0 {
+                result::set_matmul_desc_attribute(
+                    plan.desc,
+                    Attr::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    (&pbias) as *const u64 as *const _,
+                    std::mem::size_of::<u64>(),
+                )
+                .expect("Lt bias pointer");
+            }
+            let alpha = 1.0f32;
+            result::matmul(
+                handle,
+                plan.desc,
+                (&alpha) as *const f32 as *const _,
+                (&beta) as *const f32 as *const _,
+                pb as *const _, // operand swap: B first, as in `matmul_bf16_into`
+                plan.la,
+                pa as *const _,
+                plan.lb,
+                pc as *const _,
+                plan.lc,
+                pd as *mut _,
+                plan.lc,
+                &plan.algo,
+                std::ptr::null_mut(),
+                0,
+                stream.cu_stream() as _,
+            )
+            .expect("cublasLt matmul bf16 -> f32");
+        }
+        true
+    })
+}
+
+/// Build the [`LtPlan`] for one shape, or `None` when the heuristic finds nothing.
+fn lt_plan(
+    handle: cudarc::cublaslt::sys::cublasLtHandle_t,
+    form: MmForm,
+    m: usize,
+    n: usize,
+    k: usize,
+    tag: u8,
+) -> Option<LtPlan> {
+    use cudarc::cublaslt::result;
+    use cudarc::cublaslt::sys::{
+        cublasComputeType_t, cublasLtEpilogue_t as Epi, cublasLtMatmulDescAttributes_t as Attr,
+        cudaDataType_t as Dt,
+    };
+
+    // Column-major view of the swapped product: D'(n×m) = op(B')·op(A').
+    // Transposes are cublasOperation_t values: 0 = N, 1 = T.
+    let (ta, tb, lda, ldb): (i32, i32, usize, usize) = match form {
+        MmForm::Nn => (0, 0, n, k),
+        MmForm::Nt => (1, 0, k, k),
+        MmForm::Tn => (0, 1, n, m),
+    };
+    let (a_rows, a_cols) = if ta == 0 { (n, k) } else { (k, n) };
+    let (b_rows, b_cols) = if tb == 0 { (k, m) } else { (m, k) };
+    let epilogue = match tag {
+        0 => Epi::CUBLASLT_EPILOGUE_DEFAULT,
+        1 => Epi::CUBLASLT_EPILOGUE_BIAS,
+        _ => Epi::CUBLASLT_EPILOGUE_BGRADA,
+    };
+
+    // SAFETY: plain descriptor construction; every handle is either moved into the
+    // returned plan (destroyed by its Drop) or destroyed on the failure path.
+    unsafe {
+        let desc = result::create_matmul_desc(cublasComputeType_t::CUBLAS_COMPUTE_32F, Dt::CUDA_R_32F).ok()?;
+        let set = |attr, v: *const std::ffi::c_void, size| {
+            result::set_matmul_desc_attribute(desc, attr, v, size).is_ok()
+        };
+        let ok = set(Attr::CUBLASLT_MATMUL_DESC_TRANSA, (&ta) as *const _ as *const _, std::mem::size_of::<i32>())
+            && set(Attr::CUBLASLT_MATMUL_DESC_TRANSB, (&tb) as *const _ as *const _, std::mem::size_of::<i32>())
+            && set(Attr::CUBLASLT_MATMUL_DESC_EPILOGUE, (&epilogue) as *const _ as *const _, std::mem::size_of::<Epi>());
+        let la = result::create_matrix_layout(Dt::CUDA_R_16BF, a_rows as u64, a_cols as u64, lda as i64).ok();
+        let lb = result::create_matrix_layout(Dt::CUDA_R_16BF, b_rows as u64, b_cols as u64, ldb as i64).ok();
+        let lc = result::create_matrix_layout(Dt::CUDA_R_32F, n as u64, m as u64, n as i64).ok();
+        let (Some(la), Some(lb), Some(lc), true) = (la, lb, lc, ok) else {
+            for l in [la, lb, lc].into_iter().flatten() {
+                let _ = result::destroy_matrix_layout(l);
+            }
+            let _ = result::destroy_matmul_desc(desc);
+            return None;
+        };
+        let mut plan = LtPlan {
+            desc,
+            la,
+            lb,
+            lc,
+            algo: std::mem::zeroed(),
+        };
+        let pref = result::create_matmul_pref().ok()?;
+        let heur = result::get_matmul_algo_heuristic(handle, desc, la, lb, lc, lc, pref);
+        let _ = result::destroy_matmul_pref(pref);
+        let heur = heur.ok()?;
+        plan.algo = heur.algo;
+        Some(plan)
+    }
+}
+
 /// Round `t` to bf16 precision in place, leaving it fp32.
 pub fn quantize_bf16_(gpu: &Gpu, t: &mut GTensor<f32>) {
     let n = t.len();
@@ -525,6 +761,49 @@ impl GemmBf16 {
         self.stage_w(gpu, w);
         let rhs = self.w.as_ref().expect("staged");
         matmul_bf16_into(gpu, form, lhs, rhs, c, beta);
+    }
+
+    /// `Y = X·W + b` into an fp32 `Y`, `X` already narrowed, the bias added in the
+    /// cuBLASLt epilogue instead of seeding `Y` first. Falls back to the seeded form
+    /// when Lt has no algorithm for the shape.
+    pub fn run_staged_lhs_bias_f32(
+        &mut self,
+        gpu: &Gpu,
+        lhs: &super::GTensor<u16>,
+        w: &GTensor<f32>,
+        b: &GTensor<f32>,
+        y: &mut GTensor<f32>,
+    ) {
+        if wcache_enabled() {
+            let rhs = self.stage_w(gpu, w);
+            if matmul_bf16_lt(gpu, MmForm::Nn, lhs, rhs, None, y, 0.0, LtEpilogue::Bias(b)) {
+                return;
+            }
+        }
+        broadcast_row(gpu, y, b);
+        self.run_staged_lhs(gpu, MmForm::Nn, lhs, w, y, 1.0);
+    }
+
+    /// [`run_staged_lhs_bias_f32`](Self::run_staged_lhs_bias_f32) narrowing an fp32
+    /// `X` into the owned staging buffer first.
+    pub fn run_wb_bias_f32(
+        &mut self,
+        gpu: &Gpu,
+        x: &GTensor<f32>,
+        w: &GTensor<f32>,
+        b: &GTensor<f32>,
+        y: &mut GTensor<f32>,
+    ) {
+        let mut lhs = match self.lhs.take() {
+            Some(mut t) if t.capacity() >= x.len() => {
+                t.shrink_to(x.dims());
+                t
+            }
+            _ => super::GTensor::uninit(gpu, x.dims()),
+        };
+        lhs.store(gpu, x);
+        self.run_staged_lhs_bias_f32(gpu, &lhs, w, b, y);
+        self.lhs = Some(lhs);
     }
 
     /// [`run_backward`](Self::run_backward) where `x` is already narrowed into a
@@ -3048,33 +3327,32 @@ pub fn swiglu_forward_into(
     unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("swiglu_forward");
 }
 
-/// [`swiglu_forward_into`] writing `mixed` at the slab width.
-///
-/// `mixed`'s only readers are `lin_down`'s GEMMs, which want it narrow.
-pub fn swiglu_forward_slab(
-    gpu: &Gpu,
-    gate_pre: &GTensor<f32>,
-    value: &GTensor<f32>,
-    mixed: &mut SlabBuf,
-) {
-    let SlabBuf::Bf16(m) = mixed else {
-        let SlabBuf::F32(m) = mixed else {
-            unreachable!()
-        };
-        swiglu_forward_into(gpu, gate_pre, value, m);
-        return;
-    };
-    let n = gate_pre.len();
-    assert_eq!(n, value.len(), "swiglu_forward_slab: length mismatch");
-    assert_eq!(n, m.len(), "swiglu_forward_slab: mixed length mismatch");
+/// [`swiglu_forward_into`] over slabs: `gate_pre` and `value` as the projections
+/// wrote them, `mixed` at the width `lin_down`'s GEMMs read.
+pub fn swiglu_forward_slab(gpu: &Gpu, gate_pre: &SlabBuf, value: &SlabBuf, mixed: &mut SlabBuf) {
+    let n = gate_pre.dims().iter().product::<usize>();
     let n_i = n as i32;
-    let f = gpu.kernels.get("swiglu_forward_slab");
-    let mut lb = gpu.stream.launch_builder(&f);
-    lb.arg(&gate_pre.buf)
-        .arg(&value.buf)
-        .arg(&mut m.buf)
-        .arg(&n_i);
-    unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("swiglu_forward_slab");
+    match (gate_pre, value, mixed) {
+        (SlabBuf::F32(g), SlabBuf::F32(v), SlabBuf::F32(m)) => swiglu_forward_into(gpu, g, v, m),
+        (SlabBuf::F32(g), SlabBuf::F32(v), SlabBuf::Bf16(m)) => {
+            assert_eq!(n, v.len(), "swiglu_forward_slab: length mismatch");
+            assert_eq!(n, m.len(), "swiglu_forward_slab: mixed length mismatch");
+            let f = gpu.kernels.get("swiglu_forward_slab");
+            let mut lb = gpu.stream.launch_builder(&f);
+            lb.arg(&g.buf).arg(&v.buf).arg(&mut m.buf).arg(&n_i);
+            unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("swiglu_forward_slab");
+        }
+        (SlabBuf::Bf16(g), SlabBuf::Bf16(v), SlabBuf::Bf16(m)) => {
+            assert_eq!(n, v.len(), "swiglu_forward_slab: length mismatch");
+            assert_eq!(n, m.len(), "swiglu_forward_slab: mixed length mismatch");
+            let f = gpu.kernels.get("swiglu_forward_ss");
+            let mut lb = gpu.stream.launch_builder(&f);
+            lb.arg(&g.buf).arg(&v.buf).arg(&mut m.buf).arg(&n_i);
+            // Four elements per thread.
+            unsafe { lb.launch(elem_cfg(gpu, n.div_ceil(4) as u32)) }.expect("swiglu_forward_ss");
+        }
+        _ => panic!("swiglu_forward_slab: unsupported mix of widths"),
+    }
 }
 
 /// SwiGLU backward: from `d_mixed` and the saved `value`/`gate_pre`, returns
@@ -3121,32 +3399,43 @@ pub fn swiglu_backward_into(
 pub fn swiglu_backward_into_slab(
     gpu: &Gpu,
     d_mixed: &GTensor<f32>,
-    value: &GTensor<f32>,
-    gate_pre: &GTensor<f32>,
+    value: &SlabBuf,
+    gate_pre: &SlabBuf,
     d_gate: &mut SlabBuf,
     d_value: &mut SlabBuf,
 ) {
-    let (d_gate, d_value) = match (d_gate, d_value) {
-        (SlabBuf::F32(g), SlabBuf::F32(v)) => {
-            return swiglu_backward_into(gpu, d_mixed, value, gate_pre, g, v);
+    let n = d_mixed.len();
+    let n_i = n as i32;
+    let (name, dg, dv) = match (value, gate_pre, d_gate, d_value) {
+        (SlabBuf::F32(v), SlabBuf::F32(g), SlabBuf::F32(dg), SlabBuf::F32(dv)) => {
+            return swiglu_backward_into(gpu, d_mixed, v, g, dg, dv);
         }
-        (SlabBuf::Bf16(g), SlabBuf::Bf16(v)) => (g, v),
-        _ => panic!("swiglu_backward: d_gate and d_value at different widths"),
+        (SlabBuf::F32(_), SlabBuf::F32(_), SlabBuf::Bf16(dg), SlabBuf::Bf16(dv)) => {
+            ("swiglu_backward_slab", dg, dv)
+        }
+        (SlabBuf::Bf16(_), SlabBuf::Bf16(_), SlabBuf::Bf16(dg), SlabBuf::Bf16(dv)) => {
+            ("swiglu_backward_ss", dg, dv)
+        }
+        _ => panic!("swiglu_backward: unsupported mix of widths"),
     };
     assert!(gpu.kernels.slab_bf16, "swiglu_backward: bf16 deltas need bf16 slab kernels");
-    let n = d_mixed.len();
-    assert_eq!(n, d_gate.len(), "swiglu_backward: d_gate length mismatch");
-    assert_eq!(n, d_value.len(), "swiglu_backward: d_value length mismatch");
-    let n_i = n as i32;
-    let f = gpu.kernels.get("swiglu_backward_slab");
+    assert_eq!(n, dg.len(), "swiglu_backward: d_gate length mismatch");
+    assert_eq!(n, dv.len(), "swiglu_backward: d_value length mismatch");
+    let f = gpu.kernels.get(name);
     let mut lb = gpu.stream.launch_builder(&f);
-    lb.arg(&d_mixed.buf)
-        .arg(&value.buf)
-        .arg(&gate_pre.buf)
-        .arg(&mut d_gate.buf)
-        .arg(&mut d_value.buf)
-        .arg(&n_i);
-    unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("swiglu_backward_slab");
+    lb.arg(&d_mixed.buf);
+    match value {
+        SlabBuf::F32(v) => lb.arg(&v.buf),
+        SlabBuf::Bf16(v) => lb.arg(&v.buf),
+    };
+    match gate_pre {
+        SlabBuf::F32(g) => lb.arg(&g.buf),
+        SlabBuf::Bf16(g) => lb.arg(&g.buf),
+    };
+    lb.arg(&mut dg.buf).arg(&mut dv.buf).arg(&n_i);
+    // `swiglu_backward_ss` takes four elements per thread.
+    let threads = if name == "swiglu_backward_ss" { n.div_ceil(4) } else { n };
+    unsafe { lb.launch(elem_cfg(gpu, threads as u32)) }.expect(name);
 }
 
 // mLSTM parallel/chunkwise core (see gpu/mlstm.rs).
@@ -3788,10 +4077,11 @@ fn sum_into(gpu: &Gpu, src: &CudaSlice<f32>, n: usize, inv: f32, dst: &mut CudaS
 /// Grid for the o-gate pair: `x` over the `d` columns, `y` one block row per row of
 /// the `[rows, d]` shape. The row index is then `blockIdx.y` and the kernels never
 /// divide by the runtime `d`.
-fn ogate_cfg(rows: usize, d: usize) -> LaunchConfig {
+/// `per` is the columns one thread covers.
+fn ogate_cfg(rows: usize, d: usize, per: usize) -> LaunchConfig {
     const T: u32 = 256;
     LaunchConfig {
-        grid_dim: ((d as u32).div_ceil(T), rows as u32, 1),
+        grid_dim: ((d.div_ceil(per) as u32).div_ceil(T), rows as u32, 1),
         block_dim: (T, 1, 1),
         shared_mem_bytes: 0,
     }
@@ -3820,7 +4110,7 @@ pub fn ogate_bwd(
         .arg(&d_i)
         .arg(&stride_i)
         .arg(&off_i);
-    unsafe { lb.launch(ogate_cfg(rows, d)) }.expect("ogate_bwd");
+    unsafe { lb.launch(ogate_cfg(rows, d, 4)) }.expect("ogate_bwd");
 }
 
 /// Reduce `P` `[BH,T,T]` into `(dfc, dig)` `[BH,T]` (see kernel).
@@ -3914,7 +4204,9 @@ pub fn ogate_fwd(
     lb.arg(&d_i)
         .arg(&stride_i)
         .arg(&off_i);
-    unsafe { lb.launch(ogate_cfg(rows, d)) }.expect("ogate_fwd");
+    // `ogate_fwd_slab` covers four columns per thread.
+    let per = if narrow { 4 } else { 1 };
+    unsafe { lb.launch(ogate_cfg(rows, d, per)) }.expect("ogate_fwd");
 }
 
 pub fn mul_into(gpu: &Gpu, a: &GTensor<f32>, b: &GTensor<f32>, out: &mut GTensor<f32>) {
@@ -5211,6 +5503,79 @@ mod tests {
                 "Lt bias epilogue differs at {i}: {g} vs {w}"
             );
         }
+    }
+
+    /// `matmul_bf16_lt`'s three epilogues against the unfused path on the same bf16
+    /// operands: bias seeded then accumulated, a separate residual `C`, and the bias
+    /// gradient reduced inside the `dW` GEMM.
+    #[test]
+    fn matmul_bf16_lt_matches_unfused() {
+        let Some(gpu) = super::super::test_gpu() else {
+            return;
+        };
+        if !gemm_bf16_enabled(&gpu) {
+            return;
+        }
+        let (m, k, n) = (72usize, 96usize, 40usize);
+        let narrow = |t: &Tensor| {
+            let d = GTensor::from_host(&gpu, t);
+            let mut b = super::super::GTensor::uninit(&gpu, t.dims());
+            b.store(&gpu, &d);
+            b
+        };
+        let close = |got: &[f32], want: &[f32], what: &str| {
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * w.abs().max(1.0),
+                    "{what} differs at {i}: {g} vs {w}"
+                );
+            }
+        };
+        let x = Tensor::random_seeded(&[m, k], 1.0, 0xA1);
+        let w = Tensor::random_seeded(&[k, n], 1.0, 0xA2);
+        let bias = Tensor::random_seeded(&[n], 1.0, 0xA3);
+        let resid = Tensor::random_seeded(&[m, n], 1.0, 0xA4);
+        let (xb, wb) = (narrow(&x), narrow(&w));
+        let dbias = GTensor::from_host(&gpu, &bias);
+
+        let mut want = GTensor::uninit(&gpu, &[m, n]);
+        broadcast_row(&gpu, &mut want, &dbias);
+        matmul_bf16_into(&gpu, MmForm::Nn, &xb, &wb, &mut want, 1.0);
+        let mut got = GTensor::uninit(&gpu, &[m, n]);
+        assert!(matmul_bf16_lt(&gpu, MmForm::Nn, &xb, &wb, None, &mut got, 0.0, LtEpilogue::Bias(&dbias)));
+        close(&got.to_host(&gpu).data, &want.to_host(&gpu).data, "bias");
+
+        let dresid = GTensor::from_host(&gpu, &resid);
+        let want_r: Vec<f32> = want
+            .to_host(&gpu)
+            .data
+            .iter()
+            .zip(&resid.data)
+            .map(|(a, r)| a + r)
+            .collect();
+        let mut got_r = GTensor::uninit(&gpu, &[m, n]);
+        assert!(matmul_bf16_lt(
+            &gpu, MmForm::Nn, &xb, &wb, Some(&dresid), &mut got_r, 1.0, LtEpilogue::Bias(&dbias)
+        ));
+        close(&got_r.to_host(&gpu).data, &want_r, "bias + residual");
+
+        // dW += Xᵀ·dY on top of a seeded dW, db = Σ_rows dY (written, not accumulated).
+        let dy = Tensor::random_seeded(&[m, n], 1.0, 0xA5);
+        let dyb = narrow(&dy);
+        let dw0 = Tensor::random_seeded(&[k, n], 1.0, 0xA6);
+        let mut want_dw = GTensor::from_host(&gpu, &dw0);
+        matmul_bf16_into(&gpu, MmForm::Tn, &xb, &dyb, &mut want_dw, 1.0);
+        let mut got_dw = GTensor::from_host(&gpu, &dw0);
+        let mut db = GTensor::from_host(&gpu, &Tensor::random_seeded(&[n], 1.0, 0xA7));
+        assert!(matmul_bf16_lt(
+            &gpu, MmForm::Tn, &xb, &dyb, None, &mut got_dw, 1.0, LtEpilogue::BgradA(&mut db)
+        ));
+        close(&got_dw.to_host(&gpu).data, &want_dw.to_host(&gpu).data, "dW");
+        let mut dy_wide = GTensor::uninit(&gpu, &[m, n]);
+        dyb.load(&gpu, &mut dy_wide);
+        let dyh = dy_wide.to_host(&gpu).data;
+        let want_db: Vec<f32> = (0..n).map(|j| (0..m).map(|i| dyh[i * n + j]).sum()).collect();
+        close(&db.to_host(&gpu).data, &want_db, "db");
     }
 
     #[test]

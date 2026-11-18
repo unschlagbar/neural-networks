@@ -97,13 +97,17 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
     );
 
     let mut state = TrainingState::from_step(model.step_count);
+    let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY);
     if loaded {
-        state.schedule = crate::training::LrSchedule::pretrain_resumed(model.step_count);
+        match resume_moments(&gpu, &mut model, model_path) {
+            Some(t) => opt.t = t,
+            None => {
+                state.schedule = crate::training::LrSchedule::pretrain_resumed(model.step_count)
+            }
+        }
     }
     state.init_log(model_path, &["word_loss", "grad_norm"]);
     state.set_defer_log_flush(true);
-
-    let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY);
     let mut capture = crate::gpu::profile::Capture::from_env();
     let mut audio = if audio {
         let a = AudioPretrain::open(&gpu, model_path, model.cfg.hc);
@@ -308,6 +312,25 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
     );
 }
 
+/// Load the AdamW moments saved with the checkpoint, returning their `t`. `None`
+/// means the run starts with empty moments.
+fn resume_moments(gpu: &Gpu, model: &mut Hierarchical, path: &str) -> Option<u64> {
+    match model.load_moments(gpu, path) {
+        Ok(Some(t)) => {
+            println!("Resumed AdamW moments (t = {t}).");
+            Some(t)
+        }
+        Ok(None) => {
+            println!("No AdamW moments in the checkpoint — starting them empty.");
+            None
+        }
+        Err(e) => {
+            eprintln!("WARNING: cannot restore AdamW moments ({e}) — starting them empty.");
+            None
+        }
+    }
+}
+
 /// Forward validation of a GPU checkpoint: streams the whole validation set
 /// (`config::VAL_DATA`) through the model and reports mean decode char loss and
 /// word loss. The GPU twin of `training::validate_hierarchical`, mode `hvg`.
@@ -470,6 +493,12 @@ pub fn train_sft_gpu(model_path: &str) {
     state.set_defer_log_flush(true);
 
     let mut opt = AdamCfg::new(SFT_LR, crate::config::BACKBONE_WEIGHT_DECAY);
+    // A pretrained model's moments describe pretraining; only a resumed SFT run reuses them.
+    if model.progress.get::<SftProgress>().is_some() {
+        if let Some(t) = resume_moments(&gpu, &mut model, model_path) {
+            opt.t = t;
+        }
+    }
 
     let mut progress = sft_progress::resume_or_fresh(
         model.progress.get::<SftProgress>().as_ref(),
