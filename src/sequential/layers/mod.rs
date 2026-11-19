@@ -15,27 +15,10 @@ pub mod softmax;
 
 pub fn add_vec_in_place(x: &mut [f32], y: &[f32]) {
     debug_assert_eq!(x.len(), y.len());
-    x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+    x.iter_mut().zip(y).for_each(|(x, &y)| *x = x.algebraic_add(y));
 }
 
-/// Dot product with 8 independent accumulator lanes.
-#[inline]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc = [0.0f32; 8];
-    let ca = a.as_chunks::<8>();
-    let cb = b.as_chunks::<8>();
-    let mut tail = 0.0;
-    for (x, y) in ca.1.iter().zip(cb.1) {
-        tail += x * y;
-    }
-    for (x8, y8) in ca.0.iter().zip(cb.0) {
-        for l in 0..8 {
-            acc[l] = x8[l].mul_add(y8[l], acc[l]);
-        }
-    }
-    tail + ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]))
-}
+pub use crate::tensor::dot;
 
 /// out += Wᵀx, four input rows per sweep. Processing 4 rows per pass over
 /// `out` quarters the out load/store traffic and gives the backend four
@@ -49,14 +32,17 @@ pub fn matvec_acc(w: &Matrix, x: &[f32], out: &mut [f32]) {
     for x4 in rows.0 {
         let (r0, r1, r2, r3) = (&w[i], &w[i + 1], &w[i + 2], &w[i + 3]);
         for ((((o, &a), &b), &c), &e) in out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
-            // mul_add chains compile to packed FMAs under target-cpu=native.
-            *o = x4[0].mul_add(a, x4[1].mul_add(b, x4[2].mul_add(c, x4[3].mul_add(e, *o))));
+            *o = o
+                .algebraic_add(x4[0].algebraic_mul(a))
+                .algebraic_add(x4[1].algebraic_mul(b))
+                .algebraic_add(x4[2].algebraic_mul(c))
+                .algebraic_add(x4[3].algebraic_mul(e));
         }
         i += 4;
     }
     for &xi in rows.1 {
         for (o, &wv) in out.iter_mut().zip(&w[i]) {
-            *o = xi.mul_add(wv, *o);
+            *o = o.algebraic_add(xi.algebraic_mul(wv));
         }
         i += 1;
     }
@@ -78,7 +64,7 @@ pub const GRAD_BLOCK: usize = 16;
 /// gw += Σ_b xh_b ⊗ d_b over the n pending steps. One gate at a time: the
 /// pending delta rows (≤ GRAD_BLOCK·h floats) stay cache-resident while gw is
 /// streamed exactly once. Four steps per sweep — same shape as `matvec_acc`:
-/// four independent FMA streams, exact-length zips, no bounds checks.
+/// four independent multiply-add streams, exact-length zips, no bounds checks.
 pub fn outer_acc_block(gw: &mut [f32], xh: &[f32], d: &[f32], n: usize, r: usize, h: usize) {
     for i in 0..r {
         let gw_r = &mut gw[i * h..i * h + h];
@@ -93,7 +79,11 @@ pub fn outer_acc_block(gw: &mut [f32], xh: &[f32], d: &[f32], n: usize, r: usize
             let d2 = &d[(b + 2) * h..(b + 3) * h];
             let d3 = &d[(b + 3) * h..(b + 4) * h];
             for ((((g, &a), &bb), &c), &e) in gw_r.iter_mut().zip(d0).zip(d1).zip(d2).zip(d3) {
-                *g = x0.mul_add(a, x1.mul_add(bb, x2.mul_add(c, x3.mul_add(e, *g))));
+                *g = g
+                    .algebraic_add(x0.algebraic_mul(a))
+                    .algebraic_add(x1.algebraic_mul(bb))
+                    .algebraic_add(x2.algebraic_mul(c))
+                    .algebraic_add(x3.algebraic_mul(e));
             }
             b += 4;
         }
@@ -101,7 +91,7 @@ pub fn outer_acc_block(gw: &mut [f32], xh: &[f32], d: &[f32], n: usize, r: usize
             let xi = xh[b * r + i];
             let db = &d[b * h..(b + 1) * h];
             for (g, &v) in gw_r.iter_mut().zip(db) {
-                *g = xi.mul_add(v, *g);
+                *g = g.algebraic_add(xi.algebraic_mul(v));
             }
             b += 1;
         }
@@ -114,11 +104,22 @@ pub fn sub_in_place(a: &mut Matrix, b: &Matrix, lr: f32) {
     a.as_slice_mut()
         .iter_mut()
         .zip(b.as_slice())
-        .for_each(|(a, b)| *a -= lr * b);
+        .for_each(|(a, &b)| *a = a.algebraic_sub(lr.algebraic_mul(b)));
 }
 
 pub fn sub_vec_in_place(a: &mut [f32], b: &[f32], lr: f32) {
-    a.iter_mut().zip(b).for_each(|(a, b)| *a -= lr * b);
+    a.iter_mut().zip(b).for_each(|(a, &b)| *a = a.algebraic_sub(lr.algebraic_mul(b)));
+}
+
+/// g += x ⊗ d, with `g` row-major `[x.len(), d.len()]`.
+pub fn add_outer(g: &mut Matrix, x: &[f32], d: &[f32]) {
+    debug_assert_eq!(g.rows(), x.len());
+    debug_assert_eq!(g.cols(), d.len());
+    for (row, &xi) in g.as_slice_mut().chunks_exact_mut(d.len()).zip(x) {
+        for (gv, &dv) in row.iter_mut().zip(d) {
+            *gv = gv.algebraic_add(xi.algebraic_mul(dv));
+        }
+    }
 }
 
 pub fn one_hot(index: usize, size: usize) -> Vec<f32> {

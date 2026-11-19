@@ -7,7 +7,7 @@ use crate::{
     sequential::layers::{
         GRAD_BLOCK,
         activations::{log_sigmoid, stable_sigmoid},
-        dot, matvec_acc, outer_acc_block,
+        add_vec_in_place, dot, matvec_acc, outer_acc_block,
     },
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::{GradMatrix, GradVec},
@@ -325,12 +325,10 @@ impl SLSTMLayer {
         // ── 4. Bias gradients (per step — h-sized, cheap)
         {
             let g = &mut self.grads;
-            for j in 0..h {
-                g.bz.vec()[j] += dz[j];
-                g.bi.vec()[j] += di[j];
-                g.bf.vec()[j] += df[j];
-                g.bo.vec()[j] += dob[j];
-            }
+            add_vec_in_place(g.bz.vec(), dz);
+            add_vec_in_place(g.bi.vec(), di);
+            add_vec_in_place(g.bf.vec(), df);
+            add_vec_in_place(g.bo.vec(), dob);
         }
 
         {
@@ -346,9 +344,9 @@ impl SLSTMLayer {
             for i in 0..r {
                 let off = i * h;
                 cache.dconcat[i] = dot(&wz[off..off + h], dz)
-                    + dot(&wi[off..off + h], di)
-                    + dot(&wf[off..off + h], df)
-                    + dot(&wo[off..off + h], dob);
+                    .algebraic_add(dot(&wi[off..off + h], di))
+                    .algebraic_add(dot(&wf[off..off + h], df))
+                    .algebraic_add(dot(&wo[off..off + h], dob));
             }
         }
         self.dh_bptt
@@ -407,6 +405,21 @@ impl SLSTMLayer {
 }
 
 impl NnLayer for SLSTMLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![
+            self.wz.as_slice_mut(),
+            self.wi.as_slice_mut(),
+            self.wf.as_slice_mut(),
+            self.wo.as_slice_mut(),
+            &mut self.bz,
+            &mut self.bi,
+            &mut self.bf,
+            &mut self.bo,
+            &mut self.h_init,
+            &mut self.c_init,
+        ]
+    }
+
     //type Cache = SLSTMCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

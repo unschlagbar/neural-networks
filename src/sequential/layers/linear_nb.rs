@@ -136,6 +136,10 @@ impl LinearNBLayer {
 }
 
 impl NnLayer for LinearNBLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![self.weights.as_slice_mut()]
+    }
+
     //type Cache = LinearNBCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

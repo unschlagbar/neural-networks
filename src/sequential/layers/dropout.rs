@@ -93,6 +93,10 @@ impl DropoutLayer {
 }
 
 impl NnLayer for DropoutLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        Vec::new()
+    }
+
     //type Cache = DropoutCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

@@ -4,7 +4,7 @@ use iron_oxide::collections::Matrix;
 use rand::random_range;
 
 use crate::{
-    sequential::layers::add_vec_in_place,
+    sequential::layers::{add_outer, add_vec_in_place, dot, matvec_acc},
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::{GradMatrix, GradVec},
 };
@@ -112,11 +112,7 @@ impl SiluDenseLayer {
     #[inline]
     fn matmul_add_bias(&self, input: &[f32], out: &mut [f32]) {
         out.copy_from_slice(&self.biases);
-        for (i, &x) in input.iter().enumerate() {
-            for (j, &w) in self.weights[i].iter().enumerate() {
-                out[j] += x * w;
-            }
-        }
+        matvec_acc(&self.weights, input, out);
     }
 
     /// Forward: z = Wx + b → y = silu(z).
@@ -138,14 +134,11 @@ impl SiluDenseLayer {
             *d *= s * (1.0 + z * (1.0 - s));
         }
 
-        self.grads.weights.matrix().add_outer(&cache.input, delta);
+        add_outer(self.grads.weights.matrix(), &cache.input, delta);
         add_vec_in_place(self.grads.biases.vec(), delta);
 
-        cache.dx.fill(0.0);
         for (i, dx) in cache.dx.iter_mut().enumerate() {
-            for (&dy, &w) in delta.iter().zip(&self.weights[i]) {
-                *dx += dy * w;
-            }
+            *dx = dot(delta, &self.weights[i]);
         }
     }
 
@@ -158,6 +151,10 @@ impl SiluDenseLayer {
 }
 
 impl NnLayer for SiluDenseLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![self.weights.as_slice_mut(), &mut self.biases]
+    }
+
     //type Cache = SiluDenseCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

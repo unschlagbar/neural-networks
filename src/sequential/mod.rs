@@ -260,6 +260,33 @@ impl Sequential {
         });
     }
 
+    /// Sets `models[0]` to the element-wise mean of all `models`' weights.
+    /// They must share a layout.
+    pub fn average(models: &mut [Sequential]) {
+        let Some((first, rest)) = models.split_first_mut() else {
+            return;
+        };
+        let scale = 1.0 / (rest.len() + 1) as f32;
+        for (l, layer) in first.layers.iter_mut().enumerate() {
+            let mut sum = layer.params_mut();
+            for other in rest.iter_mut() {
+                let add = other.layers[l].params_mut();
+                assert_eq!(sum.len(), add.len(), "average: tensor count differs");
+                for (s, a) in sum.iter_mut().zip(add) {
+                    assert_eq!(s.len(), a.len(), "average: tensor shape differs");
+                    for (x, &y) in s.iter_mut().zip(a.iter()) {
+                        *x = x.algebraic_add(y);
+                    }
+                }
+            }
+            for t in sum {
+                for x in t.iter_mut() {
+                    *x = x.algebraic_mul(scale);
+                }
+            }
+        }
+    }
+
     pub fn clear_grads(&mut self) {
         for layer in &mut self.layers {
             layer.clear_grads();

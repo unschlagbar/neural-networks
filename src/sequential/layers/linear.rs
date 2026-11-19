@@ -160,6 +160,10 @@ impl LinearLayer {
 }
 
 impl NnLayer for LinearLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![self.weights.as_slice_mut(), &mut self.biases]
+    }
+
     //type Cache = LinearCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

@@ -62,6 +62,9 @@ pub trait NnLayer: Dyn + Send + Sync {
     /// biases and norm scales are never decayed regardless of λ. Pass `0.0` for
     /// plain Adam, a positive λ for AdamW.
     fn apply_grads(&mut self, lr: f32, weight_decay: f32);
+
+    /// Every learnable tensor, in `save` order.
+    fn params_mut(&mut self) -> Vec<&mut [f32]>;
     fn clear_grads(&mut self);
 
     /// Clear h, c

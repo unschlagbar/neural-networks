@@ -53,6 +53,7 @@ impl GradMatrix {
         let t = self.step as f32;
         let beta1_t = 1.0 - BETA1.powf(t);
         let beta2_t = 1.0 - BETA2.powf(t);
+        let (inv_beta1_t, inv_beta2_t) = (1.0 / beta1_t, 1.0 / beta2_t);
 
         let decay = 1.0 - lr * weight_decay;
 
@@ -61,11 +62,12 @@ impl GradMatrix {
             .zip(g.as_slice())
             .zip(m.iter_mut().zip(v.iter_mut()))
         {
-            *m_val = BETA1 * *m_val + (1.0 - BETA1) * *g;
-            *v_val = BETA2 * *v_val + (1.0 - BETA2) * g * g;
-            let m_hat = *m_val / beta1_t;
-            let v_hat = *v_val / beta2_t;
-            *w = *w * decay - lr * m_hat / (v_hat.sqrt() + EPS);
+            let g = *g;
+            *m_val = BETA1.algebraic_mul(*m_val).algebraic_add((1.0 - BETA1).algebraic_mul(g));
+            *v_val = BETA2.algebraic_mul(*v_val).algebraic_add((1.0 - BETA2).algebraic_mul(g).algebraic_mul(g));
+            let m_hat = m_val.algebraic_mul(inv_beta1_t);
+            let v_hat = v_val.algebraic_mul(inv_beta2_t);
+            *w = w.algebraic_mul(decay).algebraic_sub(lr.algebraic_mul(m_hat).algebraic_div(v_hat.sqrt().algebraic_add(EPS)));
         }
     }
 
@@ -108,6 +110,7 @@ impl GradVec {
         let t = self.step as f32;
         let beta1_t = 1.0 - BETA1.powf(t);
         let beta2_t = 1.0 - BETA2.powf(t);
+        let (inv_beta1_t, inv_beta2_t) = (1.0 / beta1_t, 1.0 / beta2_t);
 
         for (((w, g), m_val), v_val) in weights
             .iter_mut()
@@ -115,11 +118,12 @@ impl GradVec {
             .zip(self.m.iter_mut())
             .zip(self.v.iter_mut())
         {
-            *m_val = BETA1 * *m_val + (1.0 - BETA1) * g;
-            *v_val = BETA2 * *v_val + (1.0 - BETA2) * g * g;
-            let m_hat = *m_val / beta1_t;
-            let v_hat = *v_val / beta2_t;
-            *w -= lr * m_hat / (v_hat.sqrt() + EPS);
+            let g = *g;
+            *m_val = BETA1.algebraic_mul(*m_val).algebraic_add((1.0 - BETA1).algebraic_mul(g));
+            *v_val = BETA2.algebraic_mul(*v_val).algebraic_add((1.0 - BETA2).algebraic_mul(g).algebraic_mul(g));
+            let m_hat = m_val.algebraic_mul(inv_beta1_t);
+            let v_hat = v_val.algebraic_mul(inv_beta2_t);
+            *w = w.algebraic_sub(lr.algebraic_mul(m_hat).algebraic_div(v_hat.sqrt().algebraic_add(EPS)));
         }
     }
 

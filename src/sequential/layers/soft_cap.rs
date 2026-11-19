@@ -51,6 +51,10 @@ impl SoftCapLayer {
 }
 
 impl NnLayer for SoftCapLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        Vec::new()
+    }
+
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache
             .as_any_mut()

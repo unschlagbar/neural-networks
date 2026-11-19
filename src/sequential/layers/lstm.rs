@@ -1,7 +1,7 @@
 use iron_oxide::collections::Matrix;
 
 use crate::{
-    sequential::layers::add_vec_in_place,
+    sequential::layers::{add_outer, add_vec_in_place, dot, matvec_into},
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::{GradMatrix, GradVec},
     bytes,
@@ -180,10 +180,10 @@ impl LSTMLayer {
         cache.xh[..input.len()].copy_from_slice(input);
         cache.xh[input.len()..].copy_from_slice(&self.h);
 
-        self.wf.row_mul(&cache.xh, &mut cache.ft);
-        self.wi.row_mul(&cache.xh, &mut cache.it);
-        self.wc.row_mul(&cache.xh, &mut cache.ct);
-        self.wo.row_mul(&cache.xh, &mut cache.ot);
+        matvec_into(&self.wf, &cache.xh, &mut cache.ft);
+        matvec_into(&self.wi, &cache.xh, &mut cache.it);
+        matvec_into(&self.wc, &cache.xh, &mut cache.ct);
+        matvec_into(&self.wo, &cache.xh, &mut cache.ot);
 
         for j in 0..h {
             cache.ft[j] = sigmoid(cache.ft[j] + self.b[F][j]);
@@ -228,10 +228,10 @@ impl LSTMLayer {
         }
 
         let g = &mut self.grads;
-        g.wf.matrix().add_outer(&cache.xh, &self.df); // wf += xhᵀ · df
-        g.wi.matrix().add_outer(&cache.xh, &self.di);
-        g.wc.matrix().add_outer(&cache.xh, &self.dct);
-        g.wo.matrix().add_outer(&cache.xh, &self.do_);
+        add_outer(g.wf.matrix(), &cache.xh, &self.df);
+        add_outer(g.wi.matrix(), &cache.xh, &self.di);
+        add_outer(g.wc.matrix(), &cache.xh, &self.dct);
+        add_outer(g.wo.matrix(), &cache.xh, &self.do_);
 
         for j in 0..h {
             g.b.matrix()[F][j] += self.df[j];
@@ -241,14 +241,10 @@ impl LSTMLayer {
         }
 
         for i in 0..r {
-            let mut s = 0.0;
-            for j in 0..h {
-                s += self.wf[i][j] * self.df[j]
-                    + self.wi[i][j] * self.di[j]
-                    + self.wc[i][j] * self.dct[j]
-                    + self.wo[i][j] * self.do_[j];
-            }
-            cache.dconcat[i] = s;
+            cache.dconcat[i] = dot(&self.wf[i], &self.df)
+                .algebraic_add(dot(&self.wi[i], &self.di))
+                .algebraic_add(dot(&self.wc[i], &self.dct))
+                .algebraic_add(dot(&self.wo[i], &self.do_));
         }
 
         self.dh_bptt
@@ -277,6 +273,18 @@ impl LSTMLayer {
 }
 
 impl NnLayer for LSTMLayer {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![
+            self.wf.as_slice_mut(),
+            self.wi.as_slice_mut(),
+            self.wc.as_slice_mut(),
+            self.wo.as_slice_mut(),
+            self.b.as_slice_mut(),
+            &mut self.h_init,
+            &mut self.c_init,
+        ]
+    }
+
     //type Cache = LSTMCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache

@@ -6,6 +6,7 @@ use crate::{
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::GradVec,
     bytes::write_f32_slice,
+    tensor::sum_sq,
 };
 
 // Larger than f32::EPSILON to avoid denormal blow-up on near-zero vectors at init.
@@ -67,7 +68,7 @@ impl RMSNorm {
         inv_rms: &mut f32,
         n: usize,
     ) {
-        let ss: f32 = input.iter().map(|&v| v * v).sum();
+        let ss = sum_sq(input);
         let rms = (ss / n as f32 + EPS).sqrt();
         *inv_rms = 1.0 / rms;
         for i in 0..n {
@@ -113,12 +114,12 @@ impl RMSNorm {
     pub fn backward_into(&mut self, delta: &[f32], cache: &mut RMSNormCache) {
         let n = self.norm_size;
         let irms = cache.inv_rms;
-        let mut s = 0.0;
+        let mut s: f32 = 0.0;
 
         let gamma_grads = self.grads_gamma.vec();
         for i in 0..n {
-            gamma_grads[i] += delta[i] * cache.x_hat[i];
-            s += self.gamma[i] * delta[i] * cache.x_hat[i];
+            gamma_grads[i] = gamma_grads[i].algebraic_add(delta[i].algebraic_mul(cache.x_hat[i]));
+            s = s.algebraic_add(self.gamma[i].algebraic_mul(delta[i]).algebraic_mul(cache.x_hat[i]));
         }
         let s_n = s / n as f32;
         for i in 0..n {
@@ -129,6 +130,10 @@ impl RMSNorm {
 }
 
 impl NnLayer for RMSNorm {
+    fn params_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![&mut self.gamma]
+    }
+
     //type Cache = RMSNormCache;
     fn forward(&mut self, input: &[f32], cache: &mut dyn DynCache) {
         let c = cache.as_any_mut().downcast_mut::<RMSNormCache>().unwrap();
@@ -159,10 +164,11 @@ impl NnLayer for RMSNorm {
         let inv_rms = c.inv_rms;
 
         // Steps 3+4: accumulate S and gamma gradient in one pass.
-        let mut s = 0.0;
+        let gg = self.grads_gamma.vec();
+        let mut s: f32 = 0.0;
         for i in 0..n {
-            self.grads_gamma.vec()[i] += d_normed[i] * c.x_hat[i];
-            s += self.gamma[i] * d_normed[i] * c.x_hat[i];
+            gg[i] = gg[i].algebraic_add(d_normed[i].algebraic_mul(c.x_hat[i]));
+            s = s.algebraic_add(self.gamma[i].algebraic_mul(d_normed[i]).algebraic_mul(c.x_hat[i]));
         }
         let s_over_n = s / n as f32;
 
