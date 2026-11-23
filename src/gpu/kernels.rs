@@ -32,6 +32,8 @@ const NAMES: &[&str] = &[
     "col_sum_part",
     "col_sum_part_slab",
     "col_sum_part_dy_slab",
+    "col_sum_part_narrow",
+    "add_col_sum_narrow",
     "embedding_gather",
     "embedding_scatter_add",
     "embedding_scatter_merge",
@@ -54,7 +56,10 @@ const NAMES: &[&str] = &[
     "slstm_unpack_dw",
     "slstm_unpack_db",
     "fill_const",
+    "fill_rows",
+    "fill_rows_mask",
     "state_slot_copy",
+    "state_slot_copy3",
     "sum_accum",
     "add_assign",
     "slstm_gate_matvec",
@@ -68,6 +73,7 @@ const NAMES: &[&str] = &[
     "swiglu_backward",
     "swiglu_backward_slab",
     "swiglu_backward_ss",
+    "swiglu_backward_colsum",
     "scale_inplace",
     "sigmoid_inplace",
     "cumsum_logsig",
@@ -75,6 +81,8 @@ const NAMES: &[&str] = &[
     "mul",
     "ogate_fwd",
     "ogate_fwd_slab",
+    "headnorm_ogate_fwd",
+    "headnorm_ogate_bwd",
     "slice_t",
     "slice_t_batch",
     "unslice_t",
@@ -88,7 +96,6 @@ const NAMES: &[&str] = &[
     "revcumsum_dlogsig",
     "revcumsum_dlogsig_block",
     "mlstm_fw_gates",
-    "mlstm_state_scan",
     "mlstm_bw_dqn",
     "scatter_rows",
     "route_rows",
@@ -101,9 +108,9 @@ const NAMES: &[&str] = &[
 /// Kernels compiled with `MMA_TF32` against the real device arch — the ones that
 /// issue `mma.sync`, which does not exist at NVRTC's default target.
 const MMA_NAMES: &[&str] = &[
-    "mlstm_fw_dC",
+    "mlstm_fw_dC_scan",
     "mlstm_fw_parallel",
-    "mlstm_bw_dC",
+    "mlstm_bw_dC_scan",
     "mlstm_bw_parallel",
 ];
 

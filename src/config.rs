@@ -27,7 +27,7 @@ pub const LR: f32 = 8e-5;
 pub const WARMUP_WINDOWS: usize = 1_200;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
-pub const BATCH_SIZE: usize = 8;
+pub const BATCH_SIZE: usize = 16;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
 pub const RESUME_WARMUP_WINDOWS: usize = 960;
@@ -99,7 +99,8 @@ pub const CARRY_WINDOW_STATE: bool = true;
 /// sLSTM's `FUSED_MIN_T` (32) so a chunk still runs time-fused.
 pub const BACKBONE_CHUNK: usize = 512 * 2;
 
-/// Largest encoder/decoder group in rows (`words × tmax`), `0` = uncapped.
+/// Encoder/decoder chunk in rows (`words × tmax`): a length's words run in chunks of
+/// this many rows, the last one padded (see `word_groups`). `0` = one group per length.
 pub const GROUP_MAX_ROWS: usize = 2048;
 
 /// GPU mLSTM chunk length `L` for the chunkwise formulation (`0` = L = 1).
@@ -127,6 +128,10 @@ pub const PARQUET_LANGUAGE_COLUMN: &str = "language";
 /// separators. A directory is walked shard by shard.
 pub const TRAIN_DATA: &str = "data/mix/pretrain_v2";
 pub const VAL_DATA: &str = "../../training_data/TinyStoriesV2-GPT4-valid.txt";
+/// LAMBADA, the OpenAI test split (`EleutherAI/lambada_openai`): one `{"text": …}` per line.
+pub const LAMBADA_DATA: &str = "../../training_data/lambada/lambada_test_en.jsonl";
+/// Multiple-choice task files (`<task>.jsonl`) from `scripts/fetch_mc_evals.py`.
+pub const MC_EVAL_DIR: &str = "../../training_data/mc_evals";
 
 // Post-training (SFT / instruction tuning)
 

@@ -106,6 +106,13 @@ impl Linear {
         self.bf16
     }
 
+    /// Bring the bf16 weight and bias caches up to date. See [`ops::GemmBf16::restage`].
+    pub fn restage(&mut self, gpu: &Gpu) {
+        if self.bf16 {
+            self.gemm.restage(gpu, &self.w, Some(&self.b));
+        }
+    }
+
     /// `Y = X · W + b` into the caller's `y` `[B, out]`; `x` is `[B, in]`. Saves
     /// `x` for backward.
     pub fn forward(&mut self, gpu: &Gpu, x: &GTensor<f32>, y: &mut GTensor<f32>) {
@@ -293,9 +300,17 @@ impl Linear {
             ops::SlabBuf::F32(t) => self.backward_with_x(gpu, t, dy, dx, dx_beta, cache),
             ops::SlabBuf::Bf16(b) => {
                 assert!(self.bf16, "Linear::backward_slab_x — layer is fp32-pinned");
-                self.gemm
-                    .run_backward_staged_x(gpu, b, dy, &self.w, &mut self.dw, dx, dx_beta);
-                ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+                self.gemm.run_backward_staged_x_db(
+                    gpu,
+                    b,
+                    dy,
+                    &self.w,
+                    &mut self.dw,
+                    &mut self.db,
+                    dx,
+                    dx_beta,
+                    &cache.temps,
+                );
             }
         }
     }
@@ -363,6 +378,24 @@ impl Linear {
                 panic!("Linear::backward_slab_xy — bf16 dy against an fp32 input")
             }
         }
+    }
+
+    /// [`backward_slab_xy`](Self::backward_slab_xy) over bf16 `x` and `dy` whose bias
+    /// gradient the caller has already added into `db`.
+    pub fn backward_slab_xy_db_done(
+        &mut self,
+        gpu: &Gpu,
+        x: &ops::SlabBuf,
+        dy: &ops::SlabBuf,
+        dx: &mut GTensor<f32>,
+        dx_beta: f32,
+    ) {
+        let (ops::SlabBuf::Bf16(xb), ops::SlabBuf::Bf16(dyb)) = (x, dy) else {
+            panic!("Linear::backward_slab_xy_db_done — needs bf16 x and dy");
+        };
+        assert!(self.bf16, "Linear::backward_slab_xy_db_done — layer is fp32-pinned");
+        self.gemm
+            .run_backward_narrow(gpu, xb, dyb, &self.w, &mut self.dw, dx, dx_beta);
     }
 
     /// [`forward_slab_lhs`](Self::forward_slab_lhs) into a slab: a bf16 output takes
@@ -525,6 +558,12 @@ impl Linear {
     pub fn new_rand(gpu: &Gpu, input: usize, output: usize) -> Self {
         let cpu = crate::cpu::Linear::new(input, output);
         Self::from_parts(gpu, &cpu.w, &cpu.b)
+    }
+
+    /// Bumped whenever the bf16 weight cache goes stale; a forward at a new value
+    /// restages it.
+    pub fn weight_gen(&self) -> u64 {
+        self.gemm.generation()
     }
 
     /// Every parameter with its gradient and AdamW moments.

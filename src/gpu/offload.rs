@@ -3,7 +3,7 @@
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, result};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use super::buf::{fits, size_class};
+use super::buf::size_class;
 use super::ops::SlabBuf;
 use super::{GTensor, Gpu};
 
@@ -41,6 +41,11 @@ impl Frame {
     pub fn over(gpu: &Gpu, buf: &CudaSlice<u8>) -> Self {
         let (p, _g) = buf.device_ptr(&gpu.stream);
         Self::at(p, buf.len())
+    }
+
+    /// Device address the frame starts at.
+    pub fn base(&self) -> u64 {
+        self.base
     }
 
     /// Bytes carved so far; after a full carve, the frame's size.
@@ -83,8 +88,14 @@ impl Frame {
 /// Where a block's frames live. See the module docs.
 pub enum FrameStack {
     Resident(ResidentFrames),
+    /// Resident frames another stack's block uses too: the encoder's and the
+    /// decoder's never hold a frame at the same time.
+    Shared(SharedFrames),
     Offload(SharedOffload),
 }
+
+/// Resident frames shared between blocks that never run interleaved.
+pub type SharedFrames = Rc<RefCell<ResidentFrames>>;
 
 impl Default for FrameStack {
     fn default() -> Self {
@@ -99,6 +110,13 @@ impl FrameStack {
     pub fn push(&mut self, gpu: &Gpu, bytes: usize, stacked: bool) -> Frame {
         match self {
             FrameStack::Resident(r) => {
+                if !stacked {
+                    r.reset();
+                }
+                r.push(gpu, bytes)
+            }
+            FrameStack::Shared(r) => {
+                let mut r = r.borrow_mut();
                 if !stacked {
                     r.reset();
                 }
@@ -119,6 +137,7 @@ impl FrameStack {
     pub fn pop(&mut self, gpu: &Gpu) -> Frame {
         match self {
             FrameStack::Resident(r) => r.pop(gpu),
+            FrameStack::Shared(r) => r.borrow_mut().pop(gpu),
             FrameStack::Offload(o) => o.borrow_mut().pop(gpu),
         }
     }
@@ -133,15 +152,19 @@ impl FrameStack {
     /// Forget every frame, keeping the memory. An offloaded stack is shared, so its
     /// owner resets it once per sweep instead — see [`Offload::reset`].
     pub fn reset(&mut self) {
-        if let FrameStack::Resident(r) = self {
-            r.reset();
+        match self {
+            FrameStack::Resident(r) => r.reset(),
+            FrameStack::Shared(r) => r.borrow_mut().reset(),
+            FrameStack::Offload(_) => {}
         }
     }
 
     /// Forget every frame and free a resident stack's memory.
     pub fn release(&mut self) {
-        if let FrameStack::Resident(r) = self {
-            r.release();
+        match self {
+            FrameStack::Resident(r) => r.release(),
+            FrameStack::Shared(r) => r.borrow_mut().release(),
+            FrameStack::Offload(_) => {}
         }
     }
 
@@ -150,6 +173,7 @@ impl FrameStack {
     pub fn device_bytes(&self) -> usize {
         match self {
             FrameStack::Resident(r) => r.device_bytes(),
+            FrameStack::Shared(r) => r.borrow().device_bytes(),
             FrameStack::Offload(_) => 0,
         }
     }
@@ -159,6 +183,7 @@ impl FrameStack {
     pub fn recent(&self, gpu: &Gpu) -> Option<Frame> {
         match self {
             FrameStack::Resident(r) => r.recent(gpu),
+            FrameStack::Shared(r) => r.borrow().recent(gpu),
             FrameStack::Offload(_) => None,
         }
     }
@@ -174,9 +199,12 @@ pub struct ResidentFrames {
 impl ResidentFrames {
     pub fn push(&mut self, gpu: &Gpu, bytes: usize) -> Frame {
         let d = self.depth;
-        if d == self.bufs.len() || !fits(self.bufs[d].len(), bytes) {
+        // Never shrunk here: the encoder's and decoder's groups alternate between sizes,
+        // and their graphs need the frame to stay where it is. `release` frees it.
+        if d == self.bufs.len() || self.bufs[d].len() < bytes {
             // SAFETY: a frame's regions are written by the forward before the backward
             // reads them.
+            super::graph::before_alloc(gpu);
             let buf = unsafe { gpu.stream.alloc::<u8>(size_class(bytes).max(1)) }
                 .expect("frame alloc");
             if d == self.bufs.len() {
@@ -228,7 +256,9 @@ struct Slot {
     /// The last transfer that touched this slot. Compute waits on it before writing the
     /// slot (a D2H may still be reading it) or reading it (an H2D may still be filling
     /// it).
-    done: Option<CudaEvent>,
+    done: bool,
+    /// Recorded on the transfer stream after the slot's last copy, re-recorded per copy.
+    ev: CudaEvent,
 }
 
 /// Pinned host memory the offloaded frames live in, as one LIFO.
@@ -261,6 +291,18 @@ pub struct Offload {
     host: HostStack,
     /// The slot of the frame between `push` and `pushed`, or `pop` and `popped`.
     open: Option<usize>,
+    /// Compute -> transfer ordering, re-recorded before every copy: a stream wait reads
+    /// the event as it is when enqueued.
+    handoff: CudaEvent,
+    /// Transfer -> compute, at the end of a captured sweep: a graph must rejoin every
+    /// stream it forked.
+    join: CudaEvent,
+    /// Frames this sweep pushes, from [`reserve`](Self::reserve). The last
+    /// `RING_SLOTS` never leave the ring: nothing pushes after them and the backward
+    /// pops them first, so their D2H is skipped. 0 when unknown.
+    planned: usize,
+    /// Bookkeeping only, no CUDA calls: the sweep's graph does the copies.
+    dry: bool,
     /// H2D copies issued, for the tests to observe which pops were served in place.
     #[cfg(test)]
     loads: usize,
@@ -287,6 +329,10 @@ impl Offload {
                 frames: Vec::new(),
             },
             open: None,
+            handoff: gpu.context.new_event(None).expect("offload: event"),
+            join: gpu.context.new_event(None).expect("offload: event"),
+            planned: 0,
+            dry: false,
             #[cfg(test)]
             loads: 0,
         }
@@ -305,21 +351,23 @@ impl Offload {
                 mem,
                 addr,
                 holds: None,
-                done: None,
+                done: false,
+                ev: gpu.context.new_event(None).expect("offload: event"),
             }
         });
         gpu.stream.synchronize().expect("offload: slot alloc");
         slots
     }
 
-    /// Make room for a sweep of `total` frame bytes, none larger than `largest`. Call
-    /// with the stack empty, before the sweep's first push, so neither the ring nor the
-    /// host stack grows inside it.
-    pub fn reserve(&mut self, gpu: &Gpu, total: usize, largest: usize) {
+    /// Make room for a sweep of `count` frames of `total` bytes, none larger than
+    /// `largest`. Call with the stack empty, before the sweep's first push, so neither
+    /// the ring nor the host stack grows inside it.
+    pub fn reserve(&mut self, gpu: &Gpu, count: usize, total: usize, largest: usize) {
         assert!(
             self.host.frames.is_empty(),
             "offload: reserve with frames still pushed"
         );
+        self.planned = count;
         if largest > self.slot_bytes {
             self.grow_slots(gpu, largest);
         }
@@ -332,6 +380,7 @@ impl Offload {
     /// backward consumed the frames.
     pub fn reset(&mut self) {
         assert!(self.open.is_none(), "offload: reset inside a frame");
+        self.planned = 0;
         self.host.frames.clear();
         for s in &mut self.slots {
             s.holds = None;
@@ -351,12 +400,49 @@ impl Offload {
         self.host.frames.len()
     }
 
+    /// What a captured sweep's copies depend on: the host stack, the ring slots and the
+    /// reserved frame count.
+    pub fn graph_parts(&self, out: &mut Vec<u64>) {
+        out.extend([self.host.ptr as u64, self.host.cap as u64, self.slot_bytes as u64, self.planned as u64]);
+        out.extend(self.slots.iter().map(|s| s.addr));
+    }
+
+    /// Only advance the bookkeeping from now on (`true`), while a graph does the copies.
+    pub fn set_dry(&mut self, dry: bool) {
+        self.dry = dry;
+    }
+
+    /// Before a sweep that is captured or replayed: order compute after every copy still
+    /// touching a slot, outside the graph, so the graph waits on nothing from before it.
+    pub fn sweep_begin(&mut self, gpu: &Gpu) {
+        for s in &mut self.slots {
+            if s.done {
+                gpu.stream.wait(&s.ev).expect("offload: wait for slot");
+                s.done = false;
+            }
+        }
+    }
+
+    /// The end of a captured or replayed sweep. Capturing (not dry), compute waits for
+    /// the transfer stream, which joins it into the graph. After it, every copy the
+    /// sweep issued is ordered before what follows on the compute stream.
+    pub fn sweep_end(&mut self, gpu: &Gpu) {
+        if !self.dry {
+            self.join.record(&self.xfer).expect("offload: record");
+            gpu.stream.wait(&self.join).expect("offload: join");
+        }
+        for s in &mut self.slots {
+            s.done = false;
+        }
+    }
+
     /// Block until every queued copy has landed. Teardown and tests.
     pub fn sync(&self) {
         self.xfer.synchronize().expect("offload: sync");
     }
 
     fn grow_slots(&mut self, gpu: &Gpu, bytes: usize) {
+        assert!(!self.dry, "offload: the ring grew during a replayed sweep");
         gpu.stream.synchronize().expect("offload: sync");
         self.sync();
         self.slots = Self::alloc_slots(gpu, bytes);
@@ -364,6 +450,7 @@ impl Offload {
     }
 
     fn grow_host(&mut self, gpu: &Gpu, bytes: usize) {
+        assert!(!self.dry, "offload: the host stack grew during a replayed sweep");
         // Copies still in flight read or write the old allocation.
         self.sync();
         let top = self.host.top();
@@ -399,6 +486,10 @@ impl Offload {
             self.grow_slots(gpu, bytes);
         }
         let j = self.host.frames.len();
+        assert!(
+            self.planned == 0 || j < self.planned,
+            "offload: more frames pushed than reserved"
+        );
         let off = align_up(self.host.top());
         if off + bytes > self.host.cap {
             self.grow_host(gpu, (off + bytes).max(2 * self.host.cap));
@@ -412,8 +503,8 @@ impl Offload {
         }
         let s = self.victim(|_, _| false).expect("offload: no slot");
         let slot = &mut self.slots[s];
-        if let Some(ev) = &slot.done {
-            gpu.stream.wait(ev).expect("offload: wait for slot");
+        if slot.done && !self.dry {
+            gpu.stream.wait(&slot.ev).expect("offload: wait for slot");
         }
         slot.holds = None;
         self.open = Some(s);
@@ -423,8 +514,21 @@ impl Offload {
     fn pushed(&mut self, gpu: &Gpu) {
         let s = self.open.take().expect("offload: pushed without push");
         let j = self.host.frames.len() - 1;
-        let produced = gpu.stream.record_event(None).expect("offload: record");
-        self.xfer.wait(&produced).expect("offload: xfer waits");
+        if self.planned > 0 && j + RING_SLOTS >= self.planned {
+            // Stays in its slot until the backward pops it: nothing evicts it.
+            let slot = &mut self.slots[s];
+            slot.done = false;
+            slot.holds = Some(j);
+            return;
+        }
+        if self.dry {
+            let slot = &mut self.slots[s];
+            slot.done = true;
+            slot.holds = Some(j);
+            return;
+        }
+        self.handoff.record(&gpu.stream).expect("offload: record");
+        self.xfer.wait(&self.handoff).expect("offload: xfer waits");
         let addr = self.slots[s].addr;
         let dst = self.host.slice(j);
         self.xfer.context().bind_to_thread().expect("offload: bind");
@@ -433,14 +537,21 @@ impl Offload {
         unsafe { result::memcpy_dtoh_async(dst, addr, self.xfer.cu_stream()) }
             .expect("offload: D2H");
         let slot = &mut self.slots[s];
-        slot.done = Some(self.xfer.record_event(None).expect("offload: record"));
+        slot.ev.record(&self.xfer).expect("offload: record");
+        slot.done = true;
         slot.holds = Some(j);
     }
 
     /// Issue frame `i`'s H2D into slot `s`, once compute is done with what it held.
     fn load(&mut self, gpu: &Gpu, i: usize, s: usize) {
-        let consumed = gpu.stream.record_event(None).expect("offload: record");
-        self.xfer.wait(&consumed).expect("offload: xfer waits");
+        if self.dry {
+            let slot = &mut self.slots[s];
+            slot.done = true;
+            slot.holds = Some(i);
+            return;
+        }
+        self.handoff.record(&gpu.stream).expect("offload: record");
+        self.xfer.wait(&self.handoff).expect("offload: xfer waits");
         let addr = self.slots[s].addr;
         let src = self.host.slice(i);
         self.xfer.context().bind_to_thread().expect("offload: bind");
@@ -448,7 +559,8 @@ impl Offload {
         unsafe { result::memcpy_htod_async(addr, src, self.xfer.cu_stream()) }
             .expect("offload: H2D");
         let slot = &mut self.slots[s];
-        slot.done = Some(self.xfer.record_event(None).expect("offload: record"));
+        slot.ev.record(&self.xfer).expect("offload: record");
+        slot.done = true;
         slot.holds = Some(i);
         #[cfg(test)]
         {
@@ -473,8 +585,8 @@ impl Offload {
                 s
             }
         };
-        if let Some(ev) = &self.slots[s].done {
-            gpu.stream.wait(ev).expect("offload: wait for fill");
+        if self.slots[s].done && !self.dry {
+            gpu.stream.wait(&self.slots[s].ev).expect("offload: wait for fill");
         }
         self.open = Some(s);
         for i in (j.saturating_sub(RING_SLOTS - 1)..j).rev() {
@@ -630,6 +742,25 @@ mod tests {
         assert_eq!(off.borrow().loads, lens.len() - RING_SLOTS);
     }
 
+    /// A sweep reserved with its frame count keeps its last `RING_SLOTS` frames in the
+    /// ring without a D2H, and they still pop with their contents.
+    #[test]
+    fn planned_tail_stays_in_the_ring() {
+        let Some(gpu) = crate::gpu::test_gpu() else {
+            return;
+        };
+        let lens = [256, 128, 256, 64, 256, 200, 256, 32];
+        let total: usize = lens.iter().map(|&l| align_up(l * 4)).sum();
+        let off = Offload::shared(&gpu, 256 * 4);
+        let mut stack = FrameStack::Offload(off.clone());
+        for _ in 0..2 {
+            off.borrow_mut().reset();
+            off.borrow_mut().reserve(&gpu, lens.len(), total, 256 * 4);
+            push_tagged(&gpu, &mut stack, &lens);
+            pop_checked(&gpu, &mut stack, &lens);
+        }
+    }
+
     /// `reserve` sizes both sides once; a sweep inside the reservation grows neither.
     #[test]
     fn reserved_sweep_does_not_grow() {
@@ -639,7 +770,7 @@ mod tests {
         let lens = [100, 300, 200, 300];
         let total: usize = lens.iter().map(|&l| align_up(l * 4)).sum();
         let off = Offload::shared(&gpu, 16);
-        off.borrow_mut().reserve(&gpu, total, 300 * 4);
+        off.borrow_mut().reserve(&gpu, 0, total, 300 * 4);
         let (host, dev) = (off.borrow().host_bytes(), off.borrow().device_bytes());
         let mut stack = FrameStack::Offload(off.clone());
         for _ in 0..3 {

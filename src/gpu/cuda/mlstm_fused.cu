@@ -140,52 +140,6 @@ extern "C" __global__ void mlstm_fw_gates(
     }
 }
 
-// The chunk-state recurrence, and all that is left of it: fold the per-chunk
-// contributions `mlstm_fw_dC` / `mlstm_bw_dC` wrote into the running state.
-extern "C" __global__ void mlstm_state_scan(
-    float* cst, float* nst, const float* gvec,
-    int NC, int dqk, int dhv, int REV) {
-    const int bh = blockIdx.y;
-    const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    const int cn = dhv * dqk;
-    if (e >= cn + dqk) return;
-
-    float* p;
-    long stride;
-    if (e < cn) {
-        p = cst + (long)bh * (NC + 1) * cn + e;
-        stride = cn;
-    } else {
-        p = nst + (long)bh * (NC + 1) * dqk + (e - cn);
-        stride = dqk;
-    }
-
-    const float* g = gvec + (long)bh * NC;
-    const int dir = REV ? -1 : 1;
-    float acc = p[(long)(REV ? NC : 0) * stride];
-    // The slot this step writes, and the chunk whose `g` decays into it.
-    float* d = p + (long)(REV ? NC - 1 : 1) * stride;
-    int k = REV ? NC - 1 : 0;
-    // Loads are issued a batch ahead: the compiler cannot move a load above the
-    // previous store through the same pointer, so one-at-a-time is NC round trips.
-    const long step = (long)dir * stride;
-    constexpr int SB = 8;
-    for (int i0 = 0; i0 < NC; i0 += SB) {
-        float v[SB];
-        #pragma unroll
-        for (int j = 0; j < SB; ++j) v[j] = (i0 + j < NC) ? d[j * step] : 0.0f;
-        #pragma unroll
-        for (int j = 0; j < SB; ++j) {
-            if (i0 + j < NC) {
-                acc = g[k] * acc + v[j];
-                d[j * step] = acc;
-                k += dir;
-            }
-        }
-        d += SB * step;
-    }
-}
-
 // dψ, for every timestep, once. Both backward kernels need it and the reduction it
 // costs is over the whole `dhv` row, so it is a launch of its own rather than the
 // same sum computed twice.
@@ -245,129 +199,19 @@ __device__ __forceinline__ bool aligned16(const void* p) {
     return ((unsigned long long)p & 15ull) == 0;
 }
 
-// The chunk-LOCAL contribution to the state, one block per (chunk, bh):
-//   ΔC_k = Σ_j a_k[j]·V_k[j] ⊗ K_k[j]      [dhv, dqk]
-//   Δn_k = Σ_j a_k[j]·K_k[j]               [dqk]
-// written into slot k+1 of `cst`/`nst`, where `mlstm_state_scan` folds them into the
-// running state. The split is exact rather than an approximation: `a` already
-// carries the stabilizer (see `mlstm_fw_gates`), so nothing here depends on the
-// state to its left and EVERY chunk runs at once.
-extern "C" __global__ void mlstm_fw_dC(
-    const slab_t* qkv, const float* avec,
-    float* cst, float* nst,
-    MLSTM_SHAPE_ARGS) {
-    MLSTM_SHAPE_BIND
-    const int k = blockIdx.x, bh = blockIdx.y;
-    const int tid = threadIdx.x, nthreads = blockDim.x;
-    const int warp = tid >> 5, nwarps = nthreads >> 5;
-    const int c0 = k * L, len = min(L, T - c0);
-    const int LP = (L + 15) & ~15;
-    const int VP = (dhv + 15) & ~15;
-    const int KP = (dqk + 7) & ~7;
-    const int LV = BF16_LD(VP), LK = BF16_LD(KP);
-
-    extern __shared__ float sh[];
-    float* sA = sh;                                  // [L]
-    bf16s_t* sV = (bf16s_t*)(sA + L);                // [LP, LV]  V with `a` folded in
-    bf16s_t* sK = sV + (long)LP * LV;                // [LP, LK]
-
-    const long kB = K_BASE(bh);
-    const long vB = V_BASE(bh);
-    const float* ap = avec + ((long)bh * NC + k) * L;
-    for (int j = tid; j < L; j += nthreads) sA[j] = ap[j];
-    __syncthreads();
-
-    // 4 elements per thread when aligned, same bits as the scalar loop. An even L
-    // keeps the bf16 tiles after `sA` 8-byte aligned.
-    const bool vec = (L % 2 == 0) && (dqk % 4 == 0) && (dhv % 4 == 0)
-        && aligned16(qkv) && aligned16(cst);
-    if (vec) {
-        const int VP4 = VP / 4, KP4 = KP / 4;
-        for (int e = tid; e < LP * VP4; e += nthreads) {
-            const int j = e / VP4, v = (e - j * VP4) * 4;
-            uint2 w = make_uint2(0u, 0u);
-            if (j < len && v < dhv) {
-                const float a = sA[j];
-                const float4 x = slab_ld4(qkv, vB + (long)(c0 + j) * sX_S + v);
-                w = make_uint2(bf16_pair(to_bf16(a * x.x), to_bf16(a * x.y)),
-                               bf16_pair(to_bf16(a * x.z), to_bf16(a * x.w)));
-            }
-            *reinterpret_cast<uint2*>(sV + j * LV + v) = w;
-        }
-        for (int e = tid; e < LP * KP4; e += nthreads) {
-            const int j = e / KP4, q = (e - j * KP4) * 4;
-            uint2 w = make_uint2(0u, 0u);
-            if (j < len && q < dqk) w = slab_ld4_bf16(qkv, kB + (long)(c0 + j) * sX_S + q);
-            *reinterpret_cast<uint2*>(sK + j * LK + q) = w;
-        }
-    } else {
-        for (int e = tid; e < LP * VP; e += nthreads) {
-            const int j = e / VP, v = e - j * VP;
-            sV[j * LV + v] = to_bf16((j < len && v < dhv)
-                ? sA[j] * slab_ld(qkv, vB + (long)(c0 + j) * sX_S + v) : 0.0f);
-        }
-        for (int e = tid; e < LP * KP; e += nthreads) {
-            const int j = e / KP, q = e - j * KP;
-            sK[j * LK + q] = to_bf16((j < len && q < dqk)
-                ? slab_ld(qkv, kB + (long)(c0 + j) * sX_S + q) : 0.0f);
-        }
-    }
-    __syncthreads();
-
-    if (k == 0 && !CARRY) {
-        float* c0out = cst + (long)bh * (NC + 1) * dhv * dqk;
-        for (int e = tid; e < dhv * dqk; e += nthreads) c0out[e] = 0.0f;
-        float* n0out = nst + (long)bh * (NC + 1) * dqk;
-        for (int e = tid; e < dqk; e += nthreads) n0out[e] = 0.0f;
-    }
-
-    float* cout = cst + ((long)bh * (NC + 1) + k + 1) * dhv * dqk;
-    const int ntile = KP >> 3;
-    for (int tile = warp; tile < (VP >> 4) * ntile; tile += nwarps) {
-        const int m0 = (tile / ntile) << 4, n0 = (tile % ntile) << 3;
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        unsigned a[4], b[2];
-        for (int k0 = 0; k0 < LP; k0 += 16) {
-            ldb_a_km(a, sV, LV, m0, k0);
-            ldb_b_kn(b, sK, LK, k0, n0);
-            mma_bf16(d, a, b);
-        }
-        if (vec) {
-            // d[0..1] and d[2..3] are column pairs: one 8-byte store each.
-            for (int i = 0; i < 4; i += 2) {
-                const int v = m0 + mma_row(i), q = n0 + mma_col(i);
-                if (v < dhv && q < dqk)
-                    *reinterpret_cast<float2*>(cout + (long)v * dqk + q) = make_float2(d[i], d[i + 1]);
-            }
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                const int v = m0 + mma_row(i), q = n0 + mma_col(i);
-                if (v < dhv && q < dqk) cout[(long)v * dqk + q] = d[i];
-            }
-        }
-    }
-    // Δn is a matrix-VECTOR product, so there is no dot for the tensor cores here.
-    float* nout = nst + ((long)bh * (NC + 1) + k + 1) * dqk;
-    for (int q = tid; q < dqk; q += nthreads) {
-        float acc = 0.0f;
-        for (int j = 0; j < len; ++j) acc += sA[j] * from_bf16(sK[j * LK + q]);
-        nout[q] = acc;
-    }
-}
-
 // One block per (chunk, bh) — all chunks at once. Intra-chunk attention plus the
 // read-out of the incoming state:
 //   num[t] = Σ_j (D̄⊙S)[t][j]·V[j] + b[t]·(Q[t]·C_prevᵀ)
 #if MLSTM_SPEC
-// Without a cap the backbone shape compiles to 99 registers, two blocks per SM where
-// shared memory allows four.
+// Without a cap the backbone shape compiles to 99 registers forward and 70 backward,
+// fewer blocks per SM than shared memory allows.
 #define MLSTM_FWP_BOUNDS __launch_bounds__(MLSTM_THREADS, 1024 / MLSTM_THREADS)
 #else
 #define MLSTM_FWP_BOUNDS
 #endif
 extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
     const slab_t* qkv, const float* gates, const float* fcb,
-    const float* cst, const float* nst, const float* mst,
+    const bf16s_t* cst, const float* nst, const float* mst,
     slab_t* ytil, float* msv, float* psiv, float* qnv,
     MLSTM_SHAPE_ARGS) {
     MLSTM_SHAPE_BIND
@@ -467,8 +311,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
             float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             unsigned a[4], b[2];
             for (int k0 = 0; k0 < KT; k0 += 16) {
-                ldb_a_mk(a, sQ, LQ, m0, k0);
-                ldb_b_nk(b, sK, LQ, k0, n0);
+                ldm_a_mk(a, sQ, LQ, m0, k0);
+                ldm_b_nk(b, sK, LQ, k0, n0);
                 mma_bf16(d, a, b);
             }
             for (int i = 0; i < 4; ++i) {
@@ -529,8 +373,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
             float dintra[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             unsigned a[4], b[2];
             for (int k0 = 0; k0 < LP; k0 += 16) {   // (D̄⊙S)·V, contracting j
-                ldb_a_mk(a, sDSb, LD, m0, k0);
-                ldb_b_kn(b, sV, LV, k0, n0);
+                ldm_a_mk(a, sDSb, LD, m0, k0);
+                ldm_b_kn(b, sV, LV, k0, n0);
                 mma_bf16(dintra, a, b);
             }
             for (int i = 0; i < 4; ++i) {
@@ -556,8 +400,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
                     int vs = e / KT4, qs = (e - vs * KT4) * 4, v = v0 + vs, q = q0 + qs;
                     uint2 w = make_uint2(0u, 0u);
                     if ((v < dhv) && (q < dqk))
-                        w = f32_ld4_bf16(cst, ((long)bh * (NC + 1) + k) * dhv * dqk
-                                              + (long)v * dqk + q);
+                        w = *reinterpret_cast<const uint2*>(
+                            cst + ((long)bh * (NC + 1) + k) * dhv * dqk + (long)v * dqk + q);
                     *reinterpret_cast<uint2*>(sC + vs * LQ + qs) = w;
                 }
             } else {
@@ -568,8 +412,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
                 }
                 for (int e = tid; e < VT * KT; e += nthreads) {
                     int vs = e / KT, qs = e - vs * KT, v = v0 + vs, q = q0 + qs;
-                    sC[vs * LQ + qs] = to_bf16(((v < dhv) && (q < dqk))
-                        ? cst[((long)bh * (NC + 1) + k) * dhv * dqk + (long)v * dqk + q] : 0.0f);
+                    sC[vs * LQ + qs] = ((v < dhv) && (q < dqk))
+                        ? cst[((long)bh * (NC + 1) + k) * dhv * dqk + (long)v * dqk + q] : 0;
                 }
             }
             __syncthreads();
@@ -578,8 +422,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
                 float dinter[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 unsigned a[4], b[2];
                 for (int k0 = 0; k0 < KT; k0 += 16) {
-                    ldb_a_mk(a, sQ, LQ, m0, k0);
-                    ldb_b_nk(b, sC, LQ, k0, n0);
+                    ldm_a_mk(a, sQ, LQ, m0, k0);
+                    ldm_b_nk(b, sC, LQ, k0, n0);
                     mma_bf16(dinter, a, b);
                 }
                 for (int i = 0; i < 4; ++i) {
@@ -598,131 +442,494 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_fw_parallel(
     }
 }
 
-// The chunk-LOCAL contribution to the BPTT state, one block per (chunk, bh) — the
-// exact mirror of `mlstm_fw_dC`:
-//   ΔdC_k[v][q] = Σ_t b_k[t]·d_num_k[t][v]·Q_k[t][q]      [dhv, dqk]
-//   Δdn_k[q]    = Σ_t b_k[t]·d_qn_k[t]·Q_k[t][q]          [dqk]
-// written into slot k of `dcst`/`dnst`, where `mlstm_state_scan` (REV) folds them
-// into the running gradient `dcst[k] = g_k·dcst[k+1] + ΔdC_k`.
-extern "C" __global__ void mlstm_bw_dC(
-    const slab_t* qkv, const float* dytil, const float* psiv, const float* dqnv,
-    const float* fcb, const float* mst, const float* msv,
-    float* dcst, float* dnst,
+// Four consecutive slab values from `p + base + c`, zero past `lim`, widened to fp32.
+__device__ __forceinline__ float4 quad_f(const slab_t* p, long base, int c, int lim, bool vec) {
+    if (vec) return (c < lim) ? slab_ld4(p, base + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return make_float4((c < lim) ? slab_ld(p, base + c) : 0.0f,
+                       (c + 1 < lim) ? slab_ld(p, base + c + 1) : 0.0f,
+                       (c + 2 < lim) ? slab_ld(p, base + c + 2) : 0.0f,
+                       (c + 3 < lim) ? slab_ld(p, base + c + 3) : 0.0f);
+}
+
+// The same as bf16 bits, two per word in memory order.
+__device__ __forceinline__ uint2 quad_b(const slab_t* p, long base, int c, int lim, bool vec) {
+    if (vec) return (c < lim) ? slab_ld4_bf16(p, base + c) : make_uint2(0u, 0u);
+    return make_uint2(
+        bf16_pair(to_bf16((c < lim) ? slab_ld(p, base + c) : 0.0f),
+                  to_bf16((c + 1 < lim) ? slab_ld(p, base + c + 1) : 0.0f)),
+        bf16_pair(to_bf16((c + 2 < lim) ? slab_ld(p, base + c + 2) : 0.0f),
+                  to_bf16((c + 3 < lim) ? slab_ld(p, base + c + 3) : 0.0f)));
+}
+
+// The same from an fp32 array.
+__device__ __forceinline__ float4 quad_f32(const float* p, long base, int c, int lim, bool vec) {
+    if (vec) return (c < lim) ? *reinterpret_cast<const float4*>(p + base + c)
+                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return make_float4((c < lim) ? p[base + c] : 0.0f, (c + 1 < lim) ? p[base + c + 1] : 0.0f,
+                       (c + 2 < lim) ? p[base + c + 2] : 0.0f, (c + 3 < lim) ? p[base + c + 3] : 0.0f);
+}
+
+// A warp's 16x8 accumulator tile into a row-major [rows, cols] bf16 array at (m0, n0).
+// Accumulators 0/1 and 2/3 are column pairs: one 4-byte store each when both fit.
+__device__ __forceinline__ void store_tile_bf16(bf16s_t* p, int cols, int rows, int m0, int n0,
+                                                const float* d) {
+    for (int i = 0; i < 4; i += 2) {
+        const int r = m0 + mma_row(i), c = n0 + mma_col(i);
+        if (r >= rows) continue;
+        bf16s_t* at = p + (long)r * cols + c;
+        if (c + 1 < cols && (cols & 1) == 0) {
+            *reinterpret_cast<unsigned*>(at) = bf16_pair(to_bf16(d[i]), to_bf16(d[i + 1]));
+        } else {
+            if (c < cols) at[0] = to_bf16(d[i]);
+            if (c + 1 < cols) at[1] = to_bf16(d[i + 1]);
+        }
+    }
+}
+
+// Depth of the dC-scan kernels' cp.async ring. Must match `DCS_STAGES` in ops.rs.
+#define DCS_STAGES 4
+
+// Every chunk state. Chunk k's own contribution
+//   ΔC_k = Σ_j a_k[j]·V_k[j] ⊗ K_k[j]      [dhv, dqk]
+//   Δn_k = Σ_j a_k[j]·K_k[j]               [dqk]
+// (`a` carries the stabilizer, see `mlstm_fw_gates`) is folded in as
+// C_{k+1} = g_k·C_k + ΔC_k. Each warp owns one 16x8 tile of the state in registers
+// and walks the chunks in order, ΔC_k by mma, the next chunks' V and K loading
+// meanwhile, so no delta goes through memory. Block (vb, qb) covers dhv rows [16·vb, +16) and
+// dqk columns [QB·qb, +QB), QB = 8·nwarps; the vb = 0 blocks also carry n. Writes
+// every slot of `cstb` and `nst`, and of `cst` slot NC (and slot 0 when nothing is
+// carried in) — the slots anything reads in fp32.
+extern "C" __global__ void mlstm_fw_dC_scan(
+    const slab_t* qkv, const float* avec, const float* gvec,
+    float* cst, float* nst, bf16s_t* cstb,
     MLSTM_SHAPE_ARGS) {
     MLSTM_SHAPE_BIND
-    const int k = blockIdx.x, bh = blockIdx.y;
+    const int bh = blockIdx.y;
     const int tid = threadIdx.x, nthreads = MLSTM_NTHREADS;
     const int warp = tid >> 5, nwarps = nthreads >> 5;
-    const int c0 = k * L, len = min(L, T - c0);
     const int LP = (L + 15) & ~15;
-    const int VP = (dhv + 15) & ~15;
     const int KP = (dqk + 7) & ~7;
-    const int LV = BF16_LD(VP), LQ = BF16_LD(KP);
+    const int QB = nwarps * 8;
+    const int NQB = (KP + QB - 1) / QB;
+    const int vb = blockIdx.x / NQB, qb = blockIdx.x - vb * NQB;
+    const int v0 = vb * 16, q0 = qb * QB;
+    const int LVB = BF16_LD(16), LKB = BF16_LD(QB);
 
     extern __shared__ float sh[];
-    float* sB = sh;                                  // [L]  b[t]/ψ[t]
-    float* sBD = sB + L;                             // [L]  b[t]·d_qn[t]
-    bf16s_t* sDN = (bf16s_t*)(sBD + L);              // [LP, LV]  d_num, `b` folded in
-    bf16s_t* sQ = sDN + (long)LP * LV;               // [LP, LQ]
+    float* sG = sh;                         // [NC]  every chunk's state decay
+    float* sA = sh + ((NC + 3) & ~3);       // [LP]
+    bf16s_t* sV = (bf16s_t*)(sA + LP);      // [LP, LVB]  this block's dhv rows of V, `a` folded in
+    bf16s_t* sK = sV + (long)LP * LVB;      // [LP, LKB]  this block's dqk columns of K
 
-    const long qB = Q_BASE(bh);
-    const long yB = Y_BASE(bh);
-    const float m_prev = mst[(long)bh * (NC + 1) + k];
-    for (int t = tid; t < len; t += nthreads) {
-        const long gt = (long)bh * T + c0 + t;
-        const float b = expf(fcb[((long)bh * NC + k) * L + t] + m_prev - msv[gt]);
-        sB[t] = b / psiv[gt];
-        sBD[t] = b * dqnv[gt];
+    const long kB = K_BASE(bh), vB = V_BASE(bh);
+    const long cn = (long)dhv * dqk;
+    float* cs = cst + (long)bh * (NC + 1) * cn;
+    bf16s_t* cb = cstb + (long)bh * (NC + 1) * cn;
+    float* ns = nst + (long)bh * (NC + 1) * dqk;
+    const float* g = gvec + (long)bh * NC;
+    const bool rec = NC > 1 || CARRY;
+    const bool vec = (dqk % 4 == 0) && (dhv % 4 == 0) && aligned16(qkv);
+    for (int j = tid; j < NC; j += nthreads) sG[j] = g[j];
+
+    const int n0 = q0 + warp * 8;
+    const bool own = n0 < dqk;
+    float acc[4];
+    for (int i = 0; i < 4; ++i) {
+        const int v = v0 + mma_row(i), q = n0 + mma_col(i);
+        const bool in = v < dhv && q < dqk;
+        acc[i] = (in && CARRY) ? cs[(long)v * dqk + q] : 0.0f;
+        if (in && !CARRY) cs[(long)v * dqk + q] = 0.0f;
+    }
+    if (own) store_tile_bf16(cb, dqk, dhv, v0, n0, acc);
+    const int qn = q0 + tid;
+    const bool nown = vb == 0 && tid < QB && qn < dqk;
+    float nacc = 0.0f;
+    if (nown) {
+        if (CARRY) nacc = ns[qn];
+        else ns[qn] = 0.0f;
     }
 
-    if (k == 0 && !CARRY) {
-        float* dcin = dcst + ((long)bh * (NC + 1) + NC) * dhv * dqk;
-        for (int e = tid; e < dhv * dqk; e += nthreads) dcin[e] = 0.0f;
-        float* dnin = dnst + ((long)bh * (NC + 1) + NC) * dqk;
-        for (int e = tid; e < dqk; e += nthreads) dnin[e] = 0.0f;
-    }
-    // 4 elements per thread when aligned, same bits as the scalar loops.
-    const bool vec = (dqk % 4 == 0) && (dhv % 4 == 0)
-        && aligned16(qkv) && aligned16(dytil) && aligned16(dcst);
-    if (vec) {
-        const int KP4 = KP / 4;
-        for (int e = tid; e < LP * KP4; e += nthreads) {
-            const int t = e / KP4, q = (e - t * KP4) * 4;
-            uint2 w = make_uint2(0u, 0u);
-            if (t < len && q < dqk) w = slab_ld4_bf16(qkv, qB + (long)(c0 + t) * sX_S + q);
-            *reinterpret_cast<uint2*>(sQ + t * LQ + q) = w;
-        }
-    } else {
-        for (int e = tid; e < LP * KP; e += nthreads) {
-            const int t = e / KP, q = e - t * KP;
-            sQ[t * LQ + q] = to_bf16((t < len && q < dqk)
-                ? slab_ld(qkv, qB + (long)(c0 + t) * sX_S + q) : 0.0f);
-        }
-    }
-    __syncthreads();
-
-    if (vec) {
-        const int VP4 = VP / 4;
-        for (int e = tid; e < LP * VP4; e += nthreads) {
-            const int t = e / VP4, v = (e - t * VP4) * 4;
-            uint2 w = make_uint2(0u, 0u);
-            if (t < len && v < dhv) {
-                const float b = sB[t];
-                const float4 dy = *reinterpret_cast<const float4*>(dytil + yB + (long)(c0 + t) * sY_S + v);
-                w = make_uint2(bf16_pair(to_bf16(b * dy.x), to_bf16(b * dy.y)),
-                               bf16_pair(to_bf16(b * dy.z), to_bf16(b * dy.w)));
-            }
-            *reinterpret_cast<uint2*>(sDN + t * LV + v) = w;
-        }
-    } else {
-        for (int e = tid; e < LP * VP; e += nthreads) {
-            const int t = e / VP, v = e - t * VP;
-            sDN[t * LV + v] = to_bf16((t < len && v < dhv)
-                ? sB[t] * dytil[yB + (long)(c0 + t) * sY_S + v] : 0.0f);
-        }
-    }
-    __syncthreads();
-
-    float* dcout = dcst + ((long)bh * (NC + 1) + k) * dhv * dqk;
-    const int ntile = KP >> 3;
-    for (int tile = warp; tile < (VP >> 4) * ntile; tile += nwarps) {
-        const int m0 = (tile / ntile) << 4, n0 = (tile % ntile) << 3;
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        unsigned a[4], b[2];
-        for (int k0 = 0; k0 < LP; k0 += 16) {
-            ldb_a_km(a, sDN, LV, m0, k0);
-            ldb_b_kn(b, sQ, LQ, k0, n0);
-            mma_bf16(d, a, b);
-        }
-        if (vec) {
-            // d[0..1] and d[2..3] are column pairs: one 8-byte store each.
-            for (int i = 0; i < 4; i += 2) {
-                const int v = m0 + mma_row(i), q = n0 + mma_col(i);
-                if (v < dhv && q < dqk)
-                    *reinterpret_cast<float2*>(dcout + (long)v * dqk + q) = make_float2(d[i], d[i + 1]);
-            }
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                const int v = m0 + mma_row(i), q = n0 + mma_col(i);
-                if (v < dhv && q < dqk) dcout[(long)v * dqk + q] = d[i];
+    // One slot is a V quad (with its row's `a`) or a K quad (bits in .x/.y).
+    const int NV4 = LP * 4, NPF = NV4 + LP * (QB / 4);
+    const int PFS = (NPF + nthreads - 1) / nthreads;
+    if (PFS > 4) __trap();
+    float4 pf[4];
+    float pfa[4];
+    auto pf_load = [&](int k) {
+        const int c0 = k * L, len = min(L, T - c0);
+        #pragma unroll
+        for (int s = 0; s < PFS; ++s) {
+            const int e = tid + s * nthreads;
+            pf[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            pfa[s] = 0.0f;
+            if (e < NV4) {
+                const int j = e >> 2, v = v0 + (e & 3) * 4;
+                if (j < L) pfa[s] = avec[((long)bh * NC + k) * L + j];
+                if (j < len) pf[s] = quad_f(qkv, vB + (long)(c0 + j) * sX_S, v, dhv, vec);
+            } else if (e < NPF) {
+                const int ee = e - NV4, j = ee / (QB / 4), q = q0 + (ee - j * (QB / 4)) * 4;
+                if (j < len) {
+                    const uint2 w = quad_b(qkv, kB + (long)(c0 + j) * sX_S, q, dqk, vec);
+                    pf[s].x = __uint_as_float(w.x);
+                    pf[s].y = __uint_as_float(w.y);
+                }
             }
         }
+    };
+    auto pf_store = [&](int len) {
+        #pragma unroll
+        for (int s = 0; s < PFS; ++s) {
+            const int e = tid + s * nthreads;
+            if (e < NV4) {
+                const int j = e >> 2, vs = (e & 3) * 4, v = v0 + vs;
+                if (vs == 0) sA[j] = pfa[s];
+                const float a = pfa[s];
+                const bool r = j < len;
+                *reinterpret_cast<uint2*>(sV + j * LVB + vs) = make_uint2(
+                    bf16_pair((r && v < dhv) ? to_bf16(a * pf[s].x) : 0,
+                              (r && v + 1 < dhv) ? to_bf16(a * pf[s].y) : 0),
+                    bf16_pair((r && v + 2 < dhv) ? to_bf16(a * pf[s].z) : 0,
+                              (r && v + 3 < dhv) ? to_bf16(a * pf[s].w) : 0));
+            } else if (e < NPF) {
+                const int ee = e - NV4, j = ee / (QB / 4), qs = (ee - j * (QB / 4)) * 4;
+                *reinterpret_cast<uint2*>(sK + j * LKB + qs) =
+                    make_uint2(__float_as_uint(pf[s].x), __float_as_uint(pf[s].y));
+            }
+        }
+    };
+
+    // Chunk k from the staged tiles: V with `a` folded in, K, and `a` itself.
+    auto step = [&](int k, int len, const bf16s_t* tv, const bf16s_t* tk, const float* ta) {
+        if (own) {
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            unsigned a[4], b[2];
+            for (int k0 = 0; k0 < LP; k0 += 16) {
+                ldm_a_km(a, tv, LVB, 0, k0);
+                ldm_b_kn(b, tk, LKB, k0, warp * 8);
+                mma_bf16(d, a, b);
+            }
+            for (int i = 0; i < 4; ++i) acc[i] = rec ? sG[k] * acc[i] + d[i] : d[i];
+            store_tile_bf16(cb + (long)(k + 1) * cn, dqk, dhv, v0, n0, acc);
+            if (k == NC - 1)
+                for (int i = 0; i < 4; ++i) {
+                    const int v = v0 + mma_row(i), q = n0 + mma_col(i);
+                    if (v < dhv && q < dqk) cs[(long)NC * cn + (long)v * dqk + q] = acc[i];
+                }
+        }
+        // Δn is a matrix-VECTOR product, so there is no dot for the tensor cores here.
+        if (nown) {
+            float dn = 0.0f;
+            for (int j = 0; j < len; ++j) dn += ta[j] * from_bf16(tk[j * LKB + tid]);
+            nacc = rec ? sG[k] * nacc + dn : dn;
+            ns[(long)(k + 1) * dqk + qn] = nacc;
+        }
+    };
+
+#ifdef SLAB_BF16
+    // A DCS_STAGES-deep cp.async ring: chunks k+1.. are in flight while k is
+    // contracted, so the serial chunk walk does not wait a load round trip per chunk.
+    const bool fast = (dhv % 16 == 0) && (dqk % 8 == 0) && (sX_S % 8 == 0) && aligned16(qkv);
+#else
+    const bool fast = false;
+#endif
+    if (fast) {
+        const int LVR = 24;                                  // raw V row: 16 + 8 pad
+        const int STAGE = LP + (LP * LVR + LP * LKB) / 2;    // floats per stage
+        float* ring = sA + LP + (LP * LVB) / 2;              // after sA and sV
+        auto stage_a = [&](int s) { return ring + s * STAGE; };
+        auto stage_v = [&](int s) { return (bf16s_t*)(stage_a(s) + LP); };
+        auto stage_k = [&](int s) { return stage_v(s) + LP * LVR; };
+        auto issue = [&](int k) {
+            if (k < NC) {
+                const int s = k % DCS_STAGES, c0 = k * L, len = min(L, T - c0);
+                const int KC = QB / 8;
+                for (int e = tid; e < LP * KC; e += nthreads) {
+                    const int j = e / KC, q = q0 + (e - j * KC) * 8;
+                    const bool in = j < len && q < dqk;
+                    cp_async16(stage_k(s) + j * LKB + (q - q0),
+                               qkv + (in ? kB + (long)(c0 + j) * sX_S + q : 0), in ? 16 : 0);
+                }
+                for (int e = tid; e < LP * 2; e += nthreads) {
+                    const int j = e >> 1, v = v0 + (e & 1) * 8;
+                    const bool in = j < len;
+                    cp_async16(stage_v(s) + j * LVR + (e & 1) * 8,
+                               qkv + (in ? vB + (long)(c0 + j) * sX_S + v : 0), in ? 16 : 0);
+                }
+                for (int j = tid; j < LP; j += nthreads) {
+                    const bool in = j < L;
+                    cp_async4(stage_a(s) + j, avec + (in ? ((long)bh * NC + k) * L + j : 0), in ? 4 : 0);
+                }
+            }
+            cp_async_commit();
+        };
+        for (int k = 0; k < DCS_STAGES - 1; ++k) issue(k);
+        for (int k = 0; k < NC; ++k) {
+            const int s = k % DCS_STAGES, len = min(L, T - k * L);
+            cp_async_wait<DCS_STAGES - 2>();
+            __syncthreads();
+            issue(k + DCS_STAGES - 1);
+            const float* ta = stage_a(s);
+            const bf16s_t* tvr = stage_v(s);
+            for (int e = tid; e < LP * 4; e += nthreads) {
+                const int j = e >> 2, vs = (e & 3) * 4;
+                const float a = ta[j];
+                const bool r = j < len;
+                const uint2 w = *reinterpret_cast<const uint2*>(tvr + j * LVR + vs);
+                *reinterpret_cast<uint2*>(sV + j * LVB + vs) = make_uint2(
+                    bf16_pair(r ? to_bf16(a * __uint_as_float(w.x << 16)) : 0,
+                              r ? to_bf16(a * __uint_as_float(w.x & 0xffff0000u)) : 0),
+                    bf16_pair(r ? to_bf16(a * __uint_as_float(w.y << 16)) : 0,
+                              r ? to_bf16(a * __uint_as_float(w.y & 0xffff0000u)) : 0));
+            }
+            __syncthreads();
+            step(k, len, sV, stage_k(s), ta);
+        }
+        cp_async_wait<0>();
+        return;
     }
-    // Δdn is a matrix-VECTOR product, so there is no dot for the tensor cores here.
-    float* dnout = dnst + ((long)bh * (NC + 1) + k) * dqk;
-    for (int q = tid; q < dqk; q += nthreads) {
-        float acc = 0.0f;
-        for (int t = 0; t < len; ++t) acc += sBD[t] * from_bf16(sQ[t * LQ + q]);
-        dnout[q] = acc;
+
+    pf_load(0);
+    for (int k = 0; k < NC; ++k) {
+        const int len = min(L, T - k * L);
+        __syncthreads();
+        pf_store(len);
+        __syncthreads();
+        if (k + 1 < NC) pf_load(k + 1);
+        step(k, len, sV, sK, sA);
+    }
+}
+
+// Every chunk's BPTT state, the mirror of `mlstm_fw_dC_scan`. Chunk k's own part
+//   ΔdC_k[v][q] = Σ_t b_k[t]·d_num_k[t][v]·Q_k[t][q]      [dhv, dqk]
+//   Δdn_k[q]    = Σ_t b_k[t]·d_qn_k[t]·Q_k[t][q]          [dqk]
+// is folded in as dC_k = g_k·dC_{k+1} + ΔdC_k, chunks walked from the last. Writes every slot of `dcstb` and `dnst`, and of `dcst` slot 0 (and slot
+// NC when nothing is carried in).
+extern "C" __global__ void mlstm_bw_dC_scan(
+    const slab_t* qkv, const float* dytil, const float* psiv, const float* dqnv,
+    const float* fcb, const float* mst, const float* msv, const float* gvec,
+    float* dcst, float* dnst, bf16s_t* dcstb,
+    MLSTM_SHAPE_ARGS) {
+    MLSTM_SHAPE_BIND
+    const int bh = blockIdx.y;
+    const int tid = threadIdx.x, nthreads = MLSTM_NTHREADS;
+    const int warp = tid >> 5, nwarps = nthreads >> 5;
+    const int LP = (L + 15) & ~15;
+    const int KP = (dqk + 7) & ~7;
+    const int QB = nwarps * 8;
+    const int NQB = (KP + QB - 1) / QB;
+    const int vb = blockIdx.x / NQB, qb = blockIdx.x - vb * NQB;
+    const int v0 = vb * 16, q0 = qb * QB;
+    const int LVB = BF16_LD(16), LKB = BF16_LD(QB);
+
+    extern __shared__ float sh[];
+    float* sG = sh;                         // [NC]  every chunk's state decay
+    float* sBD = sh + ((NC + 3) & ~3);      // [LP]  b[t]·d_qn[t]
+    bf16s_t* sDN = (bf16s_t*)(sBD + LP);    // [LP, LVB]  this block's dhv columns of d_num, `b` folded in
+    bf16s_t* sQ = sDN + (long)LP * LVB;     // [LP, LKB]  this block's dqk columns of Q
+
+    const long qB = Q_BASE(bh), yB = Y_BASE(bh);
+    const long cn = (long)dhv * dqk;
+    float* cs = dcst + (long)bh * (NC + 1) * cn;
+    bf16s_t* cb = dcstb + (long)bh * (NC + 1) * cn;
+    float* ns = dnst + (long)bh * (NC + 1) * dqk;
+    const float* g = gvec + (long)bh * NC;
+    const bool rec = NC > 1 || CARRY;
+    const bool vec = (dqk % 4 == 0) && (dhv % 4 == 0) && aligned16(qkv) && aligned16(dytil);
+    for (int j = tid; j < NC; j += nthreads) sG[j] = g[j];
+
+    const int n0 = q0 + warp * 8;
+    const bool own = n0 < dqk;
+    float acc[4];
+    for (int i = 0; i < 4; ++i) {
+        const int v = v0 + mma_row(i), q = n0 + mma_col(i);
+        const bool in = v < dhv && q < dqk;
+        acc[i] = (in && CARRY) ? cs[(long)NC * cn + (long)v * dqk + q] : 0.0f;
+        if (in && !CARRY) cs[(long)NC * cn + (long)v * dqk + q] = 0.0f;
+    }
+    if (own) store_tile_bf16(cb + (long)NC * cn, dqk, dhv, v0, n0, acc);
+    const int qn = q0 + tid;
+    const bool nown = vb == 0 && tid < QB && qn < dqk;
+    float nacc = 0.0f;
+    if (nown) {
+        if (CARRY) nacc = ns[(long)NC * dqk + qn];
+        else ns[(long)NC * dqk + qn] = 0.0f;
+    }
+
+    // One slot is a dy quad with its row's fcb, msv, ψ and d_qn, or a Q quad (bits
+    // in .x/.y). The row scalars become b = exp(fc + m_prev − m), b/ψ and b·d_qn.
+    const int NV4 = LP * 4, NPF = NV4 + LP * (QB / 4);
+    const int PFS = (NPF + nthreads - 1) / nthreads;
+    if (PFS > 4) __trap();
+    float4 pf[4], pr[4];
+    float m_prev = 0.0f;
+    auto pf_load = [&](int k) {
+        const int c0 = k * L, len = min(L, T - c0);
+        m_prev = mst[(long)bh * (NC + 1) + k];
+        #pragma unroll
+        for (int s = 0; s < PFS; ++s) {
+            const int e = tid + s * nthreads;
+            pf[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            pr[s] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+            if (e < NV4) {
+                const int t = e >> 2, v = v0 + (e & 3) * 4;
+                if (t < len) {
+                    const long gt = (long)bh * T + c0 + t;
+                    pr[s] = make_float4(fcb[((long)bh * NC + k) * L + t], msv[gt], psiv[gt], dqnv[gt]);
+                    pf[s] = quad_f32(dytil, yB + (long)(c0 + t) * sY_S, v, dhv, vec);
+                }
+            } else if (e < NPF) {
+                const int ee = e - NV4, t = ee / (QB / 4), q = q0 + (ee - t * (QB / 4)) * 4;
+                if (t < len) {
+                    const uint2 w = quad_b(qkv, qB + (long)(c0 + t) * sX_S, q, dqk, vec);
+                    pf[s].x = __uint_as_float(w.x);
+                    pf[s].y = __uint_as_float(w.y);
+                }
+            }
+        }
+    };
+    auto pf_store = [&](int len) {
+        #pragma unroll
+        for (int s = 0; s < PFS; ++s) {
+            const int e = tid + s * nthreads;
+            if (e < NV4) {
+                const int t = e >> 2, vs = (e & 3) * 4, v = v0 + vs;
+                const bool r = t < len;
+                const float b = expf(pr[s].x + m_prev - pr[s].y);
+                const float bp = b / pr[s].z;
+                if (vs == 0) sBD[t] = r ? b * pr[s].w : 0.0f;
+                *reinterpret_cast<uint2*>(sDN + t * LVB + vs) = make_uint2(
+                    bf16_pair((r && v < dhv) ? to_bf16(bp * pf[s].x) : 0,
+                              (r && v + 1 < dhv) ? to_bf16(bp * pf[s].y) : 0),
+                    bf16_pair((r && v + 2 < dhv) ? to_bf16(bp * pf[s].z) : 0,
+                              (r && v + 3 < dhv) ? to_bf16(bp * pf[s].w) : 0));
+            } else if (e < NPF) {
+                const int ee = e - NV4, t = ee / (QB / 4), qs = (ee - t * (QB / 4)) * 4;
+                *reinterpret_cast<uint2*>(sQ + t * LKB + qs) =
+                    make_uint2(__float_as_uint(pf[s].x), __float_as_uint(pf[s].y));
+            }
+        }
+    };
+
+    // Chunk k from the staged d_num (`b` folded in), Q, and b·d_qn.
+    auto step = [&](int k, int len, const bf16s_t* tq) {
+        if (own) {
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            unsigned a[4], b[2];
+            for (int k0 = 0; k0 < LP; k0 += 16) {
+                ldm_a_km(a, sDN, LVB, 0, k0);
+                ldm_b_kn(b, tq, LKB, k0, warp * 8);
+                mma_bf16(d, a, b);
+            }
+            for (int i = 0; i < 4; ++i) acc[i] = rec ? sG[k] * acc[i] + d[i] : d[i];
+            store_tile_bf16(cb + (long)k * cn, dqk, dhv, v0, n0, acc);
+            if (k == 0)
+                for (int i = 0; i < 4; ++i) {
+                    const int v = v0 + mma_row(i), q = n0 + mma_col(i);
+                    if (v < dhv && q < dqk) cs[(long)v * dqk + q] = acc[i];
+                }
+        }
+        if (nown) {
+            float dn = 0.0f;
+            for (int t = 0; t < len; ++t) dn += sBD[t] * from_bf16(tq[t * LKB + tid]);
+            nacc = rec ? sG[k] * nacc + dn : dn;
+            ns[(long)k * dqk + qn] = nacc;
+        }
+    };
+
+#ifdef SLAB_BF16
+    // The cp.async ring of `mlstm_fw_dC_scan`, walking the chunks from the last.
+    const bool fast = (dhv % 16 == 0) && (dqk % 8 == 0) && (sX_S % 8 == 0) && (sY_S % 4 == 0)
+        && aligned16(qkv) && aligned16(dytil);
+#else
+    const bool fast = false;
+#endif
+    if (fast) {
+        const int LYR = 20;                                   // raw dy row: 16 + 4 pad
+        const int STAGE = 4 + 4 * LP + LP * LYR + (LP * LKB) / 2;
+        float* ring = sBD + LP + (LP * LVB) / 2;              // after sBD and sDN
+        auto stage_r = [&](int s) { return ring + s * STAGE; };   // m_prev, then fcb/msv/ψ/d_qn rows
+        auto stage_y = [&](int s) { return stage_r(s) + 4 + 4 * LP; };
+        auto stage_q = [&](int s) { return (bf16s_t*)(stage_y(s) + LP * LYR); };
+        // The i-th chunk walked, from the last.
+        auto chunk = [&](int i) { return NC - 1 - i; };
+        auto issue = [&](int i) {
+            if (i < NC) {
+                const int k = chunk(i), s = i % DCS_STAGES, c0 = k * L, len = min(L, T - c0);
+                const int KC = QB / 8;
+                for (int e = tid; e < LP * KC; e += nthreads) {
+                    const int t = e / KC, q = q0 + (e - t * KC) * 8;
+                    const bool in = t < len && q < dqk;
+                    cp_async16(stage_q(s) + t * LKB + (q - q0),
+                               qkv + (in ? qB + (long)(c0 + t) * sX_S + q : 0), in ? 16 : 0);
+                }
+                for (int e = tid; e < LP * 4; e += nthreads) {
+                    const int t = e >> 2, v = v0 + (e & 3) * 4;
+                    const bool in = t < len;
+                    cp_async16(stage_y(s) + t * LYR + (e & 3) * 4,
+                               dytil + (in ? yB + (long)(c0 + t) * sY_S + v : 0), in ? 16 : 0);
+                }
+                float* r = stage_r(s);
+                for (int e = tid; e < 4 * LP + 1; e += nthreads) {
+                    if (e == 4 * LP) {
+                        cp_async4(r, mst + (long)bh * (NC + 1) + k, 4);
+                        continue;
+                    }
+                    const int which = e / LP, t = e - which * LP;
+                    const bool in = t < len;
+                    const long gt = (long)bh * T + c0 + t;
+                    const float* src = which == 0 ? fcb + ((long)bh * NC + k) * L + t
+                                     : which == 1 ? msv + gt
+                                     : which == 2 ? psiv + gt : dqnv + gt;
+                    cp_async4(r + 4 + e, in ? src : fcb, in ? 4 : 0);
+                }
+            }
+            cp_async_commit();
+        };
+        for (int i = 0; i < DCS_STAGES - 1; ++i) issue(i);
+        for (int i = 0; i < NC; ++i) {
+            const int k = chunk(i), s = i % DCS_STAGES, len = min(L, T - k * L);
+            cp_async_wait<DCS_STAGES - 2>();
+            __syncthreads();
+            issue(i + DCS_STAGES - 1);
+            const float* r = stage_r(s);
+            const float mp = r[0];
+            const float *rf = r + 4, *rm = rf + LP, *rp = rm + LP, *rd = rp + LP;
+            const float* ty = stage_y(s);
+            for (int e = tid; e < LP * 4; e += nthreads) {
+                const int t = e >> 2, vs = (e & 3) * 4;
+                const bool in = t < len;
+                const float b = expf(rf[t] + mp - rm[t]);
+                const float bp = b / (in ? rp[t] : 1.0f);
+                if (vs == 0) sBD[t] = in ? b * rd[t] : 0.0f;
+                const float4 dy = *reinterpret_cast<const float4*>(ty + t * LYR + vs);
+                *reinterpret_cast<uint2*>(sDN + t * LVB + vs) = make_uint2(
+                    bf16_pair(in ? to_bf16(bp * dy.x) : 0, in ? to_bf16(bp * dy.y) : 0),
+                    bf16_pair(in ? to_bf16(bp * dy.z) : 0, in ? to_bf16(bp * dy.w) : 0));
+            }
+            __syncthreads();
+            step(k, len, stage_q(s));
+        }
+        cp_async_wait<0>();
+        return;
+    }
+
+    pf_load(NC - 1);
+    for (int k = NC - 1; k >= 0; --k) {
+        const int len = min(L, T - k * L);
+        __syncthreads();
+        pf_store(len);
+        __syncthreads();
+        if (k > 0) pf_load(k - 1);
+        step(k, len, sQ);
     }
 }
 
 // The intra-chunk backward, one block per (chunk, bh) — the twin of
 // `mlstm_fw_parallel`; every contraction in it runs on the tensor cores.
-extern "C" __global__ void mlstm_bw_parallel(
+extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
     const slab_t* qkv, const float* gates, const float* fcb,
-    const float* cst, const float* nst, const float* mst,
-    const float* dcst, const float* dnst,
+    const bf16s_t* cst, const float* nst, const float* mst,
+    const bf16s_t* dcst, const float* dnst,
     const float* dytil, const float* psiv, const float* dqnv, const float* msv,
     float* dqkv, float* dgates,
     MLSTM_SHAPE_ARGS) {
@@ -743,14 +950,15 @@ extern "C" __global__ void mlstm_bw_parallel(
     const int NVT = (VP + VT - 1) / VT;
     const int LS = LP + 1, LV = VT + 1, LK = KT + 1;      // +1: fp32 bank pad
     const int LQb = BF16_LD(KT), LVb = BF16_LD(VT), LDb = BF16_LD(LP);
+    const int LVF = BF16_LD(NVT * VT);
+    // Phases 1-4 use the front as three fp32 tiles, phase 5 as all of V and d_num.
+    const int FRONT = (2 * LP * LS + LP * LV > LP * LVF) ? 2 * LP * LS + LP * LV : LP * LVF;
 
     extern __shared__ float sh[];
     float* sDS  = sh;                  // [LP, LS]   DS, then dS
     float* sDds = sDS + LP * LS;       // [LP, LS]   phase 4's dhv contraction
     float* sSt  = sDds + LP * LS;      // [LP, LV]   Σ_q dC·K, summed over dqk slices
-    float* sDqi = sSt + LP * LV;       // [LP, LK]   phase 5's dQ tile
-    float* sDki = sDqi + LP * LK;      // [LP, LK]   phase 5's dK tile
-    float* sDqx = sDki + LP * LK;      // [LP, LK]   Σ_v dN·C, summed over dhv slices
+    float* sDqx = sh + FRONT;          // [LP, LK]   Σ_v dN·C, summed over dhv slices
     float* sN   = sDqx + LP * LK;      // [KT]
     float* sdN  = sN + KT;             // [KT]
     float* sFc  = sdN + KT;            // [LP]
@@ -823,8 +1031,9 @@ extern "C" __global__ void mlstm_bw_parallel(
                 int vs = e / KT4, q = (e - vs * KT4) * 4;                             \
                 uint2 w = make_uint2(0u, 0u);                                         \
                 if (((v0) + vs < dhv) && ((q0) + q < dqk))                            \
-                    w = f32_ld4_bf16(src, ((long)bh * (NC + 1) + (slot)) * dhv * dqk  \
-                                     + (long)((v0) + vs) * dqk + (q0) + q);           \
+                    w = *reinterpret_cast<const uint2*>(src                           \
+                        + ((long)bh * (NC + 1) + (slot)) * dhv * dqk                  \
+                        + (long)((v0) + vs) * dqk + (q0) + q);                        \
                 *reinterpret_cast<uint2*>(dst + vs * LQb + q) = w;                    \
             }                                                                         \
         } else {                                                                      \
@@ -832,8 +1041,8 @@ extern "C" __global__ void mlstm_bw_parallel(
                 int vs = e / KT, q = e - vs * KT;                                     \
                 int ok = ((v0) + vs < dhv) && ((q0) + q < dqk);                       \
                 long off = (long)((v0) + vs) * dqk + (q0) + q;                        \
-                dst[vs * LQb + q] = to_bf16(                                          \
-                    ok ? src[((long)bh * (NC + 1) + (slot)) * dhv * dqk + off] : 0.0f); \
+                dst[vs * LQb + q] =                                                   \
+                    ok ? src[((long)bh * (NC + 1) + (slot)) * dhv * dqk + off] : 0;   \
             }                                                                         \
         }
     #define STAGE_N(q0)                                                               \
@@ -910,8 +1119,8 @@ extern "C" __global__ void mlstm_bw_parallel(
             float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             unsigned a[4], b[2];
             for (int k0 = 0; k0 < KT; k0 += 16) {
-                ldb_a_mk(a, sQ, LQb, m0, k0);
-                ldb_b_nk(b, sK, LQb, k0, n0);
+                ldm_a_mk(a, sQ, LQb, m0, k0);
+                ldm_b_nk(b, sK, LQb, k0, n0);
                 mma_bf16(d, a, b);
             }
             for (int i = 0; i < 4; ++i) {
@@ -947,55 +1156,151 @@ extern "C" __global__ void mlstm_bw_parallel(
     }
     __syncthreads();
 
+    // Phase 3: per dhv slice, St = Σ_q K·dCᵀ over the dqk slices, then dV and the
+    // v-side of da/db, and phase 4's dhv contraction. With warps to spare, warps
+    // [0, TA) each own one St tile in registers while the others contract dnum and
+    // phase 4's tile meanwhile; the next round's K slice and dC tile are in flight
+    // while the current one is contracted.
+    const int TA = mtile * vtile, TD = mtile * ltile;
+    const bool own3 = nwarps >= 2 * TA && nwarps - TA >= TD;
+    const int R3 = NVT * NKT;
+    // Four bf16 per slot, of the K slice or of the dC tile.
+    const int PF3 = (LP * KT4 + VT * KT4 + nthreads - 1) / nthreads;
+    const bool use_pf3 = vec && PF3 <= 4;
+    uint2 pf3[4];
+    #define PF3_LOAD(r)                                                               \
+        {                                                                             \
+            const int q0_ = ((r) % NKT) * KT, v0_ = ((r) / NKT) * VT;                 \
+            _Pragma("unroll")                                                         \
+            for (int s = 0; s < PF3; ++s) {                                           \
+                const int e = tid + s * nthreads;                                     \
+                pf3[s] = make_uint2(0u, 0u);                                          \
+                if (e < LP * KT4) {                                                   \
+                    const int t = e / KT4, q = (e - t * KT4) * 4;                     \
+                    if (t < len && q0_ + q < dqk)                                     \
+                        pf3[s] = slab_ld4_bf16(qkv, K_BASE(bh) + (long)(c0 + t) * sX_S + q0_ + q); \
+                } else if (e < LP * KT4 + VT * KT4) {                                 \
+                    const int ee = e - LP * KT4, vs = ee / KT4, q = (ee - vs * KT4) * 4; \
+                    if (v0_ + vs < dhv && q0_ + q < dqk)                              \
+                        pf3[s] = *reinterpret_cast<const uint2*>(                     \
+                            dcst + ((long)bh * (NC + 1) + k + 1) * dhv * dqk          \
+                            + (long)(v0_ + vs) * dqk + q0_ + q);                      \
+                }                                                                     \
+            }                                                                         \
+        }
+    #define PF3_STORE()                                                               \
+        _Pragma("unroll")                                                             \
+        for (int s = 0; s < PF3; ++s) {                                               \
+            const int e = tid + s * nthreads;                                         \
+            if (e < LP * KT4) {                                                       \
+                const int t = e / KT4, q = (e - t * KT4) * 4;                         \
+                *reinterpret_cast<uint2*>(sK + t * LQb + q) = pf3[s];                 \
+            } else if (e < LP * KT4 + VT * KT4) {                                     \
+                const int ee = e - LP * KT4, vs = ee / KT4, q = (ee - vs * KT4) * 4;  \
+                *reinterpret_cast<uint2*>(sdC + vs * LQb + q) = pf3[s];               \
+            }                                                                         \
+        }
+
+    // Phase 4's dhv contraction of tile `tile`, accumulated across the slices.
+    auto dds_tile = [&](int tile) {
+        int m0 = (tile / ltile) << 4, n0 = (tile % ltile) << 3;
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // Σ_v dN[t][v]·V[j][v]
+        unsigned a[4], b[2];
+        for (int k0 = 0; k0 < VT; k0 += 16) {
+            ldm_a_mk(a, sDN, LVb, m0, k0);
+            ldm_b_nk(b, sV, LVb, k0, n0);
+            mma_bf16(d, a, b);
+        }
+        for (int i = 0; i < 4; ++i) {
+            int t = m0 + mma_row(i), j = n0 + mma_col(i);
+            sDds[t * LS + j] += d[i];
+        }
+    };
+    // Σ_t DS[t][j]·dN[t][v] of tile `tile`. DS[t][j] is zero for j > t, so
+    // contracting over ALL t is the same as t >= j.
+    auto dnum_tile = [&](int tile, float* dnum) {
+        int m0 = (tile / vtile) << 4, n0 = (tile % vtile) << 3;
+        unsigned a[4], b[2];
+        for (int k0 = 0; k0 < LP; k0 += 16) {
+            ldm_a_km(a, sDSb, LDb, m0, k0);  // Aᵀ in memory: DS is [t, j], we want [j, t]
+            ldm_b_kn(b, sDN, LVb, k0, n0);
+            mma_bf16(dnum, a, b);
+        }
+    };
+    // dV of tile `tile` from its dnum and the finished St.
+    auto dv_tile = [&](int tile, const float* dnum, int v0) {
+        int m0 = (tile / vtile) << 4, n0 = (tile % vtile) << 3;
+        for (int i = 0; i < 4; ++i) {
+            int r = m0 + mma_row(i), vs = n0 + mma_col(i);
+            int v = v0 + vs;
+            if (r < len && v < dhv) {
+                float st = sSt[r * LV + vs];
+                dqkv[V_BASE(bh) + (long)(c0 + r) * sX_S + v] = dnum[i] + sA[r] * st;
+            }
+        }
+    };
+
+    if (use_pf3) PF3_LOAD(0);
     for (int e = tid; e < LP * LS; e += nthreads) sDds[e] = 0.0f;
     __syncthreads();
     for (int vt = 0; vt < NVT; ++vt) {
         int v0 = vt * VT;
         __syncthreads();
         STAGE_V(v0);
-        for (int e = tid; e < LP * LV; e += nthreads) sSt[e] = 0.0f;
+        if (!own3)
+            for (int e = tid; e < LP * LV; e += nthreads) sSt[e] = 0.0f;
         __syncthreads();
 
+        float st[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dnum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int kt = 0; kt < NKT; ++kt) {
+            const int r3 = vt * NKT + kt;
             __syncthreads();
-            STAGE_K(kt * KT);
-            STAGE_STATE(sdC, dcst, k + 1, v0, kt * KT);
+            if (use_pf3) {
+                PF3_STORE();
+            } else {
+                STAGE_K(kt * KT);
+                STAGE_STATE(sdC, dcst, k + 1, v0, kt * KT);
+            }
             __syncthreads();
-            for (int tile = warp; tile < mtile * vtile; tile += nwarps) {
+            if (use_pf3 && r3 + 1 < R3) PF3_LOAD(r3 + 1);
+            for (int tile = warp; tile < TA; tile += nwarps) {
                 int m0 = (tile / vtile) << 4, n0 = (tile % vtile) << 3;
                 float dst[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // Σ_q dC[v][q]·K[j][q]
                 unsigned a[4], b[2];
                 for (int k0 = 0; k0 < KT; k0 += 16) {
-                    ldb_a_mk(a, sK, LQb, m0, k0);
-                    ldb_b_nk(b, sdC, LQb, k0, n0);
+                    ldm_a_mk(a, sK, LQb, m0, k0);
+                    ldm_b_nk(b, sdC, LQb, k0, n0);
                     mma_bf16(dst, a, b);
                 }
                 for (int i = 0; i < 4; ++i) {
-                    int r = m0 + mma_row(i), vs = n0 + mma_col(i);
-                    sSt[r * LV + vs] += dst[i];
+                    if (own3) {
+                        st[i] += dst[i];
+                    } else {
+                        int r = m0 + mma_row(i), vs = n0 + mma_col(i);
+                        sSt[r * LV + vs] += dst[i];
+                    }
                 }
             }
+            if (own3 && kt == 0 && warp >= TA) {
+                if (warp - TA < TD) dds_tile(warp - TA);
+                if (warp - TA < TA) dnum_tile(warp - TA, dnum);
+            }
+        }
+        if (own3 && warp < TA) {
+            int m0 = (warp / vtile) << 4, n0 = (warp % vtile) << 3;
+            for (int i = 0; i < 4; ++i)
+                sSt[(m0 + mma_row(i)) * LV + n0 + mma_col(i)] = st[i];
         }
         __syncthreads();
 
-        // dnum, then the epilogue phase 2 owed: dV and the v-side of da/db.
-        for (int tile = warp; tile < mtile * vtile; tile += nwarps) {
-            int m0 = (tile / vtile) << 4, n0 = (tile % vtile) << 3;
-            float dnum[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Σ_t DS[t][j]·dN[t][v]
-            unsigned a[4], b[2];
-            // DS[t][j] is zero for j > t, so contracting over ALL t is the same as t >= j.
-            for (int k0 = 0; k0 < LP; k0 += 16) {
-                ldb_a_km(a, sDSb, LDb, m0, k0);  // Aᵀ in memory: DS is [t, j], we want [j, t]
-                ldb_b_kn(b, sDN, LVb, k0, n0);
-                mma_bf16(dnum, a, b);
-            }
-            for (int i = 0; i < 4; ++i) {
-                int r = m0 + mma_row(i), vs = n0 + mma_col(i);
-                int v = v0 + vs;             // r is `j` for dv, `t` for db
-                if (r < len && v < dhv) {
-                    float st = sSt[r * LV + vs];
-                    dqkv[V_BASE(bh) + (long)(c0 + r) * sX_S + v] = dnum[i] + sA[r] * st;
-                }
+        if (own3) {
+            if (warp >= TA && warp - TA < TA) dv_tile(warp - TA, dnum, v0);
+        } else {
+            for (int tile = warp; tile < TA; tile += nwarps) {
+                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                dnum_tile(tile, d);
+                dv_tile(tile, d, v0);
             }
         }
 
@@ -1007,22 +1312,11 @@ extern "C" __global__ void mlstm_bw_parallel(
             if (lane == 0) sDa[r] += da;
         }
 
-        // Phase 4's dhv contraction, accumulated across the slices.
-        for (int tile = warp; tile < mtile * ltile; tile += nwarps) {
-            int m0 = (tile / ltile) << 4, n0 = (tile % ltile) << 3;
-            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // Σ_v dN[t][v]·V[j][v]
-            unsigned a[4], b[2];
-            for (int k0 = 0; k0 < VT; k0 += 16) {
-                ldb_a_mk(a, sDN, LVb, m0, k0);
-                ldb_b_nk(b, sV, LVb, k0, n0);
-                mma_bf16(d, a, b);
-            }
-            for (int i = 0; i < 4; ++i) {
-                int t = m0 + mma_row(i), j = n0 + mma_col(i);
-                sDds[t * LS + j] += d[i];
-            }
-        }
+        if (!own3)
+            for (int tile = warp; tile < TD; tile += nwarps) dds_tile(tile);
     }
+    #undef PF3_LOAD
+    #undef PF3_STORE
     __syncthreads();
 
     for (int tile = warp; tile < mtile * ltile; tile += nwarps) {
@@ -1053,60 +1347,162 @@ extern "C" __global__ void mlstm_bw_parallel(
     }
     __syncthreads();
 
+    // Phase 5: dQ and dK, one dqk slice at a time. V and dN stay resident for the
+    // whole phase (in the space phases 1-4 used), each warp owns one (dq or dk, tile)
+    // pair whose accumulators live in registers across the dhv slices, and the next
+    // round's C/dC tile is in flight while the current one is contracted.
+    const int T5 = mtile * ktile;
+    const int PW = (2 * T5 + nwarps - 1) / nwarps;  // pairs per warp, at most 2
+    const int R5 = NKT * NVT;
+    // Four bf16 of C or dC per slot; slots cover both tiles of a round.
+    const int PF = (2 * VT * KT4 + nthreads - 1) / nthreads;
+    const bool use_pf = vec && PF <= 4;
+    if (PW > 2) __trap();
+    uint2 pf[4];
+    #define PF_LOAD(r)                                                                \
+        {                                                                             \
+            const int q0_ = ((r) / NVT) * KT, v0_ = ((r) % NVT) * VT;                 \
+            _Pragma("unroll")                                                         \
+            for (int s = 0; s < PF; ++s) {                                            \
+                const int e = tid + s * nthreads;                                     \
+                const int which = e >= VT * KT4, ee = e - which * VT * KT4;           \
+                const int vs = ee / KT4, q = (ee - vs * KT4) * 4;                     \
+                pf[s] = make_uint2(0u, 0u);                                           \
+                if (e < 2 * VT * KT4 && v0_ + vs < dhv && q0_ + q < dqk)              \
+                    pf[s] = *reinterpret_cast<const uint2*>(                          \
+                        (which ? dcst : cst)                                          \
+                        + ((long)bh * (NC + 1) + k + which) * dhv * dqk               \
+                        + (long)(v0_ + vs) * dqk + q0_ + q);                          \
+            }                                                                         \
+        }
+    #define PF_STORE()                                                                \
+        _Pragma("unroll")                                                             \
+        for (int s = 0; s < PF; ++s) {                                                \
+            const int e = tid + s * nthreads;                                         \
+            const int which = e >= VT * KT4, ee = e - which * VT * KT4;               \
+            const int vs = ee / KT4, q = (ee - vs * KT4) * 4;                         \
+            if (e < 2 * VT * KT4)                                                     \
+                *reinterpret_cast<uint2*>((which ? sdC : sC) + vs * LQb + q) = pf[s]; \
+        }
+
+    bf16s_t* sVf = (bf16s_t*)sh;              // [LP, LVF]  all of V
+    bf16s_t* sDNf = sVf + (long)LP * LVF;     // [LP, LVF]  all of d_num
+    if (use_pf) PF_LOAD(0);
+    if (vec) {
+        const int VF4 = (NVT * VT) / 4;
+        for (int e = tid; e < LP * VF4; e += nthreads) {
+            int t = e / VF4, v = (e - t * VF4) * 4;
+            uint2 va = make_uint2(0u, 0u), da = va;
+            if ((t < len) && (v < dhv)) {
+                long gv = V_BASE(bh) + (long)(c0 + t) * sX_S + v;
+                long gy = Y_BASE(bh) + (long)(c0 + t) * sY_S + v;
+                float psi = psiv[(long)bh * T + c0 + t];
+                float4 dy = *reinterpret_cast<const float4*>(dytil + gy);
+                va = slab_ld4_bf16(qkv, gv);
+                da = make_uint2(bf16_pair(to_bf16(dy.x / psi), to_bf16(dy.y / psi)),
+                                bf16_pair(to_bf16(dy.z / psi), to_bf16(dy.w / psi)));
+            }
+            *reinterpret_cast<uint2*>(sVf + t * LVF + v) = va;
+            *reinterpret_cast<uint2*>(sDNf + t * LVF + v) = da;
+        }
+    } else {
+        for (int e = tid; e < LP * NVT * VT; e += nthreads) {
+            int t = e / (NVT * VT), v = e - t * (NVT * VT);
+            int ok = (t < len) && (v < dhv);
+            long gv = V_BASE(bh) + (long)(c0 + t) * sX_S + v;
+            long gy = Y_BASE(bh) + (long)(c0 + t) * sY_S + v;
+            sVf[t * LVF + v] = to_bf16(ok ? slab_ld(qkv, gv) : 0.0f);
+            sDNf[t * LVF + v] = to_bf16(ok ? dytil[gy] / psiv[(long)bh * T + c0 + t] : 0.0f);
+        }
+    }
+
     for (int kt = 0; kt < NKT; ++kt) {
         __syncthreads();
         STAGE_QK(kt * KT);
         STAGE_N(kt * KT);
-        for (int e = tid; e < LP * LK; e += nthreads) sDqx[e] = 0.0f;
         __syncthreads();
-        for (int tile = warp; tile < mtile * ktile; tile += nwarps) {
-            int m0 = (tile / ktile) << 4, n0 = (tile % ktile) << 3;
-            float dqi[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Σ_j dS[t][j]·K[j][q]
-            float dki[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Σ_t dS[t][j]·Q[t][q]
+        // Pair p < T5 is dQ's tile p (dqi, then Σ dqx); p >= T5 is dK's tile p - T5.
+        float base[2][4], acc[2][4];
+        #pragma unroll
+        for (int s = 0; s < PW; ++s) {
+            const int p = warp + s * nwarps;
+            if (p >= 2 * T5) continue;
+            const bool isq = p < T5;
+            const int tile = isq ? p : p - T5;
+            const int m0 = (tile / ktile) << 4, n0 = (tile % ktile) << 3;
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             unsigned a[4], b[2];
             for (int k0 = 0; k0 < LP; k0 += 16) {
-                ldb_a_mk(a, sDSb, LDb, m0, k0);   // dS as [t, j], contracting j
-                ldb_b_kn(b, sK, LQb, k0, n0);
-                mma_bf16(dqi, a, b);
-                ldb_a_km(a, sDSb, LDb, m0, k0);   // dSᵀ, contracting t
-                ldb_b_kn(b, sQ, LQb, k0, n0);
-                mma_bf16(dki, a, b);
+                if (isq) {
+                    ldm_a_mk(a, sDSb, LDb, m0, k0);   // dS as [t, j], contracting j
+                    ldm_b_kn(b, sK, LQb, k0, n0);
+                } else {
+                    ldm_a_km(a, sDSb, LDb, m0, k0);   // dSᵀ, contracting t
+                    ldm_b_kn(b, sQ, LQb, k0, n0);
+                }
+                mma_bf16(d, a, b);
             }
+            #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                int r = m0 + mma_row(i), qs = n0 + mma_col(i);
-                sDqi[r * LK + qs] = dqi[i];
-                sDki[r * LK + qs] = dki[i];
+                base[s][i] = d[i];
+                acc[s][i] = isq ? 0.0f : d[i];
             }
         }
         for (int vt = 0; vt < NVT; ++vt) {
-            int v0 = vt * VT;
+            const int v0 = vt * VT, r5 = kt * NVT + vt;
             __syncthreads();
-            STAGE_V(v0);
-            STAGE_STATE(sC, cst, k, v0, kt * KT);
-            STAGE_STATE(sdC, dcst, k + 1, v0, kt * KT);
+            if (use_pf) {
+                PF_STORE();
+            } else {
+                STAGE_STATE(sC, cst, k, v0, kt * KT);
+                STAGE_STATE(sdC, dcst, k + 1, v0, kt * KT);
+            }
             __syncthreads();
-            for (int tile = warp; tile < mtile * ktile; tile += nwarps) {
-                int m0 = (tile / ktile) << 4, n0 = (tile % ktile) << 3;
-                float dqx[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Σ_v dN[t][v]·C[v][q]
-                float dks[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Σ_v V[j][v]·dC[v][q]
+            if (use_pf && r5 + 1 < R5) PF_LOAD(r5 + 1);
+            #pragma unroll
+            for (int s = 0; s < PW; ++s) {
+                const int p = warp + s * nwarps;
+                if (p >= 2 * T5) continue;
+                const bool isq = p < T5;
+                const int tile = isq ? p : p - T5;
+                const int m0 = (tile / ktile) << 4, n0 = (tile % ktile) << 3;
+                // dQ: Σ_v dN[t][v]·C[v][q]; dK: Σ_v V[j][v]·dC[v][q].
+                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 unsigned a[4], b[2];
                 for (int k0 = 0; k0 < VT; k0 += 16) {
-                    ldb_a_mk(a, sDN, LVb, m0, k0);
-                    ldb_b_kn(b, sC, LQb, k0, n0);
-                    mma_bf16(dqx, a, b);
-                    ldb_a_mk(a, sV, LVb, m0, k0);
-                    ldb_b_kn(b, sdC, LQb, k0, n0);
-                    mma_bf16(dks, a, b);
+                    ldm_a_mk(a, isq ? sDNf : sVf, LVF, m0, v0 + k0);
+                    ldm_b_kn(b, isq ? sC : sdC, LQb, k0, n0);
+                    mma_bf16(d, a, b);
                 }
+                #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    int r = m0 + mma_row(i), qs = n0 + mma_col(i);
-                    sDqx[r * LK + qs] += dqx[i];
-                    sDki[r * LK + qs] += sA[r] * dks[i];
+                    if (isq) acc[s][i] += d[i];
+                    else acc[s][i] += sA[m0 + mma_row(i)] * d[i];
                 }
             }
             for (int e = tid; e < VT * KT; e += nthreads) {
                 int vs = e / KT, q = e - vs * KT;
                 dgloc += from_bf16(sdC[vs * LQb + q]) * from_bf16(sC[vs * LQb + q]);
+            }
+        }
+        #pragma unroll
+        for (int s = 0; s < PW; ++s) {
+            const int p = warp + s * nwarps;
+            if (p >= 2 * T5) continue;
+            const bool isq = p < T5;
+            const int tile = isq ? p : p - T5;
+            const int m0 = (tile / ktile) << 4, n0 = (tile % ktile) << 3;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = m0 + mma_row(i), qs = n0 + mma_col(i), q = kt * KT + qs;
+                if (isq) sDqx[r * LK + qs] = acc[s][i];
+                if (r < len && q < dqk) {
+                    long gq = Q_BASE(bh) + (long)(c0 + r) * sX_S + q;
+                    if (isq)
+                        dqkv[gq] = base[s][i] + sB[r] * (acc[s][i] + sDQn[r] * sN[qs]);
+                    else
+                        dqkv[gq + MLSTM_OFF_K] = acc[s][i] + sA[r] * sdN[qs];
+                }
             }
         }
         __syncthreads();
@@ -1117,17 +1513,9 @@ extern "C" __global__ void mlstm_bw_parallel(
             db = warp_sum(db);
             if (lane == 0) sDb[r] += db;
         }
-        for (int e = tid; e < LP * KT; e += nthreads) {
-            int r = e / KT, qs = e - r * KT, q = kt * KT + qs;
-            if (r < len && q < dqk) {
-                long base = Q_BASE(bh) + (long)(c0 + r) * sX_S + q;
-                dqkv[base] =
-                    sDqi[r * LK + qs] + sB[r] * (sDqx[r * LK + qs] + sDQn[r] * sN[qs]);
-                dqkv[base + MLSTM_OFF_K] =
-                    sDki[r * LK + qs] + sA[r] * sdN[qs];
-            }
-        }
     }
+    #undef PF_LOAD
+    #undef PF_STORE
     __syncthreads();
 
     sRed[tid] = dgloc;

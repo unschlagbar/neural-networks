@@ -1,0 +1,18 @@
+{
+  "version": 0,
+  "timeEvents": [
+    {
+      "name": "zoom",
+      "targetTime": 2.6
+    },
+    {
+      "name": "count",
+      "targetTime": 6.8
+    },
+    {
+      "name": "slice",
+      "targetTime": 7.3
+    }
+  ],
+  "seed": 3999344907
+}

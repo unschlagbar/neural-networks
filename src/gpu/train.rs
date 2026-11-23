@@ -12,10 +12,10 @@ use crate::config::{
     LR, MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, SFT_BATCH_SIZE, SFT_DATA, SFT_EPOCHS, SFT_LR,
     SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS, TRAIN_DATA, VAL_DATA, WORDS_PER_SEQ,
 };
+use crate::cpu::optim::AdamCfg;
 use crate::gpu::Gpu;
 use crate::gpu::audio_train::{AudioPretrain, SftAudio};
 use crate::gpu::hierarchical::{Hierarchical, ModelCfg};
-use crate::cpu::optim::AdamCfg;
 use crate::pretrain_progress::{self, PretrainProgress};
 use crate::sft;
 use crate::sft_progress::{self, SftProgress};
@@ -242,10 +242,9 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                         let word_loss = state.metric_mean("word_loss");
                         let loss = state.get_loss();
                         println!(
-                            "{} | char loss {:.3} | ppl {:.3} | word loss {:.3} | lr {:.1e} | {} bytes | {:.1?}",
+                            "{} | char loss {:.3} | word loss {:.3} | lr {:.1e} | {} bytes | {:.1?}",
                             state.step,
                             loss,
-                            loss.exp(),
                             word_loss,
                             opt.lr,
                             tokens_since_print,
@@ -267,7 +266,10 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                                 state.flush_log();
                                 println!("saved -> {}", state.save_path());
                                 if let Some((bpb, word)) = state.take_bpb() {
-                                    println!("  bpb {bpb:.3} | word loss {word:.3}");
+                                    println!(
+                                        "  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}",
+                                        word.exp()
+                                    );
                                 }
                                 println!("  trained on: {}", model.seen.save_line());
                             }
@@ -299,7 +301,10 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
             state.flush_log();
             println!("final save -> {}", state.save_path());
             if let Some((bpb, word)) = state.take_bpb() {
-                println!("  bpb {bpb:.3} | word loss {word:.3}");
+                println!(
+                    "  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}",
+                    word.exp()
+                );
             }
             println!("  trained on: {}", model.seen.save_line());
         }
@@ -346,7 +351,7 @@ pub fn validate_hierarchical_gpu(model_path: &str) {
     let tokenizer = Utf8Tokenizer::new();
     let w_token = tokenizer.w_token() as usize;
 
-    let mut model = match Hierarchical::load(&gpu, model_path, w_token) {
+    let mut model = match Hierarchical::load_eval(&gpu, model_path, w_token) {
         Ok(m) => {
             println!("Loaded '{model_path}' (step {}).", m.step_count);
             m
@@ -358,6 +363,7 @@ pub fn validate_hierarchical_gpu(model_path: &str) {
     };
 
     model.set_offload(&gpu, false);
+    model.set_forward_only(true);
 
     println!("Streaming validation set from '{VAL_DATA}' in {CHUNK_BYTES}-byte chunks ...");
     let mut data = ChunkedWordDataSet::open(
@@ -473,7 +479,10 @@ pub fn train_sft_gpu(model_path: &str) {
             examples.len(),
             100.0 * spoken as f64 / examples.len() as f64
         );
-        a.reserve(&gpu, examples.iter().map(|e| e.heard.len()).max().unwrap_or(0));
+        a.reserve(
+            &gpu,
+            examples.iter().map(|e| e.heard.len()).max().unwrap_or(0),
+        );
     }
 
     // Size the caches to the longest example (word count + token span).

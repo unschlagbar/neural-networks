@@ -8,6 +8,10 @@ pub mod cpu;
 pub mod gpu;
 pub mod infer;
 pub mod inspect;
+#[cfg(feature = "cuda")]
+pub mod lambada;
+#[cfg(feature = "cuda")]
+pub mod multiple_choice;
 pub mod parquet;
 pub mod prepare_set;
 pub mod pretrain_progress;
@@ -49,6 +53,10 @@ pub fn run() {
         "hv" => training::validate_hierarchical(&read_model_path()),
         #[cfg(feature = "cuda")]
         "hvg" => gpu::train::validate_hierarchical_gpu(&read_model_path()),
+        #[cfg(feature = "cuda")]
+        "hl" => lambada::run(&read_model_path()),
+        #[cfg(feature = "cuda")]
+        "hm" => multiple_choice::run(&read_model_path()),
         "hs" => sampling::sample_hierarchical(&read_model_path()),
         "hqs" => sampling::sample_chat(&read_model_path()),
         #[cfg(feature = "cuda")]
@@ -65,7 +73,7 @@ pub fn run() {
         other => {
             eprintln!(
                 "Unknown mode {other:?}. Modes: 'h' train_hierarchical | \
-                 'hv' validate_hierarchical | 'hvg' validate_hierarchical on GPU | \
+                 'hv' validate_hierarchical | 'hvg' validate_hierarchical on GPU | 'hl' LAMBADA on GPU | 'hm' PIQA/ARC/WinoGrande/HellaSwag on GPU | \
                  'hg' train_hierarchical on GPU | \
                  'hq' SFT (Q-A) fine-tune on CPU | 'hqg' SFT fine-tune on GPU | \
                  'hs' sample_hierarchical | 'hqs' chat/Q-A sampling | \

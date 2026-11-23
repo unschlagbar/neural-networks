@@ -22,6 +22,8 @@ The binary reads one line from stdin to select its mode:
 | `hga` | GPU audio stage after text pretraining: an audio window (LibriSpeech, voice or TTS takes heard through `<model>.ae2`) every `AUDIO_PRETRAIN_EVERY` text windows, backbone at `AUDIO_STAGE_LR`; trains `<model>_audio` |
 | `hq` / `hqg` | SFT on `SFT_DATA`, loss masked to the response, CPU / GPU |
 | `hv` / `hvg` | forward-only validation on `VAL_DATA` (mean char and word loss), CPU / GPU |
+| `hl` | LAMBADA on GPU (`LAMBADA_DATA`, OpenAI test split): greedy last-word accuracy and target perplexity; passages packed as documents, only targets decoded |
+| `hm` | PIQA, ARC-Easy, ARC-Challenge, WinoGrande, HellaSwag on GPU, zero-shot (`MC_EVAL_DIR`, from `scripts/fetch_mc_evals.py`): lm-eval-style choice log-likelihood, `acc` and per-byte `acc_norm`, logged to `logs/<model>_mc.csv` |
 | `hs` | interactive sampling (`src/infer.rs`) |
 | `hqs` | interactive multi-turn chat with an SFT model |
 | `i` | print a model's structure: v2 widths, blocks, parameter and token counts, or a flat `Sequential`'s layers |

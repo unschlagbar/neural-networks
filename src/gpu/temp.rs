@@ -18,9 +18,10 @@ pub fn widest_small(rows: usize, heads: usize) -> usize {
     rows * 2 * heads
 }
 
-/// How many chunk-state slots: `dcst` and `dnst`, live together inside one
-/// `mlstm_fused_bw`, and the chunk states `cst` of a cell that rebuilds them.
-pub const CHUNK_SLOTS: usize = 3;
+/// How many chunk-state slots: the chunk states `cst` of a cell that rebuilds them,
+/// and `dcst` with `dnst` behind it inside one `mlstm_fused_bw`. Each `f32` state
+/// array carries its bf16 copy.
+pub const CHUNK_SLOTS: usize = 2;
 
 /// Elements the chunk-state gradients need for one call.
 pub fn widest_chunk(
@@ -33,7 +34,18 @@ pub fn widest_chunk(
 ) -> usize {
     let b = (rows / t.max(1)).max(1);
     let nc = t.div_ceil(l.max(1));
-    b * heads * (nc + 1) * dqk * dhv
+    with_bf16_mirror(b * heads * (nc + 1) * dqk * dhv).next_multiple_of(4) + b * heads * (nc + 1) * dqk
+}
+
+/// `f32` elements for `n` states followed by their bf16 copy, which starts
+/// 16-byte aligned at [`bf16_mirror_at`].
+pub fn with_bf16_mirror(n: usize) -> usize {
+    bf16_mirror_at(n) + n.div_ceil(2)
+}
+
+/// Where the bf16 copy of `n` `f32` states starts, in `f32` elements.
+pub fn bf16_mirror_at(n: usize) -> usize {
+    n.next_multiple_of(4)
 }
 
 /// The widest temporary a stage of `rows` × `hidden` asks for, in elements.
@@ -134,6 +146,20 @@ pub struct TempCache {
 }
 
 impl TempCache {
+    /// Which memory a temporary taken now would land in: every array's first slot
+    /// address and its slots on loan. Equal signatures hand out the same addresses for
+    /// the same sequence of requests.
+    pub fn signature(&self) -> [u64; 6] {
+        [
+            self.big.addr[0],
+            u64::from(self.big.used.get()),
+            self.small.addr[0],
+            u64::from(self.small.used.get()),
+            self.chunk.addr[0],
+            u64::from(self.chunk.used.get()),
+        ]
+    }
+
     /// Allocate both arrays; `elems` sizes a *stage-sized* slot.
     pub fn new(gpu: &Gpu, elems: usize, small_elems: usize, chunk_elems: usize) -> Self {
         let poison = std::env::var("GPU_TEMP_POISON").is_ok_and(|v| v != "0");

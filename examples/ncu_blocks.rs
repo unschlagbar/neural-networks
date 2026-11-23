@@ -21,10 +21,18 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
+    let t: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(BACKBONE_CHUNK);
     let gpu = Gpu::new().expect("gpu");
-    let (t, h, heads) = (BACKBONE_CHUNK, WORD_HIDDEN, 8);
+    let (h, heads) = (WORD_HIDDEN, 8);
     let dqk = h / heads;
-    let l = neural_networks::config::MLSTM_CHUNK.min(ops::FUSED_MAX_L);
+    let l = std::env::var("MLSTM_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(neural_networks::config::MLSTM_CHUNK)
+        .min(ops::FUSED_MAX_L);
     let cache = TrainingCache::new(
         &gpu,
         temp::widest(t, h, heads, dqk, 0),

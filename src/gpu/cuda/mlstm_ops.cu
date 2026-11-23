@@ -438,6 +438,98 @@ extern "C" __global__ void ogate_bwd(const float* d_hconcat, const slab_t* o, co
     }
 }
 
+// Widest head the fused head-norm kernels hold in registers: HN_K elements per lane.
+#define HN_K 8
+
+__device__ __forceinline__ float hn_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+    return v;
+}
+
+// Head RMSNorm of `ytil` and the o-gate in one pass, one warp per (row, head) with the
+// group in registers: `yhat = γ ⊙ ytil · inv_rms`, `hconcat = σ(o) ⊙ yhat`. `yhat` is
+// written only when non-null. Needs dhv <= 32 * HN_K.
+extern "C" __global__ void headnorm_ogate_fwd(const slab_t* ytil, const float* gamma,
+                                              const slab_t* o, float* inv_rms, float* yhat,
+                                              slab_t* hconcat, int heads, int dhv, int stride,
+                                              int off, float eps, int total_groups) {
+    int gi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (gi >= total_groups) return;
+    int row = gi / heads;
+    int g_off = (gi - row * heads) * dhv;
+    long long base = (long long)row * heads * dhv + g_off;
+    long long obase = (long long)row * stride + off + g_off;
+
+    float v[HN_K];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < HN_K; ++k) {
+        int i = lane + 32 * k;
+        v[k] = i < dhv ? slab_ld(ytil, base + i) : 0.0f;
+        ss += v[k] * v[k];
+    }
+    ss = hn_warp_sum(ss);
+    float inv = rsqrtf(ss / (float)dhv + eps);
+    if (lane == 0) inv_rms[gi] = inv;
+
+    #pragma unroll
+    for (int k = 0; k < HN_K; ++k) {
+        int i = lane + 32 * k;
+        if (i >= dhv) break;
+        float y = gamma[g_off + i] * v[k] * inv;
+        if (yhat) yhat[base + i] = y;
+        slab_st(hconcat, base + i, stable_sigmoid(slab_ld(o, obase + i)) * y);
+    }
+}
+
+// Backward of `headnorm_ogate_fwd`, rebuilding `yhat` from `ytil` and the saved
+// `inv_rms`: `do_pre` (the o columns of `dxh`), `d_ytil`, and `dg_prod = d_yhat ⊙ yhat`,
+// whose column sums over γ are `dγ`.
+extern "C" __global__ void headnorm_ogate_bwd(const float* d_hconcat, const slab_t* o,
+                                              const slab_t* ytil, const float* inv_rms,
+                                              const float* gamma, float* do_pre,
+                                              float* d_ytil, float* dg_prod, int heads,
+                                              int dhv, int stride, int off,
+                                              int total_groups) {
+    int gi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (gi >= total_groups) return;
+    int row = gi / heads;
+    int g_off = (gi - row * heads) * dhv;
+    long long base = (long long)row * heads * dhv + g_off;
+    long long obase = (long long)row * stride + off + g_off;
+    float inv = inv_rms[gi];
+
+    float y[HN_K], dy[HN_K];
+    float s = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < HN_K; ++k) {
+        int i = lane + 32 * k;
+        y[k] = 0.0f;
+        dy[k] = 0.0f;
+        if (i < dhv) {
+            y[k] = gamma[g_off + i] * slab_ld(ytil, base + i) * inv;
+            float sg = stable_sigmoid(slab_ld(o, obase + i));
+            float dc = d_hconcat[base + i];
+            do_pre[obase + i] = dc * y[k] * sg * (1.0f - sg);
+            dy[k] = dc * sg;
+            dg_prod[base + i] = dy[k] * y[k];
+        }
+        s += y[k] * dy[k];
+    }
+    float s_over_g = hn_warp_sum(s) / (float)dhv;
+
+    #pragma unroll
+    for (int k = 0; k < HN_K; ++k) {
+        int i = lane + 32 * k;
+        if (i >= dhv) break;
+        float g = gamma[g_off + i];
+        d_ytil[base + i] = inv * (g * dy[k] - (y[k] / g) * s_over_g);
+    }
+}
+
 // Reduce P into the cumulative-log-forget and input-gate grads (m held const):
 //   dfc[g,r] = Σ_{j≤r} P[g,r,j] − Σ_{t≥r} P[g,t,r]      (fc_t: +D̄, fc_j: −D̄)
 extern "C" __global__ void mlstm_dfc_dig(const float* P, float* dfc, float* dig, int T, int BHT) {
@@ -534,5 +626,106 @@ extern "C" __global__ void swiglu_backward_ss(const float* d_mixed, const slab_t
         slab_st(d_gate, j, dg);
         slab_st(d_value, j, dv);
     }
+}
+
+// The value `slab_st` stores, read back as `slab_ld` would.
+__device__ __forceinline__ float slab_round(float v) {
+#ifdef SLAB_BF16
+    return __bfloat162float(__float2bfloat16(v));
+#else
+    return v;
+#endif
+}
+
+// `swiglu_backward_ss` that also adds the column sums of `d_gate` and `d_value` (the two
+// projections' bias gradients) into `db_gate` and `db_value`. Four columns per thread;
+// each column sums the stored narrow values over the same rows, band split and tree as
+// `col_sum_part`, so both sums match it bit for bit. `part` is `[2 * gridDim.y, n]`.
+extern "C" __global__ void swiglu_backward_colsum(const float* d_mixed, const slab_t* value,
+                                                  const slab_t* gate_pre, slab_t* d_gate,
+                                                  slab_t* d_value, float* db_gate,
+                                                  float* db_value, float* part,
+                                                  unsigned* tickets, int rows, int n,
+                                                  int band) {
+    extern __shared__ float shcs[];
+    __shared__ bool last;
+    const int o0 = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int nt = blockDim.x * blockDim.y;
+    const int r0 = blockIdx.y * band;
+    const int r1 = min(r0 + band, rows);
+    const bool vec = (n & 3) == 0 && slab4_ok(value) && slab4_ok(gate_pre) && slab4_ok(d_gate)
+                     && slab4_ok(d_value) && ((unsigned long long)d_mixed & 15ull) == 0;
+    float sg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (o0 < n) {
+        for (int r = r0 + threadIdx.y; r < r1; r += blockDim.y) {
+            long i = (long)r * n + o0;
+            if (vec) {
+                float4 dm = *reinterpret_cast<const float4*>(d_mixed + i);
+                float4 g = slab_ld4w(gate_pre, i), v = slab_ld4w(value, i);
+                float4 dg, dv;
+                swiglu_grad(dm.x, g.x, v.x, &dg.x, &dv.x);
+                swiglu_grad(dm.y, g.y, v.y, &dg.y, &dv.y);
+                swiglu_grad(dm.z, g.z, v.z, &dg.z, &dv.z);
+                swiglu_grad(dm.w, g.w, v.w, &dg.w, &dv.w);
+                slab_st4w(d_gate, i, dg);
+                slab_st4w(d_value, i, dv);
+                sg[0] += slab_round(dg.x); sg[1] += slab_round(dg.y);
+                sg[2] += slab_round(dg.z); sg[3] += slab_round(dg.w);
+                sv[0] += slab_round(dv.x); sv[1] += slab_round(dv.y);
+                sv[2] += slab_round(dv.z); sv[3] += slab_round(dv.w);
+            } else {
+                for (int k = 0; k < 4 && o0 + k < n; ++k) {
+                    float dg, dv;
+                    swiglu_grad(d_mixed[i + k], slab_ld(gate_pre, i + k), slab_ld(value, i + k),
+                                &dg, &dv);
+                    slab_st(d_gate, i + k, dg);
+                    slab_st(d_value, i + k, dv);
+                    sg[k] += slab_round(dg);
+                    sv[k] += slab_round(dv);
+                }
+            }
+        }
+    }
+    // Eight sums per thread: shcs[(2k + which) * nt + tid].
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        shcs[(2 * k) * nt + tid] = sg[k];
+        shcs[(2 * k + 1) * nt + tid] = sv[k];
+    }
+    __syncthreads();
+    for (int half = blockDim.y >> 1; half > 0; half >>= 1) {
+        if (threadIdx.y < half) {
+            #pragma unroll
+            for (int s = 0; s < 8; ++s)
+                shcs[s * nt + tid] += shcs[s * nt + tid + half * blockDim.x];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.y == 0) {
+        for (int k = 0; k < 4 && o0 + k < n; ++k) {
+            part[(long)blockIdx.y * n + o0 + k] = shcs[(2 * k) * nt + tid];
+            part[(long)(gridDim.y + blockIdx.y) * n + o0 + k] = shcs[(2 * k + 1) * nt + tid];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&tickets[blockIdx.x], 1u) == gridDim.y - 1;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.y == 0) {
+        for (int k = 0; k < 4 && o0 + k < n; ++k) {
+            int o = o0 + k;
+            float tg = 0.0f, tv = 0.0f;
+            // L2 loads: the other bands were written by other SMs, past this SM's L1.
+            for (int p = 0; p < (int)gridDim.y; ++p) {
+                tg += __ldcg(&part[(long)p * n + o]);
+                tv += __ldcg(&part[(long)(gridDim.y + p) * n + o]);
+            }
+            db_gate[o] += tg;
+            db_value[o] += tv;
+        }
+    }
+    if (tid == 0) tickets[blockIdx.x] = 0;
 }
 

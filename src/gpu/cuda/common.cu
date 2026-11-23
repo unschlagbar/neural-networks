@@ -1,6 +1,8 @@
 // Elementwise ops, embedding gather/scatter, RMSNorm, softmax-CE, AdamW and the
 // eager sLSTM cell (step + backward, gate pack/unpack).
 
+#include <cuda_bf16.h>
+
 extern "C" __global__ void softcap_forward(const float* x, float* y, float cap, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = cap * tanhf(x[i] / cap);
@@ -42,10 +44,11 @@ __device__ __forceinline__ float csm_ld(const slab_t* p, long i) { return slab_l
 // `DT` is `dy`'s storage width: a projection whose output delta is produced narrow
 // (the SwiGLU backward's) sums its bias gradient from the same bf16 values its GEMMs
 // read.
+// A non-null `nout` also receives `dy` narrowed to bf16, for the GEMMs that read it.
 template <typename DT, typename MT>
 __device__ __forceinline__ void add_col_sum_impl(float* db, const DT* dy, const MT* mul,
                                        int use_mul, const float* div, int use_div,
-                                       int rows, int n) {
+                                       int rows, int n, __nv_bfloat16* nout) {
     extern __shared__ float shcs[];
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -53,7 +56,9 @@ __device__ __forceinline__ void add_col_sum_impl(float* db, const DT* dy, const 
     if (o < n) {
         for (int r = threadIdx.y; r < rows; r += blockDim.y) {
             long i = (long)r * n + o;
-            s += use_mul ? csm_ld(dy, i) * csm_ld(mul, i) : csm_ld(dy, i);
+            float v = csm_ld(dy, i);
+            if (nout) nout[i] = __float2bfloat16(v);
+            s += use_mul ? v * csm_ld(mul, i) : v;
         }
     }
     shcs[tid] = s;
@@ -69,19 +74,25 @@ __device__ __forceinline__ void add_col_sum_impl(float* db, const DT* dy, const 
 extern "C" __global__ void add_col_sum(float* db, const float* dy, const float* mul,
                                        int use_mul, const float* div, int use_div,
                                        int rows, int n) {
-    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n);
+    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n, (__nv_bfloat16*)nullptr);
 }
 
 extern "C" __global__ void add_col_sum_slab(float* db, const float* dy, const slab_t* mul,
                                        int use_mul, const float* div, int use_div,
                                        int rows, int n) {
-    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n);
+    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n, (__nv_bfloat16*)nullptr);
 }
 
 extern "C" __global__ void add_col_sum_dy_slab(float* db, const slab_t* dy, const float* mul,
                                        int use_mul, const float* div, int use_div,
                                        int rows, int n) {
-    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n);
+    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n, (__nv_bfloat16*)nullptr);
+}
+
+extern "C" __global__ void add_col_sum_narrow(float* db, const float* dy, const float* mul,
+                                       int use_mul, const float* div, int use_div,
+                                       int rows, int n, __nv_bfloat16* nout) {
+    add_col_sum_impl(db, dy, mul, use_mul, div, use_div, rows, n, nout);
 }
 
 // `add_col_sum` with the row axis cut into `bands` of `band` rows, one band per
@@ -90,7 +101,7 @@ template <typename DT, typename MT>
 __device__ __forceinline__ void col_sum_part_impl(float* db, float* part, const DT* dy,
                                         const MT* mul, int use_mul, const float* div,
                                         int use_div, unsigned* tickets, int rows, int n,
-                                        int band) {
+                                        int band, __nv_bfloat16* nout) {
     extern __shared__ float shcs[];
     __shared__ bool last;
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
@@ -101,7 +112,9 @@ __device__ __forceinline__ void col_sum_part_impl(float* db, float* part, const 
     if (o < n) {
         for (int r = r0 + threadIdx.y; r < r1; r += blockDim.y) {
             long i = (long)r * n + o;
-            s += use_mul ? csm_ld(dy, i) * csm_ld(mul, i) : csm_ld(dy, i);
+            float v = csm_ld(dy, i);
+            if (nout) nout[i] = __float2bfloat16(v);
+            s += use_mul ? v * csm_ld(mul, i) : v;
         }
     }
     shcs[tid] = s;
@@ -129,21 +142,31 @@ extern "C" __global__ void col_sum_part(float* db, float* part, const float* dy,
                                         const float* mul, int use_mul, const float* div,
                                         int use_div, unsigned* tickets, int rows, int n,
                                         int band) {
-    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band);
+    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band,
+                      (__nv_bfloat16*)nullptr);
 }
 
 extern "C" __global__ void col_sum_part_slab(float* db, float* part, const float* dy,
                                         const slab_t* mul, int use_mul, const float* div,
                                         int use_div, unsigned* tickets, int rows, int n,
                                         int band) {
-    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band);
+    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band,
+                      (__nv_bfloat16*)nullptr);
 }
 
 extern "C" __global__ void col_sum_part_dy_slab(float* db, float* part, const slab_t* dy,
                                         const float* mul, int use_mul, const float* div,
                                         int use_div, unsigned* tickets, int rows, int n,
                                         int band) {
-    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band);
+    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band,
+                      (__nv_bfloat16*)nullptr);
+}
+
+extern "C" __global__ void col_sum_part_narrow(float* db, float* part, const float* dy,
+                                        const float* mul, int use_mul, const float* div,
+                                        int use_div, unsigned* tickets, int rows, int n,
+                                        int band, __nv_bfloat16* nout) {
+    col_sum_part_impl(db, part, dy, mul, use_mul, div, use_div, tickets, rows, n, band, nout);
 }
 
 // out[r, :] = table[ids[r], :]. One thread per output element.
@@ -729,6 +752,28 @@ extern "C" __global__ void fill_const(float* out, float v, int n) {
     if (i < n) out[i] = v;
 }
 
+// out[r * ld + off + j] = v for j < n and r in the first `count` of r0..r7, one block
+// per row. A memset in this spot idles the GPU ~20 us after a GEMM; a kernel does not.
+extern "C" __global__ void fill_rows(float* out, int r0, int r1, int r2, int r3, int r4,
+                                     int r5, int r6, int r7, int count, int ld, int off,
+                                     int n, float v) {
+    int k = blockIdx.x;
+    if (k >= count) return;
+    int rows[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    float* p = out + (long long)rows[k] * ld + off;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) p[j] = v;
+}
+
+// `fill_rows` for the rows whose `mask` entry is non-zero: the same launch whichever
+// rows they are, so a captured graph does not depend on where documents start.
+extern "C" __global__ void fill_rows_mask(float* out, const int* mask, int rows, int ld,
+                                          int off, int n, float v) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)rows * n) return;
+    int r = (int)(i / n), j = (int)(i - (long)r * n);
+    if (mask[r]) out[(long)r * ld + off + j] = v;
+}
+
 // Copy one slot per `bh` between a flat `[BH, stride]` state and slot `idx` of a
 // `[BH, slots, stride]` chunk-state array.
 extern "C" __global__ void state_slot_copy(const float* src, float* dst,
@@ -742,6 +787,33 @@ extern "C" __global__ void state_slot_copy(const float* src, float* dst,
     long flat = i;                                 // the [BH, stride] side
     if (gather) dst[flat] = src[slotted];
     else dst[slotted] = src[flat];
+}
+
+// `state_slot_copy` of up to three states with the same `bh`, `slots` and `idx` in one
+// launch: thread i walks the `bh*s0`, then `bh*s1`, then `bh*s2` elements. An unused
+// part has stride 0.
+extern "C" __global__ void state_slot_copy3(const float* src0, float* dst0, int s0,
+                                            const float* src1, float* dst1, int s1,
+                                            const float* src2, float* dst2, int s2,
+                                            int bh, int slots, int idx, int gather) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long n0 = (long)bh * s0, n1 = (long)bh * s1, n2 = (long)bh * s2;
+    const float* src;
+    float* dst;
+    int stride;
+    if (i < n0) {
+        src = src0; dst = dst0; stride = s0;
+    } else if (i < n0 + n1) {
+        i -= n0; src = src1; dst = dst1; stride = s1;
+    } else if (i < n0 + n1 + n2) {
+        i -= n0 + n1; src = src2; dst = dst2; stride = s2;
+    } else {
+        return;
+    }
+    long b = i / stride, e = i - b * stride;
+    long slotted = (b * slots + idx) * stride + e;
+    if (gather) dst[i] = src[slotted];
+    else dst[slotted] = src[i];
 }
 
 // `*dst += inv * sum(src[..n])` — a whole-array reduction into a single accumulator.

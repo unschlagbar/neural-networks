@@ -1,0 +1,30 @@
+{
+  "version": 0,
+  "timeEvents": [
+    {
+      "name": "window",
+      "targetTime": 1
+    },
+    {
+      "name": "fft",
+      "targetTime": 4.3
+    },
+    {
+      "name": "mel",
+      "targetTime": 7.199999999999999
+    },
+    {
+      "name": "bands",
+      "targetTime": 10
+    },
+    {
+      "name": "column",
+      "targetTime": 13.5
+    },
+    {
+      "name": "mean",
+      "targetTime": 16.700000000000003
+    }
+  ],
+  "seed": 3752770062
+}

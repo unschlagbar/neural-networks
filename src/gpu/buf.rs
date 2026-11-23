@@ -60,6 +60,22 @@ impl Buf {
         self.slot.as_mut().expect("just filled")
     }
 
+    /// Like [`get`](Self::get), but never trading a larger allocation for a smaller
+    /// one, so the address stays put while the shape varies (the encoder's and
+    /// decoder's groups, which are graphed).
+    pub fn get_grown(&mut self, gpu: &Gpu, dims: &[usize]) -> &mut GTensor<f32> {
+        let n: usize = dims.iter().product();
+        match &mut self.slot {
+            Some(t) if t.capacity() >= n => t.shrink_to(dims),
+            _ => {
+                let mut t = GTensor::uninit(gpu, &[size_class(n)]);
+                t.shrink_to(dims);
+                self.slot = Some(t);
+            }
+        }
+        self.slot.as_mut().expect("just filled")
+    }
+
     /// Like [`get`](Self::get) but zeroed, reusing the allocation when the shape
     /// matches (an in-place memset, no realloc). For buffers that are accumulated
     /// into rather than fully overwritten.

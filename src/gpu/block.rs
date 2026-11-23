@@ -1,6 +1,7 @@
 //! Device-resident xLSTM-style residual block, the GPU counterpart of
 //! [`cpu::block::Block`](crate::cpu::block::Block).
 
+use super::graph;
 use super::{
     GTensor, Gpu,
     arena::{self, ParamSlot},
@@ -111,7 +112,8 @@ pub struct Resets {
     /// starts fresh is the cell's own zero state.
     pub rows: Vec<usize>,
     /// Device address of an `i32[T]` that is 1 at `rows` and 0 elsewhere, for kernels
-    /// that test each row inside their loop. 0 when `rows` is empty.
+    /// that test each row inside their loop. 0 when the caller keeps no mask; a mask
+    /// may be all zeros.
     pub mask: u64,
 }
 
@@ -218,6 +220,23 @@ pub trait Cell {
     /// Release every activation this cell holds (its projections and norms keep their
     /// own staging).
     fn drop_all_act(&mut self, gpu: &Gpu);
+    /// Whether this cell's calls may be replayed from a captured graph (see
+    /// [`graph`](super::graph)): its host side leaves nothing behind but what
+    /// [`replayed`](Self::replayed) redoes.
+    fn graphable(&self) -> bool {
+        false
+    }
+    /// What the next call's launches depend on besides the block's buffers: flags and
+    /// the addresses of carried state.
+    fn graph_parts(&self, _gpu: &Gpu, _backward: bool, _out: &mut Vec<u64>) {}
+    /// The host-side state change of a call that was replayed instead of run.
+    fn replayed(&mut self, _backward: bool) {}
+    /// Combined weight-cache generation of the cell's projections.
+    fn weight_gen(&self) -> u64 {
+        0
+    }
+    /// Bring every bf16 weight cache the cell's GEMMs read up to date.
+    fn restage(&mut self, _gpu: &Gpu) {}
 }
 
 impl Cell for SLstm {
@@ -294,6 +313,12 @@ impl Cell for SLstm {
     fn set_resets(&mut self, r: &Resets) {
         SLstm::set_resets(self, r)
     }
+    fn weight_gen(&self) -> u64 {
+        SLstm::weight_gen(self)
+    }
+    fn restage(&mut self, gpu: &Gpu) {
+        SLstm::restage(self, gpu)
+    }
 }
 
 /// Type-erased `Block`: `Block<C>` is generic over its cell, so an alternating
@@ -358,6 +383,20 @@ pub trait BlockLike {
     /// Keep this block's frames in `off` rather than on the device. See
     /// [`Block::set_offload`].
     fn set_offload(&mut self, off: Option<SharedOffload>);
+    /// See [`Block::set_recompute_ffn`].
+    fn set_recompute_ffn(&mut self, on: bool);
+    /// See [`Block::share_frames`].
+    fn share_frames(&mut self, frames: super::SharedFrames);
+    /// See [`Block::restage`].
+    fn restage(&mut self, gpu: &Gpu);
+    /// See [`Block::graph_window_start`].
+    fn graph_window_start(&mut self);
+    /// See [`Block::graphable`].
+    fn graphable(&self) -> bool;
+    /// See [`Block::sweep_parts`].
+    fn sweep_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>);
+    /// See [`Block::weight_gen`].
+    fn weight_gen(&self) -> u64;
     /// Bytes of one frame for a `[B, T, H]` forward. See [`Block::frame_bytes`].
     fn frame_bytes(&self, gpu: &Gpu, b: usize, t: usize) -> usize;
     /// Release the saved forward activations without reading them, for a stack that
@@ -377,6 +416,9 @@ pub trait BlockLike {
 
     /// Carry the cell's recurrence across calls, for a chunked sweep.
     fn set_carry(&mut self, carry: bool);
+    /// No backward will follow: a chunked sweep reuses one frame instead of
+    /// keeping every chunk's. See [`Block::forward_only`].
+    fn set_forward_only(&mut self, on: bool);
     /// Zero the carried forward state (before a sweep's first chunk).
     fn reset_state(&mut self, gpu: &Gpu);
     /// Drop the block's caches but keep the carried forward state, for a sweep that
@@ -425,6 +467,27 @@ impl<C: Cell> BlockLike for Block<C> {
     fn set_offload(&mut self, off: Option<SharedOffload>) {
         Block::set_offload(self, off)
     }
+    fn set_recompute_ffn(&mut self, on: bool) {
+        Block::set_recompute_ffn(self, on)
+    }
+    fn share_frames(&mut self, frames: super::SharedFrames) {
+        Block::share_frames(self, frames)
+    }
+    fn restage(&mut self, gpu: &Gpu) {
+        Block::restage(self, gpu)
+    }
+    fn graph_window_start(&mut self) {
+        Block::graph_window_start(self)
+    }
+    fn graphable(&self) -> bool {
+        Block::graphable(self)
+    }
+    fn sweep_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>) {
+        Block::sweep_parts(self, gpu, backward, out)
+    }
+    fn weight_gen(&self) -> u64 {
+        Block::weight_gen(self)
+    }
     fn frame_bytes(&self, gpu: &Gpu, b: usize, t: usize) -> usize {
         Block::frame_bytes(self, gpu, b, t)
     }
@@ -447,6 +510,9 @@ impl<C: Cell> BlockLike for Block<C> {
     fn set_carry(&mut self, carry: bool) {
         self.carry = carry;
         self.cell.set_carry(carry)
+    }
+    fn set_forward_only(&mut self, on: bool) {
+        self.forward_only = on;
     }
     fn reset_state(&mut self, gpu: &Gpu) {
         self.frames.reset();
@@ -493,12 +559,24 @@ pub struct Block<C: Cell> {
     /// Whether this block is part of a chunked sweep, i.e. whether its frame must
     /// survive the next chunk's forward. Set alongside the cell's own carry.
     carry: bool,
+    /// No backward follows the forward, so a chunk's frame is scratch for that chunk
+    /// alone and the next chunk reuses it.
+    forward_only: bool,
     /// Rebuild the FFN's `mixed` from the saved `gate_pre` and `value` in backward
     /// instead of saving it. On for an offloaded block, whose frame crosses PCIe; one
     /// elementwise pass is cheaper than the copy.
     recompute_mixed: bool,
+    /// Rebuild `gate_pre` and `value` in backward from `norm2_out` (two GEMMs) instead
+    /// of saving them: 14 MB less frame per 1024 rows at width 1280, for an offloaded
+    /// block whose forward waits on PCIe.
+    recompute_ffn: bool,
+    /// Captured calls, for an offloaded block whose cell allows it.
+    graphs: graph::GraphCache,
     /// `(B, T)` of the last forward, for [`state_extremes`](Self::state_extremes).
     last_shape: (usize, usize),
+    /// The widest `[B, T]` call seen: the only shape graphed. A shorter one (a window
+    /// cut short at the end of a file) runs eagerly.
+    graph_shape: (usize, usize),
 }
 
 /// What a block's forward saves for its backward, carved from one frame.
@@ -515,9 +593,26 @@ struct BlockSaved<S> {
 /// The FFN's activations, at the slab width: the projections' GEMM epilogue writes
 /// `gate_pre` and `value` narrow, and every reader takes them that way.
 struct FfnSaved {
-    gate_pre: ops::SlabBuf,       // [N, U]
-    value: ops::SlabBuf,          // [N, U]
+    gate_pre: Option<ops::SlabBuf>, // [N, U], unless rebuilt in backward
+    value: Option<ops::SlabBuf>,    // [N, U], unless rebuilt in backward
     mixed: Option<ops::SlabBuf>, // [N, U], unless rebuilt in backward
+}
+
+pub(crate) fn dev_addr(gpu: &Gpu, t: &GTensor<f32>) -> u64 {
+    use cudarc::driver::DevicePtr;
+    t.buf.device_ptr(&gpu.stream).0
+}
+
+/// The saved slab, else the temporary standing in for one the frame does not keep.
+fn slab_or<'a, 'c: 'a>(
+    saved: &'a mut Option<ops::SlabBuf>,
+    tmp: &'a mut Option<ops::SlabAt<'c>>,
+) -> &'a mut ops::SlabBuf {
+    match (saved, tmp) {
+        (Some(s), _) => s,
+        (None, Some(t)) => &mut t.x,
+        (None, None) => unreachable!("a slab the frame does not keep has a temporary"),
+    }
 }
 
 impl<C: Cell> Block<C> {
@@ -542,8 +637,12 @@ impl<C: Cell> Block<C> {
             frames: FrameStack::default(),
             narrow: gpu.kernels.slab_bf16 && ops::gemm_bf16_enabled(gpu),
             carry: false,
+            forward_only: false,
             recompute_mixed: false,
+            recompute_ffn: false,
+            graphs: graph::GraphCache::default(),
             last_shape: (0, 0),
+            graph_shape: (0, 0),
         }
     }
 
@@ -551,11 +650,91 @@ impl<C: Cell> Block<C> {
     /// on the device with `None`.
     pub fn set_offload(&mut self, off: Option<SharedOffload>) {
         self.recompute_mixed = off.is_some();
+        self.recompute_ffn &= off.is_some();
         self.cell.set_recompute(off.is_some());
         self.frames = match off {
             Some(o) => FrameStack::Offload(o),
             None => FrameStack::default(),
         };
+    }
+
+    /// Keep this block's frames in `frames`, which a block of another stack uses too.
+    /// Only for stacks that never run interleaved, and not for an offloaded block.
+    pub fn share_frames(&mut self, frames: super::SharedFrames) {
+        assert!(!matches!(self.frames, FrameStack::Offload(_)), "share_frames on an offloaded block");
+        self.frames = FrameStack::Shared(frames);
+    }
+
+    /// What this call does about graphs (see [`graph`]): `bufs` are the device addresses
+    /// of its input, output and frame, `(b, t)` its shape.
+    fn graph_plan(
+        &mut self,
+        gpu: &Gpu,
+        backward: bool,
+        bufs: [u64; 3],
+        (b, t): (usize, usize),
+        cache: &TrainingCache,
+    ) -> graph::Plan {
+        if !backward && b * t > self.graph_shape.0 * self.graph_shape.1 {
+            self.graph_shape = (b, t);
+        }
+        let eligible = self.graphable()
+            && graph::sweep() == graph::Sweep::Off
+            && (b, t) == self.graph_shape;
+        if !eligible {
+            self.graphs.skip(backward);
+            return graph::Plan::Eager;
+        }
+        let mut parts = bufs.to_vec();
+        parts.extend([b as u64, t as u64]);
+        parts.extend(cache.temps.signature());
+        self.sweep_parts(gpu, backward, &mut parts);
+        let weights = self.weight_gen();
+        self.graphs.plan(backward, &parts, weights)
+    }
+
+    /// Whether this block's calls can be captured at all.
+    pub fn graphable(&self) -> bool {
+        self.cell.graphable()
+            && matches!(self.frames, FrameStack::Offload(_))
+            && !self.forward_only
+            && !phase::enabled()
+    }
+
+    /// Everything a call's launches depend on besides its buffers and the temps: the
+    /// block's flags and its cell's (see [`Cell::graph_parts`]).
+    pub fn sweep_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>) {
+        out.extend([u64::from(self.recompute_ffn), u64::from(self.recompute_mixed), u64::from(self.narrow)]);
+        self.cell.graph_parts(gpu, backward, out);
+    }
+
+    /// Bring every bf16 weight cache of the block up to date, so a replayed call finds
+    /// none stale whichever path it takes.
+    pub fn restage(&mut self, gpu: &Gpu) {
+        for l in [&mut self.lin_gate, &mut self.lin_value, &mut self.lin_down] {
+            l.restage(gpu);
+        }
+        self.cell.restage(gpu);
+    }
+
+    /// Sum of the weight-cache generations of every projection the block stages.
+    pub fn weight_gen(&self) -> u64 {
+        self.cell.weight_gen()
+            + [&self.lin_gate, &self.lin_value, &self.lin_down]
+                .iter()
+                .map(|l| l.weight_gen())
+                .sum::<u64>()
+    }
+
+    /// Number this window's calls from the start again, for the graph keys.
+    pub fn graph_window_start(&mut self) {
+        self.graphs.window_start();
+    }
+
+    /// Rebuild the FFN projections in backward instead of saving them. Only for an
+    /// offloaded block: see [`recompute_ffn`](Self::recompute_ffn).
+    pub fn set_recompute_ffn(&mut self, on: bool) {
+        self.recompute_ffn = on && matches!(self.frames, FrameStack::Offload(_));
     }
 
     /// Every tensor a `[B, T, H]` forward saves, carved from `f` — the block's own, its
@@ -567,8 +746,8 @@ impl<C: Cell> Block<C> {
             cell_out: C::NEEDS_Y.then(|| f.f32(gpu, &[b, t, h])),
             norm2_out: f.slab(gpu, &[n, h], self.narrow),
             ffn: FfnSaved {
-                gate_pre: f.slab(gpu, &[n, u], self.narrow),
-                value: f.slab(gpu, &[n, u], self.narrow),
+                gate_pre: (!self.recompute_ffn).then(|| f.slab(gpu, &[n, u], self.narrow)),
+                value: (!self.recompute_ffn).then(|| f.slab(gpu, &[n, u], self.narrow)),
                 mixed: (!self.recompute_mixed).then(|| f.slab(gpu, &[n, u], self.narrow)),
             },
             norm1: self.pre_norm1.carve(gpu, f, n),
@@ -716,7 +895,23 @@ impl<C: Cell> Block<C> {
         let n = b * t;
         self.last_shape = (b, t);
         let bytes = self.frame_bytes(gpu, b, t);
-        let mut f = self.frames.push(gpu, bytes, self.carry);
+        let mut f = self.frames.push(gpu, bytes, self.carry && !self.forward_only);
+        if graph::sweep() == graph::Sweep::Dry {
+            self.cell.replayed(false);
+            self.frames.pushed(gpu);
+            return;
+        }
+        let plan = self.graph_plan(gpu, false, [dev_addr(gpu, input), dev_addr(gpu, out), f.base()], (b, t), cache);
+        match plan {
+            graph::Plan::Replay(key) => {
+                self.graphs.replay(gpu, key);
+                self.cell.replayed(false);
+                self.frames.pushed(gpu);
+                return;
+            }
+            graph::Plan::Capture(_) => graph::begin_capture(gpu),
+            graph::Plan::Eager => {}
+        }
         let mut sv = self.carve(gpu, &mut f, b, t);
 
         let x_flat = GTensor::view(gpu, &input.buf, 0, &[n, h]);
@@ -746,17 +941,18 @@ impl<C: Cell> Block<C> {
             &mut sv.norm2,
         );
         drop((cell_flat, cell_tmp));
-        let mut mixed_tmp = sv
-            .ffn
-            .mixed
-            .is_none()
-            .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, self.up], self.narrow));
-        let FfnSaved { gate_pre, value, mixed } = &mut sv.ffn;
-        let mixed = match (mixed, &mut mixed_tmp) {
-            (Some(m), _) => m,
-            (None, Some(t)) => &mut t.x,
-            (None, None) => unreachable!("carve keeps `mixed` unless it is rebuilt"),
+        let ffn_tmp = |saved: &Option<ops::SlabBuf>| {
+            saved
+                .is_none()
+                .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, self.up], self.narrow))
         };
+        let mut gate_tmp = ffn_tmp(&sv.ffn.gate_pre);
+        let mut value_tmp = ffn_tmp(&sv.ffn.value);
+        let mut mixed_tmp = ffn_tmp(&sv.ffn.mixed);
+        let FfnSaved { gate_pre, value, mixed } = &mut sv.ffn;
+        let gate_pre = slab_or(gate_pre, &mut gate_tmp);
+        let value = slab_or(value, &mut value_tmp);
+        let mixed = slab_or(mixed, &mut mixed_tmp);
         let norm2_out = &sv.norm2_out;
         phase::timed(gpu, phase::Bucket::FfnFwd, || {
             self.lin_gate.forward_slab_slab(gpu, norm2_out, gate_pre);
@@ -766,7 +962,10 @@ impl<C: Cell> Block<C> {
             self.lin_down.forward_slab_lhs_resid(gpu, mixed, &z, out);
         });
         out.reshape_to(&[b, t, h]);
-        drop((z, mixed_tmp, sv));
+        drop((z, mixed_tmp, gate_tmp, value_tmp, sv));
+        if let graph::Plan::Capture(key) = plan {
+            self.graphs.captured(gpu, key);
+        }
         self.frames.pushed(gpu);
     }
 
@@ -784,6 +983,22 @@ impl<C: Cell> Block<C> {
         let n = b * t;
         assert_eq!(dx.dims(), [b, t, h], "Block::backward — dx shape");
         let mut f = self.frames.pop(gpu);
+        if graph::sweep() == graph::Sweep::Dry {
+            self.cell.replayed(true);
+            self.frames.popped(gpu);
+            return;
+        }
+        let plan = self.graph_plan(gpu, true, [dev_addr(gpu, dy), dev_addr(gpu, dx), f.base()], (b, t), cache);
+        match plan {
+            graph::Plan::Replay(key) => {
+                self.graphs.replay(gpu, key);
+                self.cell.replayed(true);
+                self.frames.popped(gpu);
+                return;
+            }
+            graph::Plan::Capture(_) => graph::begin_capture(gpu),
+            graph::Plan::Eager => {}
+        }
         let mut sv = self.carve(gpu, &mut f, b, t);
 
         let dy_flat = GTensor::view(gpu, &dy.buf, 0, &[n, h]);
@@ -794,13 +1009,25 @@ impl<C: Cell> Block<C> {
             gpu.stream.synchronize().expect("sync");
             std::time::Instant::now()
         });
-        let mut mixed_tmp = sv
-            .ffn
-            .mixed
-            .is_none()
-            .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow));
-        let FfnSaved { gate_pre, value, mixed } = &sv.ffn;
-        let mixed = match (mixed, &mut mixed_tmp) {
+        let ffn_tmp = |saved: &Option<ops::SlabBuf>| {
+            saved
+                .is_none()
+                .then(|| ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow))
+        };
+        let mut gate_tmp = ffn_tmp(&sv.ffn.gate_pre);
+        let mut value_tmp = ffn_tmp(&sv.ffn.value);
+        let mut mixed_tmp = ffn_tmp(&sv.ffn.mixed);
+        let FfnSaved { gate_pre, value, mixed } = &mut sv.ffn;
+        if gate_pre.is_none() {
+            // Same GEMMs and bias epilogue as the forward, so the same bits.
+            let gate_pre = slab_or(gate_pre, &mut gate_tmp);
+            self.lin_gate.forward_slab_slab(gpu, &sv.norm2_out, gate_pre);
+            let value = slab_or(value, &mut value_tmp);
+            self.lin_value.forward_slab_slab(gpu, &sv.norm2_out, value);
+        }
+        let gate_pre: &ops::SlabBuf = slab_or(gate_pre, &mut gate_tmp);
+        let value: &ops::SlabBuf = slab_or(value, &mut value_tmp);
+        let mixed = match (mixed.as_ref(), &mut mixed_tmp) {
             (Some(m), _) => m,
             (None, Some(t)) => {
                 ops::swiglu_forward_slab(gpu, gate_pre, value, &mut t.x);
@@ -812,13 +1039,35 @@ impl<C: Cell> Block<C> {
             .backward_slab_x(gpu, mixed, &dy_flat, &mut d_mixed, 0.0, cache);
         let mut d_gate = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
         let mut d_value = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
-        ops::swiglu_backward_into_slab(gpu, &d_mixed, value, gate_pre, &mut d_gate.x, &mut d_value.x);
-        drop((d_mixed, mixed_tmp));
+        let db_done = ops::swiglu_backward_colsum(
+            gpu,
+            &d_mixed,
+            value,
+            gate_pre,
+            &mut d_gate.x,
+            &mut d_value.x,
+            &mut self.lin_gate.db,
+            &mut self.lin_value.db,
+            &cache.temps,
+        )
+        .is_some();
+        if !db_done {
+            ops::swiglu_backward_into_slab(gpu, &d_mixed, value, gate_pre, &mut d_gate.x, &mut d_value.x);
+        }
+        drop((d_mixed, mixed_tmp, gate_tmp, value_tmp));
         let mut d_norm2_out = cache.temps.get::<f32>(gpu, &[n, h]);
-        self.lin_gate
-            .backward_slab_xy(gpu, &sv.norm2_out, &d_gate.x, &mut d_norm2_out, 0.0, cache);
-        self.lin_value
-            .backward_slab_xy(gpu, &sv.norm2_out, &d_value.x, &mut d_norm2_out, 1.0, cache);
+        if db_done && matches!(sv.norm2_out, ops::SlabBuf::Bf16(_)) {
+            self.lin_gate
+                .backward_slab_xy_db_done(gpu, &sv.norm2_out, &d_gate.x, &mut d_norm2_out, 0.0);
+            self.lin_value
+                .backward_slab_xy_db_done(gpu, &sv.norm2_out, &d_value.x, &mut d_norm2_out, 1.0);
+        } else {
+            assert!(!db_done, "Block::backward — bf16 FFN deltas against an fp32 norm2_out");
+            self.lin_gate
+                .backward_slab_xy(gpu, &sv.norm2_out, &d_gate.x, &mut d_norm2_out, 0.0, cache);
+            self.lin_value
+                .backward_slab_xy(gpu, &sv.norm2_out, &d_value.x, &mut d_norm2_out, 1.0, cache);
+        }
         if let Some(t0) = ffn_t0 {
             gpu.stream.synchronize().expect("sync");
             phase::add(phase::Bucket::FfnBwd, t0.elapsed().as_nanos() as u64);
@@ -866,6 +1115,9 @@ impl<C: Cell> Block<C> {
         );
         dx.reshape_to(&[b, t, h]);
         drop((d_cell_in, d_z, sv));
+        if let graph::Plan::Capture(key) = plan {
+            self.graphs.captured(gpu, key);
+        }
         self.frames.popped(gpu);
     }
 
@@ -1190,6 +1442,9 @@ mod tests {
         let mut resident = build();
         let mut parked = build();
         parked.set_offload(Some(Offload::shared(gpu, 0)));
+        let mut rebuilt = build();
+        rebuilt.set_offload(Some(Offload::shared(gpu, 0)));
+        rebuilt.set_recompute_ffn(true);
 
         // Three chunks of one sequence: carry on, all forwards, then all backwards.
         let xs: Vec<Tensor> = (0..3).map(|_| Tensor::random(&[b, t, h], 0.5)).collect();
@@ -1220,6 +1475,10 @@ mod tests {
         assert_eq!(p.0, r.0, "chunked {name}: y differs under offload");
         assert_eq!(p.1, r.1, "chunked {name}: dx differs under offload");
         assert_eq!(p.2, r.2, "chunked {name}: a grad differs under offload");
+        let q = run(&mut rebuilt);
+        assert_eq!(q.0, r.0, "chunked {name}: y differs with the FFN rebuilt");
+        assert_eq!(q.1, r.1, "chunked {name}: dx differs with the FFN rebuilt");
+        assert_eq!(q.2, r.2, "chunked {name}: a grad differs with the FFN rebuilt");
     }
 
     #[test]

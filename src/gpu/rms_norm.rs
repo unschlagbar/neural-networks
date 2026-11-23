@@ -8,7 +8,7 @@ use crate::cpu::optim::AdamCfg;
 use crate::tensor::Tensor;
 
 /// Matches `cpu::rms_norm::EPS` so the two systems normalize identically.
-const EPS: f32 = 1e-6;
+pub(crate) const EPS: f32 = 1e-6;
 
 pub struct RmsNorm {
     pub gamma: GTensor<f32>,  // [F]

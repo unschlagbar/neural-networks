@@ -93,10 +93,19 @@ pub struct MLstm {
     /// The state the previous chunk ended with, seeded into the next chunk's kernel.
     /// `None` before the first chunk of a sweep (and whenever `carry` is off).
     carry_state: Option<ops::MlstmState>,
+    /// Buffers of a dropped `carry_state`, which the next forward that starts at zero
+    /// writes its final state into: the carried state keeps its device addresses for
+    /// the whole run, which the graph keys depend on.
+    state_spare: Option<ops::MlstmState>,
     /// BPTT state from the chunk to the right, for a chunked backward.
     carry_dstate: Option<ops::MlstmDState>,
+    /// Buffers of a dropped `carry_dstate`, reused by the next backward that starts
+    /// without one, so a steady-state backward allocates nothing.
+    dstate_spare: Option<ops::MlstmDState>,
     /// Rows of the next call where a document starts. See [`set_resets`](Self::set_resets).
     resets: Vec<usize>,
+    /// Device `i32[T]` reset mask of the next call, 0 when the caller keeps none.
+    reset_mask: u64,
     /// Leave `xh`, `yhat` and the chunk states out of the frame and rebuild them in
     /// backward: one GEMM from `x`, the head norm of `ytil`, and the state launches
     /// from the saved entering state, all bit-exact. On for an offloaded block, whose
@@ -158,8 +167,11 @@ impl MLstm {
             frames: ResidentFrames::default(),
             carry: false,
             carry_state: None,
+            state_spare: None,
             carry_dstate: None,
+            dstate_spare: None,
             resets: Vec::new(),
+            reset_mask: 0,
             recompute: false,
         }
     }
@@ -304,9 +316,7 @@ impl MLstm {
             .xh
             .is_none()
             .then(|| ops::SlabAt::temp(gpu, &cache.temps, &self.xh_dims(rows), gpu.kernels.slab_bf16));
-        let mut yhat_tmp = sv.yhat.is_none().then(|| cache.temps.get::<f32>(gpu, &[rows, dim]));
         let xh = saved_or(&mut sv.xh, xh_tmp.as_mut().map(|t| &mut t.x));
-        let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
 
         let xf = xv.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
         self.lin_qkvo.forward_slab_slab(gpu, &xf.x, xh);
@@ -315,11 +325,8 @@ impl MLstm {
         // The frame keeps the forced logits, so backward's recompute sees the same gates.
         self.force_forget(gpu, &mut sv.gates, batch);
 
-        let cst_tmp = sv.fused.states_len().map(|n| {
-            let t = cache.temps.get_chunk::<f32>(gpu, &[n]);
-            sv.fused.bind_states(gpu, &t);
-            t
-        });
+        let cst_tmp = cache.temps.get_chunk::<f32>(gpu, &[sv.fused.states_len()]);
+        sv.fused.bind_states(gpu, &cst_tmp);
         let mut avec = cache
             .temps
             .get_small::<f32>(gpu, &[shape.bh(), sv.fused.nc, sv.fused.l]);
@@ -338,23 +345,43 @@ impl MLstm {
         );
         drop(avec);
         if self.carry {
+            if self.carry_state.is_none() {
+                self.carry_state = self.state_spare.take();
+            }
             sv.fused
                 .final_state_into(gpu, shape.bh(), self.dhv, self.dqk, &mut self.carry_state);
         }
         sv.fused.unbind_states();
         drop(cst_tmp);
-        // `ytil` comes out `[rows, d]` already; the head norm only needs it widened.
-        let mut h_tilde = cache.temps.get::<f32>(gpu, &[rows, dim]);
-        self.headnorm.forward_saved(
-            gpu,
-            sv.fused.ytil.as_f32(gpu, &mut h_tilde),
-            yhat,
-            &mut sv.headnorm,
-        );
-        drop(h_tilde);
         // Narrow when `lin_out`'s GEMM reads bf16: it is the only reader.
         let mut hconcat = ops::SlabAt::temp(gpu, &cache.temps, &[rows, dim], self.hconcat_narrow(gpu));
-        ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
+        if ops::headnorm_ogate_fits(gpu, self.dhv, &sv.fused.ytil, xh, &hconcat.x) {
+            ops::headnorm_ogate_fwd(
+                gpu,
+                &sv.fused.ytil,
+                &self.headnorm.gamma,
+                xh,
+                self.o_off(),
+                self.heads,
+                super::rms_norm::EPS,
+                &mut sv.headnorm.inv_rms,
+                sv.yhat.as_mut(),
+                &mut hconcat.x,
+            );
+        } else {
+            let mut yhat_tmp = sv.yhat.is_none().then(|| cache.temps.get::<f32>(gpu, &[rows, dim]));
+            let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
+            // `ytil` comes out `[rows, d]` already; the head norm only needs it widened.
+            let mut h_tilde = cache.temps.get::<f32>(gpu, &[rows, dim]);
+            self.headnorm.forward_saved(
+                gpu,
+                sv.fused.ytil.as_f32(gpu, &mut h_tilde),
+                yhat,
+                &mut sv.headnorm,
+            );
+            drop(h_tilde);
+            ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
+        }
         out.reshape_to(&[rows, dim]);
         self.lin_out.forward_slab_lhs(gpu, &hconcat.x, out);
         out.reshape_to(&[batch, t, dim]);
@@ -386,7 +413,7 @@ impl MLstm {
     pub fn set_carry(&mut self, carry: bool) {
         self.carry = carry;
         if !carry {
-            self.carry_state = None;
+            self.zero_state_keep();
             self.carry_dstate = None;
         }
     }
@@ -401,7 +428,13 @@ impl MLstm {
     /// Start the recurrence over at the next forward, keeping everything already
     /// cached.
     pub fn zero_state(&mut self, _gpu: &Gpu) {
-        self.carry_state = None;
+        self.zero_state_keep();
+    }
+
+    fn zero_state_keep(&mut self) {
+        if let Some(st) = self.carry_state.take() {
+            self.state_spare = Some(st);
+        }
     }
 
     /// Drop the caches of an already-unwound sweep, keeping `C`/`n`/`m` — so the next
@@ -413,23 +446,81 @@ impl MLstm {
     /// Drop the carried BPTT state, so the next backward starts with no incoming
     /// gradient from the right. Call before the rightmost chunk's backward.
     pub fn reset_bptt(&mut self, _gpu: &Gpu) {
-        self.carry_dstate = None;
+        if let Some(d) = self.carry_dstate.take() {
+            self.dstate_spare = Some(d);
+        }
+    }
+
+    /// See [`Cell::graph_parts`]: the flags that pick the launches, and the carried
+    /// state the call reads or writes in place.
+    pub fn graph_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>) {
+        use cudarc::driver::DevicePtr;
+        let addr = |t: &GTensor<f32>| t.buf.device_ptr(&gpu.stream).0;
+        out.extend([
+            u64::from(self.carry),
+            u64::from(self.recompute),
+            self.chunk as u64,
+            self.reset_mask,
+        ]);
+        // Without a mask the reset rows are launch arguments.
+        if self.reset_mask == 0 {
+            out.extend(self.resets.iter().map(|&r| r as u64 + 1));
+        }
+        // A forward from zero writes its final state into the spare.
+        match (&self.carry_state, &self.state_spare) {
+            (Some(st), _) => out.extend([1, addr(&st.c), addr(&st.n), addr(&st.m)]),
+            (None, Some(st)) => out.extend([2, addr(&st.c), addr(&st.n), addr(&st.m)]),
+            (None, None) => out.push(0),
+        }
+        if backward {
+            for d in [&self.carry_dstate, &self.dstate_spare] {
+                match d {
+                    Some(d) => out.extend([1, addr(&d.dc), addr(&d.dn)]),
+                    None => out.push(0),
+                }
+            }
+        }
+    }
+
+    /// See [`Cell::replayed`]. A forward leaves `carry_state` in its own buffers; a
+    /// backward moves the BPTT state the way [`backward_saved`](Self::backward_saved)
+    /// does.
+    pub fn replayed(&mut self, backward: bool) {
+        if !backward && self.carry && self.carry_state.is_none() {
+            self.carry_state = self.state_spare.take();
+        }
+        if backward {
+            let carried = if self.carry { self.carry_dstate.take() } else { None };
+            let d = carried.or_else(|| self.dstate_spare.take());
+            if self.carry {
+                self.carry_dstate = d;
+            } else {
+                self.dstate_spare = d;
+            }
+        }
     }
 
     /// Where documents start inside the next call. See [`Cell::set_resets`].
     pub fn set_resets(&mut self, r: &Resets) {
         self.resets.clone_from(&r.rows);
+        self.reset_mask = r.mask;
     }
 
     /// Overwrite the forget-gate logit of every reset row with [`DOC_RESET_FGATE`].
     fn force_forget(&self, gpu: &Gpu, gates: &mut GTensor<f32>, batch: usize) {
-        if self.resets.is_empty() {
-            return;
-        }
-        assert_eq!(batch, 1, "MLstm: document resets on a batched call");
+        self.fill_reset_rows(gpu, gates, batch, DOC_RESET_FGATE);
+    }
+
+    /// Set the forget-gate columns of `g` (`[rows, 2·heads]`) at the reset rows to `v`.
+    /// With a device mask the launch is the same whichever rows those are.
+    fn fill_reset_rows(&self, gpu: &Gpu, g: &mut GTensor<f32>, batch: usize, v: f32) {
         let h = self.heads;
-        for &r in &self.resets {
-            ops::fill_f32(gpu, gates, r * 2 * h + h, h, DOC_RESET_FGATE);
+        if self.reset_mask != 0 {
+            assert_eq!(batch, 1, "MLstm: document resets on a batched call");
+            ops::fill_rows_mask(gpu, g, self.reset_mask, g.rows(), 2 * h, h, h, v);
+        } else if !self.resets.is_empty() {
+            assert_eq!(batch, 1, "MLstm: document resets on a batched call");
+            ops::fill_rows(gpu, g, &self.resets, 2 * h, h, h, v);
         }
     }
 
@@ -444,6 +535,13 @@ impl MLstm {
         let saved = self.frames.device_bytes();
         let (_, all) = self.retained_bytes();
         (saved, all - saved)
+    }
+
+    /// Bring every projection's bf16 weight cache up to date.
+    pub fn restage(&mut self, gpu: &Gpu) {
+        for l in [&mut self.lin_qkvo, &mut self.lin_gates, &mut self.lin_out] {
+            l.restage(gpu);
+        }
     }
 
     /// Release everything a forward left behind that no backward will read: the
@@ -515,7 +613,11 @@ impl MLstm {
             self.lin_qkvo.forward_slab_slab(gpu, &xf.x, &mut t.x);
             t
         });
-        let mut yhat_tmp = sv.yhat.is_none().then(|| {
+        let xh = saved_or(&mut sv.xh, xh_tmp.as_mut().map(|t| &mut t.x));
+        let mut hconcat = ops::SlabAt::temp(gpu, &cache.temps, &[n, d], self.hconcat_narrow(gpu));
+        // The fused kernels rebuild `yhat` from `ytil` and the saved `inv_rms`.
+        let fused = ops::headnorm_ogate_fits(gpu, self.dhv, &sv.fused.ytil, xh, &hconcat.x);
+        let mut yhat_tmp = (!fused && sv.yhat.is_none()).then(|| {
             let mut t = cache.temps.get::<f32>(gpu, &[n, d]);
             let mut h_tilde = cache.temps.get::<f32>(gpu, &[n, d]);
             self.headnorm.forward_saved(
@@ -526,11 +628,23 @@ impl MLstm {
             );
             t
         });
-        let xh = saved_or(&mut sv.xh, xh_tmp.as_mut().map(|t| &mut t.x));
-        let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
-
-        let mut hconcat = ops::SlabAt::temp(gpu, &cache.temps, &[n, d], self.hconcat_narrow(gpu));
-        ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
+        if fused {
+            ops::headnorm_ogate_fwd(
+                gpu,
+                &sv.fused.ytil,
+                &self.headnorm.gamma,
+                xh,
+                self.o_off(),
+                self.heads,
+                super::rms_norm::EPS,
+                &mut sv.headnorm.inv_rms,
+                None,
+                &mut hconcat.x,
+            );
+        } else {
+            let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
+            ops::ogate_fwd(gpu, xh, yhat, &mut hconcat.x, self.o_off());
+        }
         let mut d_hconcat = cache.temps.get::<f32>(gpu, &[n, d]);
         self.lin_out
             .backward_slab_x(gpu, &hconcat.x, &dy_flat, &mut d_hconcat, 0.0, cache);
@@ -538,25 +652,48 @@ impl MLstm {
         let mut dxh = cache
             .temps
             .get::<f32>(gpu, &[n, self.lin_qkvo.output_size()]);
-        let mut d_yhat = cache.temps.get::<f32>(gpu, &[n, d]);
-        ops::ogate_bwd(
-            gpu,
-            &d_hconcat,
-            xh,
-            yhat,
-            &mut dxh,
-            &mut d_yhat,
-            self.o_off(),
-        );
-        drop(d_hconcat);
         let mut d_ytil = cache.temps.get::<f32>(gpu, &[n, d]);
-        self.headnorm
-            .backward_saved(gpu, &d_yhat, yhat, &sv.headnorm, None, &mut d_ytil, cache);
-        drop((d_yhat, yhat_tmp));
+        if fused {
+            let mut dg_prod = cache.temps.get::<f32>(gpu, &[n, d]);
+            let o_off = self.o_off();
+            ops::headnorm_ogate_bwd(
+                gpu,
+                &d_hconcat,
+                xh,
+                &sv.fused.ytil,
+                &sv.headnorm.inv_rms,
+                &self.headnorm.gamma,
+                &mut self.headnorm.dgamma,
+                o_off,
+                self.heads,
+                &mut dxh,
+                &mut d_ytil,
+                &mut dg_prod,
+                &cache.temps,
+            );
+            drop(d_hconcat);
+        } else {
+            let yhat = saved_or(&mut sv.yhat, yhat_tmp.as_deref_mut());
+            let mut d_yhat = cache.temps.get::<f32>(gpu, &[n, d]);
+            ops::ogate_bwd(
+                gpu,
+                &d_hconcat,
+                xh,
+                yhat,
+                &mut dxh,
+                &mut d_yhat,
+                self.o_off(),
+            );
+            drop(d_hconcat);
+            self.headnorm
+                .backward_saved(gpu, &d_yhat, yhat, &sv.headnorm, None, &mut d_ytil, cache);
+            drop(d_yhat);
+        }
+        drop(yhat_tmp);
 
         let shape = self.shape(b, t);
-        let cst_tmp = sv.fused.states_len().map(|len| {
-            let tmp = cache.temps.get_chunk::<f32>(gpu, &[len]);
+        let cst_tmp = sv.fused.rebuilds().then(|| {
+            let tmp = cache.temps.get_chunk::<f32>(gpu, &[sv.fused.states_len()]);
             sv.fused.bind_states(gpu, &tmp);
             let mut avec = cache
                 .temps
@@ -577,6 +714,7 @@ impl MLstm {
             } else {
                 None
             },
+            self.dstate_spare.take(),
             &mut dgates,
             &cache.temps,
             ops::MlstmShape {
@@ -592,10 +730,10 @@ impl MLstm {
         drop(cst_tmp);
         if self.carry {
             self.carry_dstate = Some(dstate);
+        } else {
+            self.dstate_spare = Some(dstate);
         }
-        for &r in &self.resets {
-            ops::fill_f32(gpu, &mut dgates, r * 2 * h + h, h, 0.0);
-        }
+        self.fill_reset_rows(gpu, &mut dgates, b, 0.0);
 
         drop(xh_tmp);
         let mut acc = GTensor::view(gpu, &dx.buf, 0, &[n, inp]);
@@ -720,6 +858,24 @@ impl Cell for MLstm {
     fn set_resets(&mut self, r: &Resets) {
         MLstm::set_resets(self, r)
     }
+    fn graphable(&self) -> bool {
+        true
+    }
+    fn graph_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>) {
+        MLstm::graph_parts(self, gpu, backward, out)
+    }
+    fn replayed(&mut self, backward: bool) {
+        MLstm::replayed(self, backward)
+    }
+    fn restage(&mut self, gpu: &Gpu) {
+        MLstm::restage(self, gpu)
+    }
+    fn weight_gen(&self) -> u64 {
+        [&self.lin_qkvo, &self.lin_gates, &self.lin_out]
+            .iter()
+            .map(|l| l.weight_gen())
+            .sum()
+    }
 }
 
 #[cfg(test)]
@@ -728,7 +884,7 @@ mod tests {
     /// One temp cache per test, sized past every shape this module presents — the
     /// widest is `[b·t, heads·(2·dqk + 2·dhv)]` at `b·t = 400`, `dqk = dhv = 96`.
     fn test_cache(gpu: &Gpu) -> TrainingCache {
-        TrainingCache::new(gpu, 1 << 20, 1 << 16, 1 << 24)
+        TrainingCache::new(gpu, 1 << 20, 1 << 16, 1 << 25)
     }
     use super::*;
     use crate::cpu::mlstm::MLstm as CpuMLstm;

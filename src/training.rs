@@ -12,10 +12,10 @@ use crate::{
     batches::ChunkedWordDataSet,
     checkpoint::ModelCfg,
     config::{
-        BATCH_SIZE, CHUNK_BYTES, EPOCHS, GRAD_CLIP_NORM, LOG_EVERY, LR,
-        MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, RESUME_WARMUP_WINDOWS, SAVE_EVERY, SEQ_LEN,
-        SFT_BATCH_SIZE, SFT_DATA, SFT_EPOCHS, SFT_LR, SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS,
-        TRAIN_DATA, VAL_DATA, WARMUP_WINDOWS, WORDS_PER_SEQ,
+        BATCH_SIZE, CHUNK_BYTES, EPOCHS, GRAD_CLIP_NORM, LOG_EVERY, LR, MAX_WINDOW_TOKENS,
+        MIN_WORDS_PER_SEQ, RESUME_WARMUP_WINDOWS, SAVE_EVERY, SEQ_LEN, SFT_BATCH_SIZE, SFT_DATA,
+        SFT_EPOCHS, SFT_LR, SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS, TRAIN_DATA, VAL_DATA,
+        WARMUP_WINDOWS, WORDS_PER_SEQ,
     },
     cpu::{hierarchical::Hierarchical, optim::AdamCfg},
     pretrain_progress::{self, PretrainProgress},
@@ -66,7 +66,9 @@ pub fn train_hierarchical(model_path: &str) {
         corpus.root,
         corpus.len()
     );
-    println!("Training on CPU: {EPOCHS} epochs, LR={LR}, batch={BATCH_SIZE} windows, log every {LOG_EVERY} steps");
+    println!(
+        "Training on CPU: {EPOCHS} epochs, LR={LR}, batch={BATCH_SIZE} windows, log every {LOG_EVERY} steps"
+    );
 
     let mut state = TrainingState::from_step(model.step_count);
     if loaded {
@@ -93,7 +95,11 @@ pub fn train_hierarchical(model_path: &str) {
 
         for file_index in first_file..corpus.len() {
             let path = corpus.path_of(file_index).display().to_string();
-            println!("── File {}/{}: {path} ─────────────────", file_index + 1, corpus.len());
+            println!(
+                "── File {}/{}: {path} ─────────────────",
+                file_index + 1,
+                corpus.len()
+            );
             let mut data = ChunkedWordDataSet::open(
                 tokenizer,
                 &path,
@@ -109,7 +115,10 @@ pub fn train_hierarchical(model_path: &str) {
             };
             let t0 = Instant::now();
             let total = data.count_windows();
-            println!("  {total} windows (counting pass took {:.1?})", t0.elapsed());
+            println!(
+                "  {total} windows (counting pass took {:.1?})",
+                t0.elapsed()
+            );
             if skip > 0 && progress.windows != 0 && total != progress.windows {
                 println!(
                     "  file has {total} windows but the progress file recorded {} — \
@@ -169,10 +178,9 @@ pub fn train_hierarchical(model_path: &str) {
                         let word_loss = state.metric_mean("word_loss");
                         let loss = state.get_loss();
                         println!(
-                            "{} | char loss {:.3} | ppl {:.3} | word loss {:.3} | lr {:.1e} | {} bytes | {:.1?}",
+                            "{} | char loss {:.3} | word loss {:.3} | lr {:.1e} | {} bytes | {:.1?}",
                             state.step,
                             loss,
-                            loss.exp(),
                             word_loss,
                             opt.lr,
                             tokens_since_print,
@@ -218,7 +226,10 @@ fn save_pretrain(model: &mut Hierarchical, state: &mut TrainingState, progress: 
             state.flush_log();
             println!("saved -> {}", state.save_path());
             if let Some((bpb, word)) = state.take_bpb() {
-                println!("  bpb {bpb:.3} | word loss {word:.3}");
+                println!(
+                    "  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}",
+                    word.exp()
+                );
             }
             println!("  trained on: {}", model.seen.save_line());
         }
@@ -322,7 +333,9 @@ pub fn train_sft(model_path: &str) {
             // One flag per DECODED word: word w decodes words[w + 1].
             let loss = model.forward_backward_masked(&tokens, words, &ex.loss[1..]);
             let (resp_chars, resp_words) = ex.response_extent();
-            model.seen.add_sft(tokens.len(), words.len(), resp_chars, resp_words);
+            model
+                .seen
+                .add_sft(tokens.len(), words.len(), resp_chars, resp_words);
             tokens_since_print += tokens.len();
             state.log_tokens(tokens.len());
             state.log_metric("resp_ppl", loss.exp());
@@ -362,7 +375,12 @@ pub fn train_sft(model_path: &str) {
 
 /// Save the weights with the SFT position in the header. Once every epoch is done
 /// the position is dropped, so the next run starts a new fine-tune.
-fn save_sft(model: &mut Hierarchical, model_path: &str, state: &mut TrainingState, progress: &SftProgress) {
+fn save_sft(
+    model: &mut Hierarchical,
+    model_path: &str,
+    state: &mut TrainingState,
+    progress: &SftProgress,
+) {
     if progress.epoch > SFT_EPOCHS {
         model.progress.clear::<SftProgress>();
     } else {
@@ -429,7 +447,10 @@ pub fn validate_hierarchical(model_path: &str) {
     }
     let c_loss = c_total / windows as f32;
     let w_loss = w_total / windows as f32;
-    println!("\n── validation ({windows} windows, {:.0?}) ──", start.elapsed());
+    println!(
+        "\n── validation ({windows} windows, {:.0?}) ──",
+        start.elapsed()
+    );
     println!("  Char loss = {c_loss:.3} nats   ppl = {:.3}", c_loss.exp());
     println!("  Word loss = {w_loss:.3} nats   ppl = {:.3}", w_loss.exp());
 }
@@ -583,7 +604,8 @@ impl TrainingState {
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
         let extra_header: String = extra_cols.iter().map(|c| format!(",{c}")).collect();
-        let header = format!("step,batch,lr,loss,perplexity,ms_per_step,s_per_norm_seq{extra_header}");
+        let header =
+            format!("step,batch,lr,loss,perplexity,ms_per_step,s_per_norm_seq{extra_header}");
         if !is_new {
             if let Ok(text) = std::fs::read_to_string(&path)
                 && let Some((first, rest)) = text.split_once('\n')

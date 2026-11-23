@@ -240,6 +240,7 @@ impl<T: DeviceRepr + ValidAsZeroBits> GTensor<T> {
         );
         let n: usize = dims.iter().product();
         // SAFETY: contract above — every element is written before it is read.
+        super::graph::before_alloc(gpu);
         let buf = unsafe { gpu.stream.alloc::<T>(n) }.expect("device alloc");
         if ptr_probe::on() {
             ptr_probe::record(gpu, &buf);

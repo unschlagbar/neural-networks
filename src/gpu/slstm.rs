@@ -153,20 +153,23 @@ pub struct SlstmSaved {
     post: GpuRmsForward,
 }
 
-/// Reuse `t`'s device buffer when the shape matches, zeroing it in place; else
-/// (re)allocate a zeroed buffer. For state / BPTT channels that must start at 0.
+/// Present `t` at `dims` zeroed, reusing its device buffer when it is large enough. For
+/// state / BPTT channels that must start at 0.
 fn fit_zeros(gpu: &Gpu, t: &mut GTensor<f32>, dims: &[usize]) {
-    if t.dims() == dims {
-        t.zero_(gpu);
-    } else {
-        *t = GTensor::zeros(gpu, dims);
-    }
+    fit_uninit(gpu, t, dims);
+    t.zero_(gpu);
 }
 
-/// Reuse `t`'s device buffer when the shape matches (leaving its contents); else
-/// (re)allocate uninitialised. For outputs a kernel/GEMM overwrites in full.
+/// Present `t` at `dims`, reusing its device buffer (and its contents) when it is large
+/// enough. For outputs a kernel/GEMM overwrites in full. Never shrinking keeps the
+/// address stable across the encoder's and decoder's groups, for their graphs.
 fn fit_uninit(gpu: &Gpu, t: &mut GTensor<f32>, dims: &[usize]) {
-    if t.dims() != dims {
+    if t.dims() == dims {
+        return;
+    }
+    if t.capacity() >= dims.iter().product() {
+        t.shrink_to(dims);
+    } else {
         *t = GTensor::uninit(gpu, dims);
     }
 }
@@ -357,6 +360,19 @@ impl SLstm {
 
     /// The post-cell norm's scale, for exporting the enclosing block to a CPU
     /// `SLSTMBlock` (which still keeps the norm at block level).
+    /// Bring every bf16 weight cache up to date: each is staged only on the paths that
+    /// read it (`gemm_h` only on the per-step one).
+    pub fn restage(&mut self, gpu: &Gpu) {
+        self.gemm_x.restage(gpu, &self.wx, None);
+        self.gemm_dx.restage(gpu, &self.wx, None);
+        self.gemm_h.restage(gpu, &self.whr, None);
+    }
+
+    /// Combined generation of the bf16 weight caches; a forward at a new value restages.
+    pub fn weight_gen(&self) -> u64 {
+        [&self.gemm_x, &self.gemm_dx, &self.gemm_h].iter().map(|g| g.generation()).sum()
+    }
+
     pub fn post_norm_gamma(&self) -> &GTensor<f32> {
         &self.post_norm.gamma
     }
@@ -463,7 +479,7 @@ impl SLstm {
         g.reshape_to(&[b, t, h4]);
 
         let mut out_buf = std::mem::take(&mut self.out_buf);
-        let out = out_buf.get(gpu, &[b, t, h]);
+        let out = out_buf.get_grown(gpu, &[b, t, h]);
         phase::timed(gpu, phase::Bucket::SlstmLoopFwd, || {
             self.fwd_loop(gpu, g, slabs, out, t, carry, cache);
         });
@@ -659,7 +675,7 @@ impl SLstm {
         }
 
         let mut dy_buf = std::mem::take(&mut self.dy_buf);
-        let d_out = dy_buf.get(gpu, &[b, t, h]);
+        let d_out = dy_buf.get_grown(gpu, &[b, t, h]);
         phase::timed(gpu, phase::Bucket::SlstmCopyBwd, || {
             self.post_norm
                 .backward_saved(gpu, dy, y, post, None, d_out, cache);

@@ -616,6 +616,46 @@ pub(crate) fn json_string_field(line: &str, key: &str) -> Option<String> {
     }
 }
 
+/// `"key": ["a", "b", …]` decoded; `None` if absent or any element is not a string.
+pub(crate) fn json_string_array(line: &str, key: &str) -> Option<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut i = key_position(line, key)?;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        match bytes.get(i)? {
+            b']' => return Some(out),
+            b',' => i += 1,
+            b'"' => {
+                out.push(decode_json_string(bytes, i)?);
+                i += 1;
+                while bytes.get(i)? != &b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `"key": <unsigned integer>`.
+pub(crate) fn json_u64_field(line: &str, key: &str) -> Option<u64> {
+    let rest = line[key_position(line, key)?..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
 /// Decode a JSON string starting at the opening quote at `start`. Handles the
 /// standard escapes (`\" \\ \/ \n \r \t \b \f` and `\uXXXX`, including
 /// surrogate pairs). Returns the decoded string, or `None` if unterminated.

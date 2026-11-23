@@ -157,7 +157,18 @@ pub struct ParamArena {
 
 impl ParamArena {
     /// Move every slot into the arena, leaving each layer holding windows into it.
-    pub fn bind(gpu: &Gpu, mut slots: Vec<ParamSlot<'_>>) -> Self {
+    pub fn bind(gpu: &Gpu, slots: Vec<ParamSlot<'_>>) -> Self {
+        Self::bind_with(gpu, slots, true)
+    }
+
+    /// [`bind`](Self::bind) for a model that only runs forward: the parameters
+    /// alone. Every slot is frozen, its gradient stays unbacked and no moment is
+    /// allocated, so a stray backward fails a shape check instead of writing.
+    pub fn bind_frozen(gpu: &Gpu, slots: Vec<ParamSlot<'_>>) -> Self {
+        Self::bind_with(gpu, slots, false)
+    }
+
+    fn bind_with(gpu: &Gpu, mut slots: Vec<ParamSlot<'_>>, train: bool) -> Self {
         for s in slots.iter() {
             let n = s.param.len();
             for t in [&s.grad, &s.m, &s.v] {
@@ -176,9 +187,14 @@ impl ParamArena {
                 .map(|s| s.param.len())
                 .sum()
         };
-        let decay_end = count(ParamKind::Decay);
-        let step_end = decay_end + count(ParamKind::NoDecay);
-        let total = step_end + count(ParamKind::Frozen);
+        let total = count(ParamKind::Decay) + count(ParamKind::NoDecay) + count(ParamKind::Frozen);
+        let (decay_end, step_end) = match train {
+            true => {
+                let decay_end = count(ParamKind::Decay);
+                (decay_end, decay_end + count(ParamKind::NoDecay))
+            }
+            false => (0, 0),
+        };
         assert!(total > 0, "ParamArena::bind on a model with no parameters");
 
         for s in slots.iter_mut() {
@@ -186,7 +202,10 @@ impl ParamArena {
         }
         let param = pack(gpu, &mut slots, total, 0);
         super::trim_pool(gpu);
-        let grad = pack(gpu, &mut slots, total, 1);
+        let grad = match train {
+            true => pack(gpu, &mut slots, total, 1),
+            false => gpu.stream.alloc_zeros::<f32>(1).expect("param arena alloc"),
+        };
         // SAFETY: written before any read — every slot is repointed into it below.
         let dummy = unsafe { gpu.stream.alloc::<f32>(1) }.expect("arena dummy alloc");
         let signed_map = upload_map(gpu, true);
