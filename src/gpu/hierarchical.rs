@@ -120,20 +120,13 @@ fn new_block(gpu: &Gpu, kind: BlockKind, width: usize, resid: Option<f32>) -> Bo
     }
 }
 
-/// Whether the backbone sweep is chunked over the word axis: activations resident per
-/// block go from O(words) to O(BACKBONE_CHUNK). Requires per-chunk activation storage
-/// and a non-zero incoming state gradient on the last chunk under CARRY; pinned by
-/// `backbone_chunked_matches_unchunked` and `mlstm_chunked_backward_matches_whole`.
-const BACKBONE_CHUNKED_BACKWARD: bool = true;
-
 /// Backbone chunk length for a `words`-word window, or `words` (one chunk, the
 /// unchunked path) when chunking is off or the window already fits in one.
 fn backbone_chunk(words: usize) -> usize {
-    let c = std::env::var("GPU_BACKBONE_CHUNK")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(crate::config::BACKBONE_CHUNK);
-    if c == 0 { words } else { c.min(words).max(1) }
+    match crate::config::BACKBONE_CHUNK {
+        0 => words,
+        c => c.min(words).max(1),
+    }
 }
 
 /// `[(start, len), ...]` covering `n` rows in near-equal pieces of at most `chunk`.
@@ -185,7 +178,7 @@ mod dec_id {
 /// The replay state of one stack, the encoder's or the decoder's.
 #[derive(Default)]
 struct StackState {
-    graphs: graph::StackGraphs,
+    graphs: graph::Graphs,
     /// Whether [`Hierarchical::reserve_stacks`] ran the forward and the backward.
     reserved: [bool; 2],
     /// Weight-cache generation the stack's bf16 caches were last restaged at.
@@ -213,26 +206,69 @@ struct Scratch {
     /// The encoder stack's ping-pong pair for the group currently running: one holds
     /// the block's input, the other its output, and they swap after every block.
     enc_rect: [GTensor<f32>; 2],
+    head: DecHead,
+    /// The backbone context's gradient, `[WORDS_PER_SEQ, HC]`. Lent to the window
+    /// that computes it and handed back after the backbone backward.
+    d_o: Option<GTensor<f32>>,
+    /// Per-slice partial tables of the char-table gradient scatter.
+    scatter_part: Buf,
+}
+
+/// The decoder head of the group being decoded, each at the widest group's rows.
+struct DecHead {
+    /// `dec_norm`'s output: the head's input and the norm's own `y`.
+    hdn: GTensor<f32>,
+    /// `hdn`'s gradient, then the gathered char-row gradient.
+    d_hdn: GTensor<f32>,
+    /// The head's logits before the softcap, then their gradient.
+    raw: GTensor<f32>,
+    capped: GTensor<f32>,
+    d_capped: GTensor<f32>,
+    row_loss: GTensor<f32>,
 }
 
 impl Scratch {
-    fn new(gpu: &Gpu, hc: usize, group_cap: usize) -> Self {
-        let rect = [max_group_rows(group_cap), hc];
+    fn new(gpu: &Gpu, hc: usize, vocab: usize, group_cap: usize) -> Self {
+        let rows = max_group_rows(group_cap);
+        let rect = [rows, hc];
+        // Uninit: a window writes every row it presents before reading one.
+        let t = |dims: &[usize]| GTensor::uninit(gpu, dims);
         Self {
             enc: EncoderGroups::new(),
             dec: DecoderGroups::new(),
-            // Uninit: a window rewrites every row it presents before reading one.
-            word_embeds: GTensor::uninit(gpu, &[WORDS_PER_SEQ, hc]),
-            enc_rect: [GTensor::uninit(gpu, &rect), GTensor::uninit(gpu, &rect)],
+            word_embeds: t(&[WORDS_PER_SEQ, hc]),
+            enc_rect: [t(&rect), t(&rect)],
+            head: DecHead {
+                hdn: t(&rect),
+                d_hdn: t(&rect),
+                raw: t(&[rows, vocab]),
+                capped: t(&[rows, vocab]),
+                d_capped: t(&[rows, vocab]),
+                row_loss: t(&[rows]),
+            },
+            d_o: Some(t(&[WORDS_PER_SEQ, hc])),
+            scatter_part: Buf::new(),
         }
     }
 
     /// Device bytes this holds for the whole run, independent of the window.
     fn fixed_bytes(&self) -> usize {
-        [&self.word_embeds, &self.enc_rect[0], &self.enc_rect[1]]
-            .iter()
-            .map(|t| t.capacity() * size_of::<f32>())
-            .sum()
+        let h = &self.head;
+        [
+            &self.word_embeds,
+            &self.enc_rect[0],
+            &self.enc_rect[1],
+            &h.hdn,
+            &h.d_hdn,
+            &h.raw,
+            &h.capped,
+            &h.d_capped,
+            &h.row_loss,
+        ]
+        .into_iter()
+        .chain(&self.d_o)
+        .map(|t| t.capacity() * size_of::<f32>())
+        .sum()
     }
 
     /// Present both halves of the encoder pair at one group's rectangle.
@@ -547,9 +583,11 @@ pub struct Hierarchical {
     reset_mask: Option<(CudaSlice<i32>, u64)>,
     /// The backbone's forward and backward sweeps, each one graph. See
     /// [`sweep_plan`](Self::sweep_plan).
-    sweep_graphs: graph::GraphCache,
+    sweep_graphs: graph::Graphs,
     /// Span lengths of the widest sweep seen: the only one graphed.
     sweep_shape: Vec<usize>,
+    /// Weight-cache generation the backbone's bf16 caches were last restaged at.
+    bb_restaged: Option<u64>,
     /// The encoder's and the decoder's stack-pass graphs. See [`run_stack`](Self::run_stack).
     enc_stack: StackState,
     dec_stack: StackState,
@@ -574,7 +612,7 @@ fn hash_dbg(gpu: &Gpu, name: &str, t: &GTensor<f32>) {
     );
 }
 
-/// Environment switches, resolved once when the model is built.
+/// Diagnostic switches from the environment, and the offload setting.
 #[derive(Clone, Copy, Default)]
 struct Flags {
     /// `GPU_PROF=1` — per-phase timings (each mark syncs the stream).
@@ -582,8 +620,8 @@ struct Flags {
     /// `GPU_MEM=1` — device memory in use after each phase.
     mem: bool,
     /// Park the backbone's saved activations in host memory between forward and
-    /// backward, trading (overlapped) PCIe for device memory. **On by default**;
-    /// `GPU_NO_OFFLOAD=1` forces the all-resident path.
+    /// backward, trading (overlapped) PCIe for device memory. Evaluation turns it
+    /// off with [`Hierarchical::set_offload`].
     offload: bool,
 }
 
@@ -592,7 +630,7 @@ impl Flags {
         Self {
             prof: std::env::var("GPU_PROF").is_ok(),
             mem: std::env::var("GPU_MEM").is_ok(),
-            offload: std::env::var("GPU_NO_OFFLOAD").is_err(),
+            offload: true,
         }
     }
 }
@@ -720,8 +758,9 @@ impl Hierarchical {
             offload: None,
             bb_bufs: BackboneBufs::default(),
             reset_mask: None,
-            sweep_graphs: graph::GraphCache::default(),
+            sweep_graphs: graph::Graphs::default(),
             sweep_shape: Vec::new(),
+            bb_restaged: None,
             enc_stack: StackState::default(),
             dec_stack: StackState::default(),
         };
@@ -762,8 +801,8 @@ impl Hierarchical {
     }
 
     /// Keep the backbone blocks' frames in pinned host memory between forward and
-    /// backward (unless `GPU_NO_OFFLOAD=1`), through one [`Offload`] every backbone block
-    /// shares.
+    /// backward (unless [`set_offload`](Self::set_offload) turned it off), through one
+    /// [`Offload`] every backbone block shares.
     fn enable_backbone_offload(&mut self, gpu: &Gpu) {
         if !self.flags.offload {
             return;
@@ -801,8 +840,7 @@ impl Hierarchical {
     fn bb_rows_max(&self) -> usize {
         match self.bb_chunk {
             Some(c) => c.clamp(1, WORDS_PER_SEQ),
-            None if BACKBONE_CHUNKED_BACKWARD => backbone_chunk(WORDS_PER_SEQ).max(1),
-            None => WORDS_PER_SEQ,
+            None => backbone_chunk(WORDS_PER_SEQ).max(1),
         }
     }
 
@@ -1194,9 +1232,6 @@ impl Hierarchical {
         given: Option<Given>,
     ) -> f32 {
         let doc_starts = mem::take(&mut self.doc_starts);
-        for blk in self.bb_blocks.iter_mut() {
-            blk.graph_window_start();
-        }
         self.sweep_graphs.window_start();
         self.enc_stack.graphs.window_start();
         self.dec_stack.graphs.window_start();
@@ -1231,7 +1266,7 @@ impl Hierarchical {
 
         let need = [true, grad];
         let ready = |st: &StackState| (0..2).all(|d| st.reserved[d] || !need[d]);
-        if graph::enabled() && self.group_cap() != 0 && !(ready(&self.enc_stack) && ready(&self.dec_stack)) {
+        if self.group_cap() != 0 && !(ready(&self.enc_stack) && ready(&self.dec_stack)) {
             self.reserve_stacks(gpu, &mut sc, &cache, grad);
         }
         let (enc_rows, d_given) = match given {
@@ -1300,8 +1335,9 @@ impl Hierarchical {
 
         self.bb_bufs = match d_o {
             Some(d_o) => {
-                        let bufs = self.backbone_backward(gpu, bb, &sc.word_embeds, &d_o, dw, &cache);
-                        let d_embeds = bufs.d_embeds.expect("backbone backward wrote d_embeds");
+                let bufs = self.backbone_backward(gpu, bb, &sc.word_embeds, &d_o, dw, &cache);
+                sc.d_o = Some(d_o);
+                let d_embeds = bufs.d_embeds.expect("backbone backward wrote d_embeds");
                 match d_given {
                     Back::Out(Some(out)) => {
                         out.shrink_to(&[dw, hc]);
@@ -1310,7 +1346,7 @@ impl Hierarchical {
                     Back::Out(None) => {}
                     Back::Encoder => {
                         self.encoder_backward(gpu, d_embeds, &mut sc, &cache);
-                                    }
+                    }
                     Back::Split(rows, d) => {
                         // The given rows' gradient leaves; the encoder gets the rest.
                         let mut all = d_embeds.to_host(gpu).data;
@@ -1364,7 +1400,7 @@ impl Hierarchical {
     fn take_window_scratch(&mut self, gpu: &Gpu) -> (Scratch, TrainingCache) {
         let hc = self.cfg.hc;
         let sc = self.scratch.take().unwrap_or_else(|| {
-            let sc = Scratch::new(gpu, hc, self.group_cap());
+            let sc = Scratch::new(gpu, hc, self.dec_head.output_size(), self.group_cap());
             if self.flags.mem {
                 let mib = |b: usize| b as f64 / (1 << 20) as f64;
                 println!(
@@ -1509,7 +1545,7 @@ impl Hierarchical {
     }
 
     /// Run one encoder or decoder stack pass over `sc.enc_rect` at `[words, tmax]`
-    /// as a replayed graph where it can (see [`graph::StackGraphs`]). `body` runs the
+    /// as a replayed graph where it can (see [`graph`]). `body` runs the
     /// blocks; on a replay it runs with [`graph::Sweep::Dry`], advancing only their
     /// host-side state, so it must launch nothing but block calls.
     fn run_stack(
@@ -1541,7 +1577,7 @@ impl Hierarchical {
             for blk in blocks.iter() {
                 blk.sweep_parts(gpu, backward, &mut parts);
             }
-            let plan = state.graphs.plan(backward, &parts);
+            let plan = state.graphs.plan(&parts);
             state.graphs.run(gpu, plan, || body(self, sc));
         } else {
             body(self, sc);
@@ -1581,16 +1617,16 @@ impl Hierarchical {
         }
     }
 
-    /// Forget the stacks' graphs after their buffers were released; the next window
-    /// reserves again.
+    /// Their buffers were released: the next window reserves them again.
     fn forget_stacks(&mut self) {
-        self.enc_stack = StackState::default();
-        self.dec_stack = StackState::default();
+        for st in [&mut self.enc_stack, &mut self.dec_stack] {
+            st.reserved = [false; 2];
+        }
     }
 
-    /// Outcomes of the encoder's and the decoder's stack-pass graphs so far.
-    pub fn stack_graph_stats(&self) -> [graph::StackStats; 2] {
-        [self.enc_stack.graphs.stats(), self.dec_stack.graphs.stats()]
+    /// Outcomes of the encoder's, the decoder's and the backbone sweep's graphs so far.
+    pub fn graph_stats(&self) -> [graph::Stats; 3] {
+        [self.enc_stack.graphs.stats(), self.dec_stack.graphs.stats(), self.sweep_graphs.stats()]
     }
 
     /// PHASE 1 — encode every word, one dense rectangle per length group, into
@@ -1648,8 +1684,7 @@ impl Hierarchical {
     fn backbone_spans(&self, dw: usize, doc_starts: &[usize]) -> Vec<BbSpan> {
         let chunk = match self.bb_chunk {
             Some(c) => c.min(dw).max(1),
-            None if BACKBONE_CHUNKED_BACKWARD => backbone_chunk(dw),
-            None => dw,
+            None => backbone_chunk(dw),
         };
         let mut starts: Vec<usize> = doc_starts
             .iter()
@@ -1811,62 +1846,50 @@ impl Hierarchical {
         if !backward && lens.iter().sum::<usize>() > self.sweep_shape.iter().sum::<usize>() {
             self.sweep_shape.clone_from(&lens);
         }
-        let Some(off) = &self.offload else {
-            self.sweep_graphs.skip(backward);
-            return graph::Plan::Eager;
-        };
-        let eligible = graph::enabled()
-            && lens == self.sweep_shape
-            && self.bb_blocks.iter().all(|b| b.graphable());
-        if !eligible {
-            self.sweep_graphs.skip(backward);
+        if self.offload.is_none() || lens != self.sweep_shape || !self.bb_blocks.iter().all(|b| b.graphable()) {
             return graph::Plan::Eager;
         }
+        // A replay restages nothing, so every cache is brought up to date here
+        // whenever a weight changed since (an optimizer step, a load).
+        let weights = self.bb_blocks.iter().fold(0u64, |s, b| s.wrapping_add(b.weight_gen()));
+        if self.bb_restaged != Some(weights) {
+            for blk in self.bb_blocks.iter_mut() {
+                blk.restage(gpu);
+            }
+            self.bb_restaged = Some(weights);
+        }
         let wh = self.cfg.wh;
-        let mut parts = ends.to_vec();
+        let mut parts = vec![u64::from(backward)];
+        parts.extend(ends);
         parts.push(dev_addr(gpu, hb_a.get(gpu, &[1, rows_max, wh])));
         parts.push(dev_addr(gpu, hb_b.get(gpu, &[1, rows_max, wh])));
         parts.extend(spans.iter().flat_map(|s| [s.c0 as u64, s.len as u64]));
         parts.push(self.reset_mask.as_ref().map_or(0, |m| m.1));
         parts.extend(cache.temps.signature());
-        off.borrow().graph_parts(&mut parts);
-        let mut weights = 0;
+        self.offload.as_ref().expect("checked above").borrow().graph_parts(&mut parts);
         for b in &self.bb_blocks {
             b.sweep_parts(gpu, backward, &mut parts);
-            weights += b.weight_gen();
         }
-        self.sweep_graphs.plan(backward, &parts, weights)
+        self.sweep_graphs.plan(&parts)
     }
 
     /// Run `body`, one backbone sweep, as `plan` says: as it is, under capture into
     /// one graph, or as that graph's launch with the blocks only advancing their
     /// host-side state.
     fn run_sweep(&mut self, gpu: &Gpu, plan: graph::Plan, body: impl FnOnce(&mut Self)) {
-        let off = self.offload.clone();
-        match plan {
-            graph::Plan::Eager => body(self),
-            graph::Plan::Capture(key) => {
-                let off = off.expect("sweep graphs need the offload");
-                off.borrow_mut().sweep_begin(gpu);
-                graph::set_sweep(graph::Sweep::Capturing);
-                graph::begin_capture(gpu);
-                body(self);
-                off.borrow_mut().sweep_end(gpu);
-                graph::set_sweep(graph::Sweep::Off);
-                self.sweep_graphs.captured(gpu, key);
-            }
-            graph::Plan::Replay(key) => {
-                let off = off.expect("sweep graphs need the offload");
-                off.borrow_mut().sweep_begin(gpu);
-                self.sweep_graphs.replay(gpu, key);
-                off.borrow_mut().set_dry(true);
-                graph::set_sweep(graph::Sweep::Dry);
-                body(self);
-                graph::set_sweep(graph::Sweep::Off);
-                off.borrow_mut().sweep_end(gpu);
-                off.borrow_mut().set_dry(false);
-            }
+        if matches!(plan, graph::Plan::Eager) {
+            return body(self);
         }
+        let off = self.offload.clone().expect("sweep graphs need the offload");
+        off.borrow_mut().sweep_begin(gpu);
+        off.borrow_mut().set_dry(matches!(plan, graph::Plan::Replay(_)));
+        let mut graphs = mem::take(&mut self.sweep_graphs);
+        graphs.run(gpu, plan, || {
+            body(self);
+            off.borrow_mut().sweep_end(gpu);
+        });
+        self.sweep_graphs = graphs;
+        off.borrow_mut().set_dry(false);
     }
 
     /// Clear the shared offload stack and size it for this window's sweep: one frame per
@@ -1922,7 +1945,12 @@ impl Hierarchical {
         };
         gpu.stream.memset_zeros(&mut acc).expect("zero loss_acc");
 
-        let mut d_o = grad.then(|| GTensor::zeros(gpu, &[dw, hc]));
+        let mut d_o = grad.then(|| {
+            let mut d = sc.d_o.take().expect("the previous window handed d_o back");
+            d.shrink_to(&[dw, hc]);
+            d.zero_(gpu);
+            d
+        });
         let mut dec_rows_max = 0usize;
         for g in 0..sc.dec.len() {
             let (n_words, padded, tmax, rows, n_chars) = {
@@ -1942,24 +1970,31 @@ impl Hierarchical {
             };
             dec_rows_max = dec_rows_max.max(rows);
             self.build_decoder_input(gpu, sc, o, n_words, tmax, rows, n_chars);
-            let (capped, hdn) = self.decoder_stack_forward(gpu, sc, n_words, padded, tmax, cache);
+            self.decoder_stack_forward(gpu, sc, n_words, padded, tmax, cache);
             if let Some(out) = self.probe.as_mut() {
-                score_group(&sc.dec.group(g), &capped.to_host(gpu).data, out);
+                score_group(&sc.dec.group(g), &sc.head.capped.to_host(gpu).data, out);
             }
 
-            let (_, mut d_capped) = ops::masked_softmax_ce_u32_into(
+            let h = &mut sc.head;
+            h.d_capped.shrink_to(h.capped.dims());
+            h.row_loss.shrink_to(&[h.capped.rows()]);
+            ops::masked_softmax_ce_u32_into(
                 gpu,
-                &capped,
+                &h.capped,
                 &self.ids.list(dec_id::TARGETS),
                 &self.ids.list(dec_id::MASK),
                 inv,
+                &mut h.d_capped,
+                &mut h.row_loss,
                 Some(&mut acc),
             );
-            let d_capped = match &mut self.distill {
-                Distill::Off => Some(d_capped),
+            let backward = match &mut self.distill {
+                Distill::Off => true,
                 Distill::Record(out) => {
-                    out.push(d_capped);
-                    None
+                    let mut t = GTensor::uninit(gpu, h.d_capped.dims());
+                    t.copy_from(gpu, &h.d_capped);
+                    out.push(t);
+                    false
                 }
                 Distill::Apply(targets, alpha) => {
                     let mut t = targets
@@ -1967,22 +2002,20 @@ impl Hierarchical {
                         .expect("fewer recorded decoder groups than this window has");
                     assert_eq!(
                         t.dims(),
-                        d_capped.dims(),
+                        h.d_capped.dims(),
                         "distillation group shapes differ"
                     );
                     ops::scale_(gpu, &mut t, -*alpha);
-                    ops::add_assign(gpu, &mut d_capped, &t);
-                    Some(d_capped)
+                    ops::add_assign(gpu, &mut h.d_capped, &t);
+                    true
                 }
             };
 
             self.timer.accum(gpu, "decoder fwd");
 
-            if let (Some(d_o), Some(d_capped)) = (d_o.as_mut(), d_capped) {
-                self.decoder_stack_backward(
-                    gpu, sc, &d_capped, &capped, &hdn, n_words, padded, tmax, cache,
-                );
-                self.scatter_decoder_grads(gpu, &sc.enc_rect[0], d_o, n_words, tmax, n_chars);
+            if let (Some(d_o), true) = (d_o.as_mut(), backward) {
+                self.decoder_stack_backward(gpu, sc, n_words, padded, tmax, cache);
+                self.scatter_decoder_grads(gpu, sc, d_o, n_words, tmax, n_chars);
             }
 
             self.timer.accum(gpu, "decoder bwd");
@@ -2042,11 +2075,10 @@ impl Hierarchical {
         );
     }
 
-    /// Decoder blocks → norm → head → softcap, returning the capped `[rows, vocab]`
-    /// logits (kept: the softcap backward needs its own output) and `dec_norm`'s
-    /// output — which is both the head's `x` and the norm's own `y`, so holding it
-    /// here spares the head a saved copy of its input. The blocks run over the padded
-    /// `[padded, tmax]` rectangle in `sc.enc_rect`, the rest over the real words.
+    /// Decoder blocks → norm → head → softcap into `sc.head`: `hdn` (the head's `x`
+    /// and the norm's own `y`) and the capped `[rows, vocab]` logits, which the softcap
+    /// backward reads. The blocks run over the padded `[padded, tmax]` rectangle in
+    /// `sc.enc_rect`, the rest over the real words.
     fn decoder_stack_forward(
         &mut self,
         gpu: &Gpu,
@@ -2055,7 +2087,7 @@ impl Hierarchical {
         padded: usize,
         tmax: usize,
         cache: &TrainingCache,
-    ) -> (GTensor<f32>, GTensor<f32>) {
+    ) {
         let hc = self.cfg.hc;
         sc.fit_rect(&[padded, tmax, hc]);
         self.run_stack(gpu, Stack::DecForward, sc, [padded, tmax], cache, |m, sc| {
@@ -2065,40 +2097,41 @@ impl Hierarchical {
                 sc.enc_rect.swap(0, 1);
             }
         });
-        let rows = n_g * tmax;
+        let (rows, vocab) = (n_g * tmax, self.dec_head.output_size());
         let hd = GTensor::view(gpu, &sc.enc_rect[0].buf, 0, &[rows, hc]);
-        let hdn = self.dec_norm.forward_alloc(gpu, &hd);
-        let mut logits = GTensor::uninit(gpu, &[rows, self.dec_head.output_size()]);
-        self.dec_head.forward_shared(gpu, &hdn, &mut logits);
-        (ops::softcap_forward(gpu, &logits, self.cfg.cap), hdn)
+        let h = &mut sc.head;
+        h.hdn.shrink_to(&[rows, hc]);
+        self.dec_norm.forward(gpu, &hd, &mut h.hdn);
+        h.raw.shrink_to(&[rows, vocab]);
+        self.dec_head.forward_shared(gpu, &h.hdn, &mut h.raw);
+        h.capped.shrink_to(&[rows, vocab]);
+        ops::softcap_forward_into(gpu, &h.raw, &mut h.capped, self.cfg.cap);
     }
 
-    /// The mirror of [`decoder_stack_forward`](Self::decoder_stack_forward), leaving
-    /// the gradient of the decoder's padded `[rows, HC]` input in `sc.enc_rect[0]`.
-    #[allow(clippy::too_many_arguments)]
+    /// The mirror of [`decoder_stack_forward`](Self::decoder_stack_forward), from the
+    /// capped logits' gradient in `sc.head.d_capped`, leaving the gradient of the
+    /// decoder's padded `[rows, HC]` input in `sc.enc_rect[0]`.
     fn decoder_stack_backward(
         &mut self,
         gpu: &Gpu,
         sc: &mut Scratch,
-        d_capped: &GTensor<f32>,
-        capped: &GTensor<f32>,
-        hdn: &GTensor<f32>,
         n_g: usize,
         padded: usize,
         tmax: usize,
         cache: &TrainingCache,
     ) {
         let hc = self.cfg.hc;
-        let d_logits = ops::softcap_backward(gpu, d_capped, capped, self.cfg.cap);
-        let d_hdn = self
-            .dec_head
-            .backward_alloc_with_x(gpu, hdn, &d_logits, cache);
-        let d_hd_flat = self.dec_norm.backward_alloc(gpu, &d_hdn, hdn, cache);
+        let h = &mut sc.head;
+        ops::softcap_backward_into(gpu, &h.d_capped, &h.capped, &mut h.raw, self.cfg.cap);
+        h.d_hdn.shrink_to(h.hdn.dims());
+        self.dec_head.backward_with_x(gpu, &h.hdn, &h.raw, &mut h.d_hdn, 0.0, cache);
         // Padding words get a zero gradient, so they add nothing to the weights'.
         let rows = padded * tmax;
         sc.fit_rect(&[rows, hc]);
         sc.enc_rect[0].zero_(gpu);
-        GTensor::view(gpu, &sc.enc_rect[0].buf, 0, &[n_g * tmax, hc]).copy_from(gpu, &d_hd_flat);
+        let mut d_hd = GTensor::view(gpu, &sc.enc_rect[0].buf, 0, &[n_g * tmax, hc]);
+        self.dec_norm.backward(gpu, &sc.head.d_hdn, &sc.head.hdn, &mut d_hd, cache);
+        drop(d_hd);
         sc.fit_rect(&[padded, tmax, hc]);
         self.run_stack(gpu, Stack::DecBackward, sc, [padded, tmax], cache, |m, sc| {
             for blk in m.dec_blocks.iter_mut().rev() {
@@ -2115,13 +2148,14 @@ impl Hierarchical {
     fn scatter_decoder_grads(
         &mut self,
         gpu: &Gpu,
-        d_dec_in: &GTensor<f32>,
+        sc: &mut Scratch,
         d_o: &mut GTensor<f32>,
         n_g: usize,
         tmax: usize,
         n_chars: usize,
     ) {
         let hc = self.cfg.hc;
+        let d_dec_in = &sc.enc_rect[0];
         ops::pack_rows_u32(
             gpu,
             d_o,
@@ -2131,8 +2165,11 @@ impl Hierarchical {
             0,
             n_g,
         );
-        let d_char = ops::embedding_gather_u32(
+        let d_char = &mut sc.head.d_hdn;
+        d_char.shrink_to(&[n_chars, hc]);
+        ops::embedding_gather_u32_into(
             gpu,
+            d_char,
             d_dec_in,
             &self.ids.list(dec_id::CHAR_ROWS),
             n_chars,
@@ -2143,8 +2180,9 @@ impl Hierarchical {
             &mut self.dtable,
             &self.ids.list(dec_id::CHAR_IDS),
             n_chars,
-            &d_char,
+            d_char,
             hc,
+            &mut sc.scatter_part,
         );
     }
 
@@ -2264,6 +2302,7 @@ impl Hierarchical {
                 n_words * tmax,
                 &sc.enc_rect[0],
                 hc,
+                &mut sc.scatter_part,
             );
         }
         self.timer.mark(gpu, "encoder bwd");

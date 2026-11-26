@@ -506,6 +506,7 @@ impl AudioEncoder {
                     s.rows,
                     &d_rows,
                     c.hidden,
+                    &mut super::Buf::new(),
                 );
                 ops::add_assign(gpu, &mut dx, &GTensor::view(gpu, &d_table.buf, 0, &[n, c.hidden]));
                 if c.seg_word {
@@ -550,7 +551,7 @@ impl AudioEncoder {
         self.seg_out.backward(gpu, &d_raw, &mut d_ends, cache);
 
         let mut dx = GTensor::zeros(gpu, &[s.rows, c.hidden]);
-        ops::embedding_scatter_add_u32(gpu, &mut dx, &s.last.slice(..), s.n_seg, &d_ends, c.hidden);
+        ops::embedding_scatter_add_u32(gpu, &mut dx, &s.last.slice(..), s.n_seg, &d_ends, c.hidden, &mut super::Buf::new());
         dx.reshape_to(&[s.n_seg, s.steps, c.hidden]);
         let whole = Resets::default();
         for blk in self.seg_blocks.iter_mut().rev() {

@@ -13,57 +13,6 @@ use cudarc::driver::{
 use super::Gpu;
 use crate::tensor::{MAX_RANK, Tensor};
 
-/// Records the device address of every `uninit` allocation, so a run can be checked
-/// for pointer stability across steps — i.e. how much of the allocator traffic the
-/// per-layer buffer reuse is actually catching.
-pub mod ptr_probe {
-    use super::{CudaSlice, Gpu};
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-
-    static SEQ: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
-
-    pub fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("GPU_PTR_PROBE").is_ok_and(|v| v != "0"))
-    }
-
-    pub fn record<T>(gpu: &Gpu, buf: &CudaSlice<T>) {
-        if !on() {
-            return;
-        }
-        use cudarc::driver::DevicePtr;
-        let (p, _g) = buf.device_ptr(&gpu.stream);
-        SEQ.get_or_init(|| Mutex::new(Vec::new()))
-            .lock()
-            .unwrap()
-            .push(p);
-    }
-
-    /// Split the recorded addresses into `steps` equal parts and report, for each
-    /// consecutive pair, how often the same allocation index yields the same address.
-    pub fn dump(steps: usize) {
-        if !on() {
-            return;
-        }
-        let v = SEQ.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
-        let n = v.len() / steps;
-        println!("ptr_probe: {} allocs total, {} per step", v.len(), n);
-        for s in 1..steps {
-            let (a, b) = (&v[(s - 1) * n..s * n], &v[s * n..(s + 1) * n]);
-            let same = a.iter().zip(b).filter(|(x, y)| x == y).count();
-            println!(
-                "  step {} vs {}: {}/{} identical addresses ({:.1}%)",
-                s - 1,
-                s,
-                same,
-                n,
-                100.0 * same as f64 / n as f64
-            );
-        }
-    }
-}
-
 /// A device allocation, or a non-owning window into a larger one.
 pub struct GBuf<T> {
     slice: ManuallyDrop<CudaSlice<T>>,
@@ -76,6 +25,19 @@ impl<T> GBuf<T> {
             slice: ManuallyDrop::new(slice),
             owned: true,
         }
+    }
+
+    /// An uninitialized device allocation of `len` elements. Its free is counted
+    /// (see [`graph::freed`](super::graph::freed)).
+    ///
+    /// # Safety
+    /// Every element must be written before it is read.
+    pub unsafe fn alloc(gpu: &Gpu, len: usize) -> Self
+    where
+        T: DeviceRepr,
+    {
+        super::graph::before_alloc();
+        Self::owned(unsafe { gpu.stream.alloc::<T>(len) }.expect("device alloc"))
     }
 
     /// A window of `len` elements at element offset `off` in `base`.
@@ -118,7 +80,9 @@ impl<T> Drop for GBuf<T> {
     fn drop(&mut self) {
         // SAFETY: the only take, and the field is never read again.
         let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
-        if !self.owned {
+        if self.owned {
+            super::graph::freed();
+        } else {
             // Gives up the handle without freeing what the arena owns.
             let _ = slice.leak();
         }
@@ -240,11 +204,8 @@ impl<T: DeviceRepr + ValidAsZeroBits> GTensor<T> {
         );
         let n: usize = dims.iter().product();
         // SAFETY: contract above — every element is written before it is read.
-        super::graph::before_alloc(gpu);
+        super::graph::before_alloc();
         let buf = unsafe { gpu.stream.alloc::<T>(n) }.expect("device alloc");
-        if ptr_probe::on() {
-            ptr_probe::record(gpu, &buf);
-        }
         let mut shape = [0usize; MAX_RANK];
         shape[..dims.len()].copy_from_slice(dims);
         Self {

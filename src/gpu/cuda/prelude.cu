@@ -21,21 +21,10 @@ __device__ __forceinline__ void slab_st(slab_t* p, long long i, float v) { p[i] 
 #endif
 
 // STORAGE dtype of the sLSTM's STABILIZER-carrying saved tensors: `c`, `n`, their
-// entry values, and `i_prime`/`f_prime`. Separate from `slab_t` because the two are
-// different bets. The `slab_t` group is bounded by construction (a tanh, a sigmoid, a
-// normalized ratio); this group carries the exp(-m) scale, which is what keeps the
-// recurrence from overflowing, and an absolute error in an exponent is a
-// multiplicative error in the value it guards.
-#ifdef STATE_BF16
-typedef __nv_bfloat16 state_t;
-__device__ __forceinline__ float state_ld(const state_t* p, long long i) {
-    return __bfloat162float(p[i]);
-}
-__device__ __forceinline__ void state_st(state_t* p, long long i, float v) {
-    p[i] = __float2bfloat16(v);
-}
-#else
+// entry values, and `i_prime`/`f_prime`. fp32, unlike `slab_t`: the `slab_t` group is
+// bounded by construction (a tanh, a sigmoid, a normalized ratio); this group carries
+// the exp(-m) scale that keeps the recurrence from overflowing, and an absolute error
+// in an exponent is a multiplicative error in the value it guards.
 typedef float state_t;
 __device__ __forceinline__ float state_ld(const state_t* p, long long i) { return p[i]; }
 __device__ __forceinline__ void state_st(state_t* p, long long i, float v) { p[i] = v; }
-#endif

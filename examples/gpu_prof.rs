@@ -158,8 +158,8 @@ fn main() {
         let (b, t, h) = (1usize, 2047usize, 512usize);
         let h4 = 4 * h;
         let act = || SlabBuf::new(&gpu, &[b, t, h]);
-        let state = || SlabBuf::new_width(&gpu, &[b, t, h], gpu.kernels.state_bf16);
-        let entry = || SlabBuf::new_width(&gpu, &[b, h], gpu.kernels.state_bf16);
+        let state = || SlabBuf::new_width(&gpu, &[b, t, h], false);
+        let entry = || SlabBuf::new_width(&gpu, &[b, h], false);
         let mut slabs = SlstmSlabs {
             c_entry: entry(),
             n_entry: entry(),

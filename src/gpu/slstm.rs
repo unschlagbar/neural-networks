@@ -25,36 +25,10 @@ const FUSED_MIN_T: usize = 32;
 /// Above this batch the time-fused path stops paying and the per-step path wins.
 const FUSED_MAX_B: usize = 32;
 
-/// Whether the sLSTM's own weight gradients are held at bf16 precision
-/// (`SLSTM_BF16_GRAD=1`), matching FlashRNN's `dR`/`db`.
-fn grad_bf16(gpu: &Gpu) -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLSTM_BF16_GRAD").as_deref() == Ok("1"))
-        && gpu.kernels.has_bf16
-}
-
-/// The time-fused T-loop (`slstm_fused_time` / `_bwd`): the whole forward or
-/// backward sequence as ONE cooperative launch instead of two launches per
-/// timestep. **On by default**; `SLSTM_NO_FUSED_TIME=1` forces the per-step path,
-/// which is the A/B baseline and the fallback if a driver ever mis-schedules a
-/// cooperative grid.
-fn fused_time_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLSTM_NO_FUSED_TIME").is_err())
-}
-
 /// Narrowest batch the batch-parallel fused path takes. The mma M axis is 16 rows
 /// wide, so below a couple of tiles the contraction is mostly padding and the
 /// per-step cuBLAS call is doing the same thing with less setup.
 const SB_MIN_B: usize = 32;
-
-/// The batch-parallel fused T-loop (`slstm_batched_fwd`). **On by default**;
-/// `SLSTM_NO_BATCHED=1` forces the per-step path, which is the A/B baseline.
-fn batched_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLSTM_NO_BATCHED").is_err())
-}
 
 pub struct SLstm {
     input: usize,
@@ -76,17 +50,13 @@ pub struct SLstm {
     mbcat: GTensor<f32>,
     vbcat: GTensor<f32>,
 
-    /// Per-instance override of the time-fused path. `None` follows the global
-    /// default (see [`fused_time_enabled`]); `Some(false)` pins this cell to the
-    /// per-step loop and `Some(true)` to the fused one. The env flag is read through
-    /// a `OnceLock`, so a test that needs BOTH paths in one process sets this — and
-    /// it must set it on both cells, since the default alone no longer distinguishes
-    /// them.
+    /// Pins the time-fused path on or off, for tests and benchmarks that compare
+    /// both. `None` picks by shape (see [`fuses_at`](Self::fuses_at)).
     pub force_fused_time: Option<bool>,
 
-    /// Per-instance override of the batch-parallel fused path (`slstm_batched_fwd`),
-    /// the mma-based twin of the time-fused one for wide batches. `None` follows the
-    /// global default (see [`batched_enabled`]).
+    /// Pins the batch-parallel fused path (`slstm_batched_fwd`), the mma-based twin of
+    /// the time-fused one for wide batches. `None` picks by shape (see
+    /// [`batches_at`](Self::batches_at)).
     pub force_batched: Option<bool>,
 
     /// Continue the previous call's recurrence instead of starting from zero.
@@ -382,17 +352,17 @@ impl SLstm {
     /// kernel-matched width for the plain activations — see `SlstmSlabs` and `gpu::bf16`.
     pub fn carve(&self, gpu: &Gpu, f: &mut Frame, b: usize, t: usize) -> SlstmSaved {
         let (h, n) = (self.hidden, b * t);
-        let (st, sl) = (gpu.kernels.state_bf16, gpu.kernels.slab_bf16);
+        let sl = gpu.kernels.slab_bf16;
         SlstmSaved {
             g: f.f32(gpu, &[b, t, 4 * h]),
             slabs: SlstmSlabs {
                 // `c_entry`/`n_entry` hold one timestep, not the sweep.
-                c_entry: f.slab(gpu, &[b, h], st),
-                n_entry: f.slab(gpu, &[b, h], st),
-                i_prime: f.slab(gpu, &[b, t, h], st),
-                f_prime: f.slab(gpu, &[b, t, h], st),
-                c: f.slab(gpu, &[b, t, h], st),
-                n: f.slab(gpu, &[b, t, h], st),
+                c_entry: f.slab(gpu, &[b, h], false),
+                n_entry: f.slab(gpu, &[b, h], false),
+                i_prime: f.slab(gpu, &[b, t, h], false),
+                f_prime: f.slab(gpu, &[b, t, h], false),
+                c: f.slab(gpu, &[b, t, h], false),
+                n: f.slab(gpu, &[b, t, h], false),
                 zt: f.slab(gpu, &[b, t, h], sl),
                 ot: f.slab(gpu, &[b, t, h], sl),
                 h_prev: f.slab(gpu, &[b, t, h], sl),
@@ -723,14 +693,6 @@ impl SLstm {
             ops::add_col_sum(gpu, dbcat, dg, &cache.temps);
         });
 
-        if grad_bf16(gpu) {
-            let Self {
-                dwx, dwhr, dbcat, ..
-            } = self;
-            for t in [dwx, dwhr, dbcat] {
-                ops::quantize_bf16_(gpu, t);
-            }
-        }
         dx.reshape_to(&[b, t, inp]);
     }
 
@@ -895,18 +857,18 @@ impl SLstm {
         (min_n, max_c, max_ratio)
     }
 
-    /// Continue the previous call's recurrence rather than starting from zero.
+    /// Whether a `[B, T, H]` sweep takes the **time-fused** path.
     pub fn fuses_at(&self, b: usize, t: usize) -> bool {
         t >= FUSED_MIN_T
             && self
                 .force_fused_time
-                .unwrap_or_else(|| fused_time_enabled() && b <= FUSED_MAX_B)
+                .unwrap_or(b <= FUSED_MAX_B)
     }
 
     /// Whether a `[B, T, H]` sweep takes the **batch-parallel** fused path.
     pub fn batches_at(&self, gpu: &Gpu, b: usize) -> bool {
         self.force_batched.unwrap_or_else(|| {
-            batched_enabled() && b >= SB_MIN_B && ops::slstm_batched_pays(gpu, self.hidden, b)
+            b >= SB_MIN_B && ops::slstm_batched_pays(gpu, self.hidden, b)
         })
     }
 

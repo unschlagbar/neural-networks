@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use cudarc::cublas::CudaBlas;
-use cudarc::cublas::sys::{cublasMath_t, cublasSetMathMode};
 use cudarc::cublaslt::CudaBlasLT;
 use cudarc::driver::{CudaContext, CudaStream};
 
@@ -34,23 +33,16 @@ pub mod word_groups;
 pub use arena::{ParamArena, ParamKind, ParamSlot};
 pub use bf16::Slab;
 pub use buf::{Buf, SlabSlot};
-pub use gtensor::GTensor;
+pub use gtensor::{GBuf, GTensor};
 use kernels::Kernels;
 pub use offload::{Frame, FrameStack, SharedFrames};
 pub use temp::{Temp, TempCache};
-
-/// Whether host waits park the thread instead of spinning. On unless
-/// `GPU_SPIN_SYNC` is set, which restores the driver's default busy-wait.
-pub fn blocking_sync() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GPU_SPIN_SYNC").is_err())
-}
 
 /// Flags for an event the host will wait on with `synchronize`. The context's
 /// scheduling policy does not reach `cuEventSynchronize` — an event spins unless it
 /// was *created* with `CU_EVENT_BLOCKING_SYNC` — so host-waited events need this.
 pub fn host_wait_event_flags() -> Option<cudarc::driver::sys::CUevent_flags> {
-    blocking_sync().then_some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)
+    Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)
 }
 
 /// A live CUDA device: the context, its default stream, a cuBLAS handle, and the
@@ -125,18 +117,16 @@ impl Gpu {
         // is a single stream, so program order *is* the synchronization. Must happen
         // before any allocation — the flag only affects slices created after it.
         unsafe { context.disable_event_tracking() };
-        if blocking_sync() {
-            context
-                .set_blocking_synchronize()
-                .map_err(|e| format!("setting blocking sync failed: {e:?}"))?;
-        }
+        // Host waits park the thread instead of spinning.
+        context
+            .set_blocking_synchronize()
+            .map_err(|e| format!("setting blocking sync failed: {e:?}"))?;
         let stream = context
             .new_stream()
             .map_err(|e| format!("stream creation failed: {e:?}"))?;
         keep_pool_cached()?;
         let blas =
             CudaBlas::new(stream.clone()).map_err(|e| format!("cuBLAS init failed: {e:?}"))?;
-        set_tf32(&blas)?;
         let blas_lt =
             CudaBlasLT::new(stream.clone()).map_err(|e| format!("cuBLASLt init failed: {e:?}"))?;
         let kernels = Kernels::load(&context)?;
@@ -172,22 +162,6 @@ impl Gpu {
             regs_per_sm,
             col_sum_tickets: Arc::new(col_sum_tickets),
         })
-    }
-}
-
-/// Let cuBLAS run our f32 GEMMs on the tensor cores in TF32.
-fn set_tf32(blas: &CudaBlas) -> Result<(), String> {
-    let mode = if std::env::var("GPU_TF32").as_deref() == Ok("1") {
-        cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH
-    } else {
-        cublasMath_t::CUBLAS_DEFAULT_MATH
-    };
-    // SAFETY: `blas` owns a live cuBLAS handle; setting its math mode is a
-    // handle-local property and touches no device memory.
-    let status = unsafe { cublasSetMathMode(*blas.handle(), mode) };
-    match status {
-        cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS => Ok(()),
-        e => Err(format!("cublasSetMathMode({mode:?}) failed: {e:?}")),
     }
 }
 

@@ -73,7 +73,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 // accumulating across iterations; in the backward `dhv` IS a contraction (phases 4
 // and 5), which is why this must be a multiple of 16 and not just of the mma's N.
 #ifndef MLSTM_VT
-#define MLSTM_VT 64
+#define MLSTM_VT 32
 #endif
 
 // Gate preprocessing for a whole sequence: one block per (b, h). Everything the

@@ -389,8 +389,6 @@ pub trait BlockLike {
     fn share_frames(&mut self, frames: super::SharedFrames);
     /// See [`Block::restage`].
     fn restage(&mut self, gpu: &Gpu);
-    /// See [`Block::graph_window_start`].
-    fn graph_window_start(&mut self);
     /// See [`Block::graphable`].
     fn graphable(&self) -> bool;
     /// See [`Block::sweep_parts`].
@@ -475,9 +473,6 @@ impl<C: Cell> BlockLike for Block<C> {
     }
     fn restage(&mut self, gpu: &Gpu) {
         Block::restage(self, gpu)
-    }
-    fn graph_window_start(&mut self) {
-        Block::graph_window_start(self)
     }
     fn graphable(&self) -> bool {
         Block::graphable(self)
@@ -570,13 +565,8 @@ pub struct Block<C: Cell> {
     /// of saving them: 14 MB less frame per 1024 rows at width 1280, for an offloaded
     /// block whose forward waits on PCIe.
     recompute_ffn: bool,
-    /// Captured calls, for an offloaded block whose cell allows it.
-    graphs: graph::GraphCache,
     /// `(B, T)` of the last forward, for [`state_extremes`](Self::state_extremes).
     last_shape: (usize, usize),
-    /// The widest `[B, T]` call seen: the only shape graphed. A shorter one (a window
-    /// cut short at the end of a file) runs eagerly.
-    graph_shape: (usize, usize),
 }
 
 /// What a block's forward saves for its backward, carved from one frame.
@@ -640,9 +630,7 @@ impl<C: Cell> Block<C> {
             forward_only: false,
             recompute_mixed: false,
             recompute_ffn: false,
-            graphs: graph::GraphCache::default(),
             last_shape: (0, 0),
-            graph_shape: (0, 0),
         }
     }
 
@@ -665,35 +653,7 @@ impl<C: Cell> Block<C> {
         self.frames = FrameStack::Shared(frames);
     }
 
-    /// What this call does about graphs (see [`graph`]): `bufs` are the device addresses
-    /// of its input, output and frame, `(b, t)` its shape.
-    fn graph_plan(
-        &mut self,
-        gpu: &Gpu,
-        backward: bool,
-        bufs: [u64; 3],
-        (b, t): (usize, usize),
-        cache: &TrainingCache,
-    ) -> graph::Plan {
-        if !backward && b * t > self.graph_shape.0 * self.graph_shape.1 {
-            self.graph_shape = (b, t);
-        }
-        let eligible = self.graphable()
-            && graph::sweep() == graph::Sweep::Off
-            && (b, t) == self.graph_shape;
-        if !eligible {
-            self.graphs.skip(backward);
-            return graph::Plan::Eager;
-        }
-        let mut parts = bufs.to_vec();
-        parts.extend([b as u64, t as u64]);
-        parts.extend(cache.temps.signature());
-        self.sweep_parts(gpu, backward, &mut parts);
-        let weights = self.weight_gen();
-        self.graphs.plan(backward, &parts, weights)
-    }
-
-    /// Whether this block's calls can be captured at all.
+    /// Whether this block's calls can run inside a backbone sweep graph.
     pub fn graphable(&self) -> bool {
         self.cell.graphable()
             && matches!(self.frames, FrameStack::Offload(_))
@@ -724,11 +684,6 @@ impl<C: Cell> Block<C> {
                 .iter()
                 .map(|l| l.weight_gen())
                 .sum::<u64>()
-    }
-
-    /// Number this window's calls from the start again, for the graph keys.
-    pub fn graph_window_start(&mut self) {
-        self.graphs.window_start();
     }
 
     /// Rebuild the FFN projections in backward instead of saving them. Only for an
@@ -901,17 +856,6 @@ impl<C: Cell> Block<C> {
             self.frames.pushed(gpu);
             return;
         }
-        let plan = self.graph_plan(gpu, false, [dev_addr(gpu, input), dev_addr(gpu, out), f.base()], (b, t), cache);
-        match plan {
-            graph::Plan::Replay(key) => {
-                self.graphs.replay(gpu, key);
-                self.cell.replayed(false);
-                self.frames.pushed(gpu);
-                return;
-            }
-            graph::Plan::Capture(_) => graph::begin_capture(gpu),
-            graph::Plan::Eager => {}
-        }
         let mut sv = self.carve(gpu, &mut f, b, t);
 
         let x_flat = GTensor::view(gpu, &input.buf, 0, &[n, h]);
@@ -963,9 +907,6 @@ impl<C: Cell> Block<C> {
         });
         out.reshape_to(&[b, t, h]);
         drop((z, mixed_tmp, gate_tmp, value_tmp, sv));
-        if let graph::Plan::Capture(key) = plan {
-            self.graphs.captured(gpu, key);
-        }
         self.frames.pushed(gpu);
     }
 
@@ -987,17 +928,6 @@ impl<C: Cell> Block<C> {
             self.cell.replayed(true);
             self.frames.popped(gpu);
             return;
-        }
-        let plan = self.graph_plan(gpu, true, [dev_addr(gpu, dy), dev_addr(gpu, dx), f.base()], (b, t), cache);
-        match plan {
-            graph::Plan::Replay(key) => {
-                self.graphs.replay(gpu, key);
-                self.cell.replayed(true);
-                self.frames.popped(gpu);
-                return;
-            }
-            graph::Plan::Capture(_) => graph::begin_capture(gpu),
-            graph::Plan::Eager => {}
         }
         let mut sv = self.carve(gpu, &mut f, b, t);
 
@@ -1115,9 +1045,6 @@ impl<C: Cell> Block<C> {
         );
         dx.reshape_to(&[b, t, h]);
         drop((d_cell_in, d_z, sv));
-        if let graph::Plan::Capture(key) = plan {
-            self.graphs.captured(gpu, key);
-        }
         self.frames.popped(gpu);
     }
 

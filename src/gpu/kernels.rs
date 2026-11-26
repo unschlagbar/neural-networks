@@ -136,11 +136,6 @@ const COOP_CANARY: &[(&str, usize)] = &[
 /// fp32 <-> bf16 casts. Need `<cuda_bf16.h>` only — a strictly smaller include
 /// requirement than [`COOP_NAMES`], hence their own module: a machine that cannot
 /// build the cooperative kernels can still store activations in bf16.
-fn state_bf16_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SLSTM_BF16_STATE").as_deref() == Ok("1"))
-}
-
 const BF16_NAMES: &[&str] = &["cast_f32_to_bf16", "cast_bf16_to_f32", "quantize_bf16_inplace"];
 
 /// Directory holding `cuda_bf16.h`, or `None` if it cannot be found.
@@ -202,10 +197,6 @@ pub struct Kernels {
     /// Whether the kernels were built with `-DSLAB_BF16`, i.e. whether the sLSTM's
     /// saved `zt`/`ot`/`h_prev` slabs are bf16 in global memory.
     pub slab_bf16: bool,
-    /// Whether the kernels were built with `-DSTATE_BF16`, i.e. whether the sLSTM's
-    /// **stabilizer-carrying** saved tensors (`c`, `n`, `i_prime`, `f_prime`) are
-    /// narrow. Opt-IN via `SLSTM_BF16_STATE=1`, unlike [`slab_bf16`](Self::slab_bf16)
-    pub state_bf16: bool,
     /// Include flags the optional modules were compiled with, kept so the
     /// shape-specialized variants can reuse them. `None` if the headers were absent.
     coop_includes: Option<Vec<String>>,
@@ -215,7 +206,7 @@ pub struct Kernels {
     /// were built at.
     specialized: std::sync::Mutex<HashMap<SpecKey, Option<CudaFunction>>>,
     /// Shape-specialized fused mLSTM kernels, keyed by `(name, L, dqk, dhv, H)`.
-    mlstm_spec: std::sync::Mutex<HashMap<MlstmSpecKey, Option<CudaFunction>>>,
+    mlstm_spec: std::sync::Mutex<HashMap<MlstmSpecKey, CudaFunction>>,
 }
 
 /// A specialized cooperative kernel: its name and the `-D<name>=<value>` shape
@@ -255,15 +246,12 @@ impl Kernels {
         }
 
         let inc = cuda_include_dir();
-        let want_bf16 = super::bf16::enabled() && inc.is_some();
+        let want_bf16 = inc.is_some();
         let base_opts = |bf16: bool| -> CompileOptions {
             let mut options = Vec::new();
             if bf16 {
                 let inc = inc.as_deref().expect("checked is_some");
                 options.push("-DSLAB_BF16=1".to_string());
-                if state_bf16_enabled() {
-                    options.push("-DSTATE_BF16=1".to_string());
-                }
                 options.push(format!("-I{inc}"));
                 options.extend(extra_include_dirs(inc).iter().map(|d| format!("-I{d}")));
             }
@@ -307,12 +295,6 @@ impl Kernels {
             if slab_bf16 {
                 let inc = inc.as_deref().expect("slab_bf16 implies an include dir");
                 options.push("-DSLAB_BF16=1".to_string());
-                if state_bf16_enabled() {
-                    options.push("-DSTATE_BF16=1".to_string());
-                }
-                if state_bf16_enabled() {
-                    options.push("-DSTATE_BF16=1".to_string());
-                }
                 options.push(format!("-I{inc}"));
                 options.extend(extra_include_dirs(inc).iter().map(|d| format!("-I{d}")));
             }
@@ -356,9 +338,6 @@ impl Kernels {
                 options.extend(shape.iter().map(|(k, v)| format!("-D{k}={v}")));
                 if slab_bf16 {
                     options.push("-DSLAB_BF16=1".to_string());
-                    if state_bf16_enabled() {
-                        options.push("-DSTATE_BF16=1".to_string());
-                    }
                 }
                 options.extend(extra.iter().map(|d| format!("-I{d}")));
                 let opts = CompileOptions {
@@ -399,7 +378,6 @@ impl Kernels {
             funcs,
             has_bf16,
             slab_bf16,
-            state_bf16: slab_bf16 && state_bf16_enabled(),
             has_coop,
             coop_includes,
             arch: (major, minor),
@@ -409,17 +387,15 @@ impl Kernels {
     }
 
     /// A fused mLSTM kernel with `(L, dqk, dhv, H)` baked in as compile-time
-    /// constants, or `None` to fall back to the generic one.
+    /// constants, compiled on first request for a shape and cached. The host sizes
+    /// shared memory and blocks for exactly this build, so there is no fallback.
     pub fn mlstm_specialized(
         &self,
         ctx: &Arc<CudaContext>,
         name: &'static str,
         spec: MlstmSpec,
-    ) -> Option<CudaFunction> {
-        if std::env::var("MLSTM_NO_SPECIALIZE").is_ok() {
-            return None;
-        }
-        let mut cache = self.mlstm_spec.lock().ok()?;
+    ) -> CudaFunction {
+        let mut cache = self.mlstm_spec.lock().expect("mlstm kernel cache");
         let key = (name, spec);
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
@@ -453,9 +429,6 @@ impl Kernels {
         // Same slab width as every other module — see `load`.
         if self.slab_bf16 {
             options.push("-DSLAB_BF16=1".to_string());
-            if self.state_bf16 {
-                options.push("-DSTATE_BF16=1".to_string());
-            }
             if let Some(inc) = cuda_include_dir() {
                 options.push(format!("-I{inc}"));
                 options.extend(extra_include_dirs(&inc).iter().map(|d| format!("-I{d}")));
@@ -471,13 +444,7 @@ impl Kernels {
         .map_err(|e| format!("{e:?}"))
         .and_then(|ptx| ctx.load_module(ptx).map_err(|e| format!("{e:?}")))
         .and_then(|m| m.load_function(name).map_err(|e| format!("{e:?}")));
-        let f = match built {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!("mlstm specialized {name} ({spec:?}) unavailable: {e}");
-                None
-            }
-        };
+        let f = built.unwrap_or_else(|e| panic!("mlstm specialized {name} ({spec:?}): {e}"));
         cache.insert(key, f.clone());
         f
     }
@@ -492,9 +459,6 @@ impl Kernels {
         name: &'static str,
         shape: &[(&'static str, usize)],
     ) -> Option<CudaFunction> {
-        if std::env::var("SLSTM_NO_SPECIALIZE").is_ok() {
-            return None;
-        }
         let includes = self.coop_includes.as_ref()?;
         let mut cache = self.specialized.lock().ok()?;
         let key: SpecKey = (name, shape.to_vec());
@@ -509,9 +473,6 @@ impl Kernels {
         options.extend(shape.iter().map(|(k, v)| format!("-D{k}={v}")));
         if self.slab_bf16 {
             options.push("-DSLAB_BF16=1".to_string());
-            if self.state_bf16 {
-                options.push("-DSTATE_BF16=1".to_string());
-            }
         }
         options.extend(includes.iter().cloned());
         let built = compile_ptx_with_opts(

@@ -112,7 +112,10 @@ impl RmsNorm {
     fn take_slot(&mut self, gpu: &Gpu, x: &GTensor<f32>) -> GpuRmsForward {
         let groups = x.as_2d().0 * (self.size / self.group);
         match self.fwd.take() {
-            Some(s) if s.inv_rms.len() == groups => s,
+            Some(mut s) if s.inv_rms.capacity() >= groups => {
+                s.inv_rms.shrink_to(&[groups]);
+                s
+            }
             _ => GpuRmsForward {
                 inv_rms: GTensor::uninit(gpu, &[groups]),
             },

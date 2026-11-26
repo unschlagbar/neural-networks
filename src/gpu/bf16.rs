@@ -4,16 +4,10 @@ use cudarc::driver::PushKernelArg;
 
 use super::{GTensor, Gpu};
 
-/// Whether saved activations are stored as bf16. On unless `GPU_NO_BF16` is set.
-pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GPU_NO_BF16").is_err())
-}
-
-/// Whether bf16 storage is usable on this `Gpu` — the flag above *and* the cast
-/// kernels having compiled. Every allocation site goes through this.
+/// Whether bf16 storage is usable on this `Gpu`: the cast kernels compiled. Every
+/// allocation site goes through this.
 pub fn active(gpu: &Gpu) -> bool {
-    enabled() && gpu.kernels.has_bf16
+    gpu.kernels.has_bf16
 }
 
 /// The bf16 storage width: `u16`, because that is what bf16 occupies and Rust has no

@@ -3,7 +3,6 @@
 //! chunkwise** formulation, not the scalar per-head recurrence (the CPU's sub-1×
 //! path; see PLAN-gpu.md Phase C).
 
-use std::sync::OnceLock;
 
 use super::arena::{self, ParamSlot};
 use super::block::{Cell, Resets};
@@ -46,18 +45,6 @@ fn concat_cols(parts: &[&Tensor]) -> Tensor {
     Tensor::new(dims, data)
 }
 
-/// Chunk length: `config::MLSTM_CHUNK`, overridable with `MLSTM_CHUNK=<L>` for A/B
-/// runs. Resolved once — the env read must not sit in forward.
-fn chunk_len() -> usize {
-    static L: OnceLock<usize> = OnceLock::new();
-    *L.get_or_init(|| {
-        std::env::var("MLSTM_CHUNK")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(crate::config::MLSTM_CHUNK)
-    })
-}
-
 /// What a forward saves for its backward, carved from a frame — see [`MLstm::carve`].
 pub struct MlstmSaved {
     /// `q ‖ k ‖ v ‖ o`; `None` when the cell recomputes it (see [`MLstm::recompute`]).
@@ -77,7 +64,7 @@ pub struct MLstm {
     pub heads: usize,
     pub dqk: usize,
     pub dhv: usize,
-    /// Chunk length (0 = single-chunk). Defaults to [`chunk_len`].
+    /// Chunk length (0 = single-chunk). Defaults to [`MLSTM_CHUNK`](crate::config::MLSTM_CHUNK).
     chunk: usize,
 
     pub(super) lin_qkvo: Linear,
@@ -155,7 +142,7 @@ impl MLstm {
             heads,
             dqk,
             dhv,
-            chunk: chunk_len(),
+            chunk: crate::config::MLSTM_CHUNK,
             lin_qkvo: Linear::from_parts(
                 gpu,
                 &concat_cols(&[wq, wk, wv, wo]),

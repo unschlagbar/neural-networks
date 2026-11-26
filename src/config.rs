@@ -43,7 +43,7 @@ pub const LOG_EVERY: usize = 100;
 // Per-stack decoupled weight decay (λ): `0.0` is plain Adam, positive is AdamW
 // on the interior projections only (never embeddings, heads, biases, norms).
 pub const ENCODER_WEIGHT_DECAY: f32 = 0.01;
-pub const BACKBONE_WEIGHT_DECAY: f32 = 0.03;
+pub const BACKBONE_WEIGHT_DECAY: f32 = 0.05;
 pub const DECODER_WEIGHT_DECAY: f32 = 0.01;
 
 // Per-stack learning rate, as a multiple of `LR`. Under Adam the update is about
@@ -53,8 +53,8 @@ pub const DECODER_WEIGHT_DECAY: f32 = 0.01;
 // `lr ∝ 1/fan_in`, which puts the `CHAR_HIDDEN`-wide encoder and decoder at
 // `WORD_HIDDEN / CHAR_HIDDEN` times the backbone's rate. `1.0` is one rate for
 // the whole model.
-pub const ENCODER_LR_SCALE: f32 = 2.0;
-pub const DECODER_LR_SCALE: f32 = 2.0;
+pub const ENCODER_LR_SCALE: f32 = 1.0;
+pub const DECODER_LR_SCALE: f32 = 1.0;
 
 // Sampling
 

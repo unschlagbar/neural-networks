@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use super::buf::size_class;
 use super::ops::SlabBuf;
-use super::{GTensor, Gpu};
+use super::{GBuf, GTensor, Gpu};
 
 /// Alignment of every region carved from a frame, in bytes — what `cuMemAlloc` itself
 /// guarantees, so a view is as aligned as an allocation would be.
@@ -192,7 +192,7 @@ impl FrameStack {
 /// Frames kept on the device: one buffer per stack depth, reused across windows.
 #[derive(Default)]
 pub struct ResidentFrames {
-    bufs: Vec<CudaSlice<u8>>,
+    bufs: Vec<GBuf<u8>>,
     depth: usize,
 }
 
@@ -204,9 +204,7 @@ impl ResidentFrames {
         if d == self.bufs.len() || self.bufs[d].len() < bytes {
             // SAFETY: a frame's regions are written by the forward before the backward
             // reads them.
-            super::graph::before_alloc(gpu);
-            let buf = unsafe { gpu.stream.alloc::<u8>(size_class(bytes).max(1)) }
-                .expect("frame alloc");
+            let buf = unsafe { GBuf::alloc(gpu, size_class(bytes).max(1)) };
             if d == self.bufs.len() {
                 self.bufs.push(buf);
             } else {
@@ -249,7 +247,7 @@ pub const RING_SLOTS: usize = 3;
 struct Slot {
     /// Held for ownership; every access goes through `addr`.
     #[allow(dead_code)]
-    mem: CudaSlice<u8>,
+    mem: GBuf<u8>,
     addr: u64,
     /// Index into the host stack of the frame this slot holds a valid copy of.
     holds: Option<usize>,
@@ -345,7 +343,7 @@ impl Offload {
     fn alloc_slots(gpu: &Gpu, bytes: usize) -> [Slot; RING_SLOTS] {
         let slots = std::array::from_fn(|_| {
             // SAFETY: a slot is written (by a forward or an H2D) before it is read.
-            let mem = unsafe { gpu.stream.alloc::<u8>(bytes.max(1)) }.expect("offload slot");
+            let mem = unsafe { GBuf::<u8>::alloc(gpu, bytes.max(1)) };
             let addr = mem.device_ptr(&gpu.stream).0;
             Slot {
                 mem,
@@ -453,6 +451,10 @@ impl Offload {
         assert!(!self.dry, "offload: the host stack grew during a replayed sweep");
         // Copies still in flight read or write the old allocation.
         self.sync();
+        if self.host.mem.is_some() {
+            // A captured sweep's copies address the old allocation.
+            super::graph::freed();
+        }
         let top = self.host.top();
         if top == 0 {
             self.host.mem = None;

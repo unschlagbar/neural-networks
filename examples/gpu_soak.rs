@@ -122,8 +122,8 @@ fn main() {
         }
     }
 
-    let [enc, dec] = model.stack_graph_stats();
-    println!("stack graphs: encoder {enc:?}\n              decoder {dec:?}");
+    let [enc, dec, sweep] = model.graph_stats();
+    println!("graphs: encoder {enc:?}\n        decoder {dec:?}\n        backbone {sweep:?}");
     let hot_secs = hot.map_or(0.0, |t| t.elapsed().as_secs_f64());
     let hot_windows = seen.saturating_sub(warmup);
     println!(

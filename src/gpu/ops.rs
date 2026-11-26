@@ -6,11 +6,6 @@ use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 
 /// Launch geometry for a pure elementwise kernel over `n` items.
 pub(crate) fn elem_cfg(gpu: &Gpu, n: u32) -> LaunchConfig {
-    use std::sync::OnceLock;
-    static WIDE: OnceLock<bool> = OnceLock::new();
-    if *WIDE.get_or_init(|| std::env::var("GPU_WIDE_BLOCKS").is_ok()) {
-        return LaunchConfig::for_num_elems(n);
-    }
     let sm = (gpu.sm_count as u32).max(1);
     let mut threads = 256u32;
     if n < sm * threads {
@@ -583,12 +578,21 @@ pub struct GemmBf16 {
     generation: u64,
 }
 
-/// Whether the bf16 weight cache is on (`GPU_NO_WCACHE=1` turns it off). It costs
-/// one bf16 copy of every weight.
-fn wcache_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GPU_NO_WCACHE").as_deref() != Ok("1"))
+/// `slot` presented at `dims`, reallocated only when it is too small.
+fn fit<'s>(gpu: &Gpu, slot: &'s mut Option<super::GTensor<u16>>, dims: &[usize]) -> &'s mut super::GTensor<u16> {
+    let n: usize = dims.iter().product();
+    match slot {
+        Some(t) if t.capacity() >= n => t.shrink_to(dims),
+        _ => *slot = Some(super::GTensor::uninit(gpu, dims)),
+    }
+    slot.as_mut().expect("just filled")
+}
+
+/// `src` narrowed into `slot`.
+fn stage<'s>(gpu: &Gpu, slot: &'s mut Option<super::GTensor<u16>>, src: &GTensor<f32>) -> &'s super::GTensor<u16> {
+    let t = fit(gpu, slot, src.dims());
+    t.store(gpu, src);
+    t
 }
 
 impl GemmBf16 {
@@ -622,7 +626,7 @@ impl GemmBf16 {
     /// the layer's GEMMs runs next. A replayed graph reads these caches without
     /// restaging them.
     pub fn restage(&mut self, gpu: &Gpu, w: &GTensor<f32>, b: Option<&GTensor<f32>>) {
-        if !(wcache_enabled() && gemm_bf16_enabled(gpu)) {
+        if !gemm_bf16_enabled(gpu) {
             return;
         }
         self.stage_w(gpu, w);
@@ -633,7 +637,7 @@ impl GemmBf16 {
 
     /// Narrow the bias once and reuse it until invalidated, in place, so it keeps its
     /// device address across steps.
-    fn stage_b(&mut self, gpu: &Gpu, b: &GTensor<f32>) {
+    fn stage_b(&mut self, gpu: &Gpu, b: &GTensor<f32>) -> &super::GTensor<u16> {
         if !self.b_valid || self.b.as_ref().is_none_or(|t| t.dims() != b.dims()) {
             if self.b.as_ref().is_none_or(|t| t.dims() != b.dims()) {
                 self.b = Some(super::GTensor::uninit(gpu, b.dims()));
@@ -641,6 +645,7 @@ impl GemmBf16 {
             self.b.as_mut().expect("just filled").store(gpu, b);
             self.b_valid = true;
         }
+        self.b.as_ref().expect("staged")
     }
 
     /// Narrow `w` once and reuse it until invalidated. See [`w`](Self::w).
@@ -648,12 +653,7 @@ impl GemmBf16 {
         // A shape change means a different tensor: treat it as a miss.
         let same_shape = self.w.as_ref().is_some_and(|t| t.dims() == src.dims());
         if !(self.w_valid && same_shape) {
-            let n = src.len();
-            match &mut self.w {
-                Some(t) if t.capacity() >= n => t.shrink_to(src.dims()),
-                _ => self.w = Some(super::GTensor::uninit(gpu, src.dims())),
-            }
-            self.w.as_mut().expect("just filled").store(gpu, src);
+            stage(gpu, &mut self.w, src);
             self.w_valid = true;
         }
         self.w.as_ref().expect("staged")
@@ -712,25 +712,8 @@ impl GemmBf16 {
         c: &mut GTensor<f32>,
         beta: f32,
     ) {
-        fn stage<'s>(
-            gpu: &Gpu,
-            slot: &'s mut Option<super::GTensor<u16>>,
-            src: &GTensor<f32>,
-        ) -> &'s super::GTensor<u16> {
-            let n = src.len();
-            match slot {
-                Some(t) if t.capacity() >= n => t.shrink_to(src.dims()),
-                _ => *slot = Some(super::GTensor::uninit(gpu, src.dims())),
-            }
-            let t = slot.as_mut().expect("just filled");
-            t.store(gpu, src);
-            t
-        }
-        // Two separate slots so the borrows do not overlap.
-        stage(gpu, &mut self.lhs, a);
-        stage(gpu, &mut self.rhs, b);
-        let lhs = self.lhs.as_ref().expect("staged");
-        let rhs = self.rhs.as_ref().expect("staged");
+        let lhs = stage(gpu, &mut self.lhs, a);
+        let rhs = stage(gpu, &mut self.rhs, b);
         matmul_bf16_into(gpu, form, lhs, rhs, c, beta);
     }
 
@@ -745,24 +728,7 @@ impl GemmBf16 {
         c: &mut GTensor<f32>,
         beta: f32,
     ) {
-        let n = a.len();
-        match &mut self.lhs {
-            Some(t) if t.capacity() >= n => t.shrink_to(a.dims()),
-            _ => self.lhs = Some(super::GTensor::uninit(gpu, a.dims())),
-        }
-        self.lhs.as_mut().expect("just filled").store(gpu, a);
-        if !wcache_enabled() {
-            let n2 = w.len();
-            match &mut self.rhs {
-                Some(t) if t.capacity() >= n2 => t.shrink_to(w.dims()),
-                _ => self.rhs = Some(super::GTensor::uninit(gpu, w.dims())),
-            }
-            self.rhs.as_mut().expect("just filled").store(gpu, w);
-            let lhs = self.lhs.as_ref().expect("staged");
-            let rhs = self.rhs.as_ref().expect("staged");
-            matmul_bf16_into(gpu, form, lhs, rhs, c, beta);
-            return;
-        }
+        stage(gpu, &mut self.lhs, a);
         self.stage_w(gpu, w);
         let lhs = self.lhs.as_ref().expect("staged");
         let rhs = self.w.as_ref().expect("staged");
@@ -780,19 +746,7 @@ impl GemmBf16 {
         c: &mut GTensor<f32>,
         beta: f32,
     ) {
-        if !wcache_enabled() {
-            let n2 = w.len();
-            match &mut self.rhs {
-                Some(t) if t.capacity() >= n2 => t.shrink_to(w.dims()),
-                _ => self.rhs = Some(super::GTensor::uninit(gpu, w.dims())),
-            }
-            self.rhs.as_mut().expect("just filled").store(gpu, w);
-            let rhs = self.rhs.as_ref().expect("staged");
-            matmul_bf16_into(gpu, form, lhs, rhs, c, beta);
-            return;
-        }
-        self.stage_w(gpu, w);
-        let rhs = self.w.as_ref().expect("staged");
+        let rhs = self.stage_w(gpu, w);
         matmul_bf16_into(gpu, form, lhs, rhs, c, beta);
     }
 
@@ -807,11 +761,9 @@ impl GemmBf16 {
         b: &GTensor<f32>,
         y: &mut GTensor<f32>,
     ) {
-        if wcache_enabled() {
-            let rhs = self.stage_w(gpu, w);
-            if matmul_bf16_lt(gpu, MmForm::Nn, lhs, rhs, None, y, 0.0, LtEpilogue::Bias(b)) {
-                return;
-            }
+        let rhs = self.stage_w(gpu, w);
+        if matmul_bf16_lt(gpu, MmForm::Nn, lhs, rhs, None, y, 0.0, LtEpilogue::Bias(b)) {
+            return;
         }
         broadcast_row(gpu, y, b);
         self.run_staged_lhs(gpu, MmForm::Nn, lhs, w, y, 1.0);
@@ -827,14 +779,8 @@ impl GemmBf16 {
         b: &GTensor<f32>,
         y: &mut GTensor<f32>,
     ) {
-        let mut lhs = match self.lhs.take() {
-            Some(mut t) if t.capacity() >= x.len() => {
-                t.shrink_to(x.dims());
-                t
-            }
-            _ => super::GTensor::uninit(gpu, x.dims()),
-        };
-        lhs.store(gpu, x);
+        stage(gpu, &mut self.lhs, x);
+        let lhs = self.lhs.take().expect("staged");
         self.run_staged_lhs_bias_f32(gpu, &lhs, w, b, y);
         self.lhs = Some(lhs);
     }
@@ -886,35 +832,14 @@ impl GemmBf16 {
         dw: &mut GTensor<f32>,
         dx: &mut GTensor<f32>,
         dx_beta: f32,
-        stage: impl FnOnce(&Gpu, &GTensor<f32>, &mut super::GTensor<u16>),
+        narrow: impl FnOnce(&Gpu, &GTensor<f32>, &mut super::GTensor<u16>),
     ) {
-        let n = dy.len();
-        match &mut self.rhs {
-            Some(t) if t.capacity() >= n => t.shrink_to(dy.dims()),
-            _ => self.rhs = Some(super::GTensor::uninit(gpu, dy.dims())),
-        }
-        stage(gpu, dy, self.rhs.as_mut().expect("just filled"));
-        {
-            let rhs = self.rhs.as_ref().expect("staged");
-            matmul_bf16_into(gpu, MmForm::Tn, x, rhs, dw, 1.0);
-        }
-        // `dX = dY·Wᵀ`. `lhs` is free here — the shared `x` lives outside this struct.
-        if !wcache_enabled() {
-            let n2 = w.len();
-            match &mut self.lhs {
-                Some(t) if t.capacity() >= n2 => t.shrink_to(w.dims()),
-                _ => self.lhs = Some(super::GTensor::uninit(gpu, w.dims())),
-            }
-            self.lhs.as_mut().expect("just filled").store(gpu, w);
-        } else {
-            self.stage_w(gpu, w);
-        }
+        narrow(gpu, dy, fit(gpu, &mut self.rhs, dy.dims()));
+        matmul_bf16_into(gpu, MmForm::Tn, x, self.rhs.as_ref().expect("staged"), dw, 1.0);
+        // `dX = dY·Wᵀ`.
+        self.stage_w(gpu, w);
         let dy_b = self.rhs.as_ref().expect("staged");
-        let w_b = if wcache_enabled() {
-            self.w.as_ref().expect("staged")
-        } else {
-            self.lhs.as_ref().expect("staged")
-        };
+        let w_b = self.w.as_ref().expect("staged");
         matmul_bf16_into(gpu, MmForm::Nt, dy_b, w_b, dx, dx_beta);
     }
 
@@ -932,18 +857,7 @@ impl GemmBf16 {
         dx_beta: f32,
     ) {
         matmul_bf16_into(gpu, MmForm::Tn, x, dy, dw, 1.0);
-        let w_b = if wcache_enabled() {
-            self.stage_w(gpu, w)
-        } else {
-            let n = w.len();
-            match &mut self.lhs {
-                Some(t) if t.capacity() >= n => t.shrink_to(w.dims()),
-                _ => self.lhs = Some(super::GTensor::uninit(gpu, w.dims())),
-            }
-            let t = self.lhs.as_mut().expect("just filled");
-            t.store(gpu, w);
-            &*t
-        };
+        let w_b = self.stage_w(gpu, w);
         matmul_bf16_into(gpu, MmForm::Nt, dy, w_b, dx, dx_beta);
     }
 
@@ -979,42 +893,12 @@ impl GemmBf16 {
         dx: &mut GTensor<f32>,
         dx_beta: f32,
     ) {
-        let n = dy.len();
-        match &mut self.rhs {
-            Some(t) if t.capacity() >= n => t.shrink_to(dy.dims()),
-            _ => self.rhs = Some(super::GTensor::uninit(gpu, dy.dims())),
-        }
-        self.rhs.as_mut().expect("just filled").store(gpu, dy);
-
-        let nx = x.len();
-        match &mut self.lhs {
-            Some(t) if t.capacity() >= nx => t.shrink_to(x.dims()),
-            _ => self.lhs = Some(super::GTensor::uninit(gpu, x.dims())),
-        }
-        self.lhs.as_mut().expect("just filled").store(gpu, x);
-
-        {
-            let lhs = self.lhs.as_ref().expect("staged");
-            let rhs = self.rhs.as_ref().expect("staged");
-            matmul_bf16_into(gpu, MmForm::Tn, lhs, rhs, dw, 1.0);
-        }
-
-        if !wcache_enabled() {
-            let n2 = w.len();
-            match &mut self.lhs {
-                Some(t) if t.capacity() >= n2 => t.shrink_to(w.dims()),
-                _ => self.lhs = Some(super::GTensor::uninit(gpu, w.dims())),
-            }
-            self.lhs.as_mut().expect("just filled").store(gpu, w);
-        } else {
-            self.stage_w(gpu, w);
-        }
+        stage(gpu, &mut self.rhs, dy);
+        let lhs = stage(gpu, &mut self.lhs, x);
+        matmul_bf16_into(gpu, MmForm::Tn, lhs, self.rhs.as_ref().expect("staged"), dw, 1.0);
+        self.stage_w(gpu, w);
         let dy_b = self.rhs.as_ref().expect("staged");
-        let w_b = if wcache_enabled() {
-            self.w.as_ref().expect("staged")
-        } else {
-            self.lhs.as_ref().expect("staged")
-        };
+        let w_b = self.w.as_ref().expect("staged");
         matmul_bf16_into(gpu, MmForm::Nt, dy_b, w_b, dx, dx_beta);
     }
 }
@@ -1042,13 +926,7 @@ pub fn matmul_tn(gpu: &Gpu, a: &GTensor<f32>, b: &GTensor<f32>) -> GTensor<f32> 
 
 // Strided-batched GEMM (per-(batch,head) small matmuls for chunkwise mLSTM).
 
-/// Whether the batched GEMMs round their operands to TF32 (`GPU_NO_BATCHED_TF32=1`
-/// turns it off).
-pub fn batched_tf32() -> bool {
-    std::env::var("GPU_NO_BATCHED_TF32").as_deref() != Ok("1")
-}
-
-/// Strided-batched `Cᵀ = op(B)·op(A)` in fp32, optionally on the TF32 tensor cores.
+/// Strided-batched `Cᵀ = op(B)·op(A)`, operands rounded to TF32 on the tensor cores.
 #[allow(clippy::too_many_arguments)]
 fn batched_gemm(
     gpu: &Gpu,
@@ -1058,16 +936,6 @@ fn batched_gemm(
     c: &mut GTensor<f32>,
     what: &str,
 ) {
-    if !batched_tf32() {
-        // SAFETY: shapes and leading dimensions are the caller's, which the shape
-        // asserts above validate; all three buffers are live device allocations.
-        unsafe {
-            gpu.blas
-                .gemm_strided_batched(cfg, &b.buf, &a.buf, &mut c.buf)
-        }
-        .unwrap_or_else(|e| panic!("cublas gemm_strided_batched {what}: {e:?}"));
-        return;
-    }
 
     use cudarc::cublas::sys;
     use cudarc::driver::{DevicePtr, DevicePtrMut};
@@ -1223,21 +1091,34 @@ pub fn sigmoid_(gpu: &Gpu, x: &mut GTensor<f32>) {
 
 /// SoftCap forward: `y = cap · tanh(x / cap)`.
 pub fn softcap_forward(gpu: &Gpu, x: &GTensor<f32>, cap: f32) -> GTensor<f32> {
+    let mut y = GTensor::uninit(gpu, x.dims());
+    softcap_forward_into(gpu, x, &mut y, cap);
+    y
+}
+
+/// [`softcap_forward`] into a caller-owned `y` of `x`'s shape.
+pub fn softcap_forward_into(gpu: &Gpu, x: &GTensor<f32>, y: &mut GTensor<f32>, cap: f32) {
+    assert_eq!(y.dims(), x.dims(), "softcap_forward: output shape");
     let n = x.len();
     let n_i = n as i32;
-    let mut y = GTensor::uninit(gpu, x.dims());
     let f = gpu.kernels.get("softcap_forward");
     let mut lb = gpu.stream.launch_builder(&f);
     lb.arg(&x.buf).arg(&mut y.buf).arg(&cap).arg(&n_i);
     unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("softcap_forward");
-    y
 }
 
 /// SoftCap backward: `dx = dy · (1 − (y/cap)²)`, using the saved output `y`.
 pub fn softcap_backward(gpu: &Gpu, dy: &GTensor<f32>, y: &GTensor<f32>, cap: f32) -> GTensor<f32> {
+    let mut dx = GTensor::uninit(gpu, dy.dims());
+    softcap_backward_into(gpu, dy, y, &mut dx, cap);
+    dx
+}
+
+/// [`softcap_backward`] into a caller-owned `dx` of `dy`'s shape.
+pub fn softcap_backward_into(gpu: &Gpu, dy: &GTensor<f32>, y: &GTensor<f32>, dx: &mut GTensor<f32>, cap: f32) {
+    assert_eq!(dx.dims(), dy.dims(), "softcap_backward: output shape");
     let n = dy.len();
     let n_i = n as i32;
-    let mut dx = GTensor::uninit(gpu, dy.dims());
     let f = gpu.kernels.get("softcap_backward");
     let mut lb = gpu.stream.launch_builder(&f);
     lb.arg(&dy.buf)
@@ -1246,7 +1127,6 @@ pub fn softcap_backward(gpu: &Gpu, dy: &GTensor<f32>, y: &GTensor<f32>, cap: f32
         .arg(&cap)
         .arg(&n_i);
     unsafe { lb.launch(elem_cfg(gpu, n as u32)) }.expect("softcap_backward");
-    dx
 }
 
 /// Copy `bias` (`[N]`) into every row of `out` (`[rows, N]`).
@@ -1501,11 +1381,6 @@ struct ColSumOps {
 /// How many row bands to cut the reduction into — see `col_sum_part`.
 fn col_sum_bands(gpu: &Gpu, rows: usize, by: usize, grid_x: usize) -> usize {
     const ROWS_PER_THREAD: usize = 4;
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("GPU_NO_COLSUM_BANDS").as_deref() != Ok("1")) {
-        return 1;
-    }
     let want = (4 * gpu.sm_count).div_ceil(grid_x.max(1));
     let afford = rows / (by * ROWS_PER_THREAD).max(1);
     want.min(afford).max(1)
@@ -1628,10 +1503,13 @@ pub fn embedding_scatter_add(
         ids.len(),
         dy,
         dim,
+        &mut super::Buf::new(),
     );
 }
 
 /// [`embedding_scatter_add`] against ids already resident on the device.
+/// `part` holds the per-slice partial tables when the rows are split across slices;
+/// it grows to fit and is kept by the caller.
 pub fn embedding_scatter_add_u32(
     gpu: &Gpu,
     dtable: &mut GTensor<f32>,
@@ -1639,6 +1517,7 @@ pub fn embedding_scatter_add_u32(
     rows: usize,
     dy: &GTensor<f32>,
     dim: usize,
+    part: &mut super::Buf,
 ) {
     let vocab = dtable.len() / dim;
     assert_eq!(
@@ -1650,7 +1529,11 @@ pub fn embedding_scatter_add_u32(
     const MAX_SLICES: usize = 16;
     const BLOCK: usize = 64;
     let slices = rows.div_ceil(ROWS_PER_SLICE).clamp(1, MAX_SLICES);
-    let mut part = (slices > 1).then(|| GTensor::zeros(gpu, &[slices, vocab, dim]));
+    let mut part = (slices > 1).then(|| {
+        let p = part.get_grown(gpu, &[slices, vocab, dim]);
+        p.zero_(gpu);
+        p
+    });
     let (dim_i, rows_i) = (dim as i32, rows as i32);
     let (vocab_i, slices_i) = (vocab as i32, slices as i32);
     let cfg = LaunchConfig {
@@ -1659,7 +1542,10 @@ pub fn embedding_scatter_add_u32(
         shared_mem_bytes: 0,
     };
     {
-        let target = part.as_mut().unwrap_or(dtable);
+        let target: &mut GTensor<f32> = match part.as_deref_mut() {
+            Some(p) => p,
+            None => dtable,
+        };
         let f = gpu.kernels.get("embedding_scatter_add");
         let mut lb = gpu.stream.launch_builder(&f);
         lb.arg(&mut target.buf)
@@ -1924,13 +1810,6 @@ pub fn softmax_cross_entropy(
     let losses = gpu.stream.clone_dtoh(&row_loss).expect("download row_loss");
     let loss = losses.iter().sum::<f32>() * inv_b;
     (loss, dlogits)
-}
-
-/// `MLSTM_HEAD_MAJOR=1` gathers q/k/v head-major before the fused kernels instead of
-/// striding over the projection output where it lies.
-pub fn mlstm_head_major() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MLSTM_HEAD_MAJOR").is_ok_and(|v| v != "0"))
 }
 
 /// One AdamW step of `param` from `grad`, updating moments `m`/`v` in place.
@@ -2579,44 +2458,6 @@ pub fn slstm_step_fused(
     unsafe { lb.launch(elem_cfg(gpu, bh as u32)) }.expect("slstm_step_fused");
 }
 
-/// Grid width for the fused kernels (`SLSTM_BLOCKS`), overriding the geometry's own
-/// choice. Both geometries re-derive their units per block from it and then re-check
-/// every constraint, so an override can trade grid width against work per block but
-/// cannot break the contract — a value that does not fit declines instead.
-fn fused_blocks_override() -> Option<usize> {
-    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("SLSTM_BLOCKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    })
-}
-
-/// Block width for the fused kernels (`SLSTM_THREADS`), for A/B sweeps. The forward
-/// takes it as the width outright; the backward takes it as warps per unit (see
-/// [`slstm_fused_time_bwd_geometry`]). At 1024 the forward's `h` slice spills.
-fn fused_threads_override() -> Option<usize> {
-    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("SLSTM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|t: &usize| *t >= 32 && *t <= MAX_BLOCK_THREADS && t.is_multiple_of(32))
-    })
-}
-
-/// Rows of `Wh` the fused forward stages in shared memory (`SLSTM_STAGED_ROWS`),
-/// capped by what actually fits. Lowering it moves rows into the global tail.
-fn fused_staged_rows_override() -> Option<usize> {
-    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("SLSTM_STAGED_ROWS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n > 0)
-    })
-}
-
 /// Threads the fused forward asks for a block. The gate reduction dominates and
 /// scales with warps, so wide wins. A ceiling: [`fused_fwd_threads_for`] narrows it
 /// to what the register file can place.
@@ -2645,13 +2486,10 @@ pub fn slstm_fused_time_geometry(
     b: usize,
 ) -> Option<(usize, usize, usize, usize, usize)> {
     let hp = fused_hp(h);
-    let threads = fused_threads_override().unwrap_or(FUSED_FWD_THREADS);
+    let threads = FUSED_FWD_THREADS;
     // Leave a little headroom under the opt-in cap for the driver's own use.
     let smem_cap = gpu.max_shared_optin.saturating_sub(1024);
-    let blocks = fused_blocks_override()
-        .unwrap_or(gpu.sm_count)
-        .min(h)
-        .max(1);
+    let blocks = gpu.sm_count.min(h).max(1);
     let units_per_block = h.div_ceil(blocks);
     // Recompute: rounding the slice up may need fewer blocks than requested.
     let blocks = h.div_ceil(units_per_block);
@@ -2661,9 +2499,7 @@ pub fn slstm_fused_time_geometry(
     }
     let gate_scratch = b * 4 * 4 * units_per_block;
     let per_row = units_per_block * 4 * 2;
-    let staged_rows = fused_staged_rows_override()
-        .unwrap_or(hp)
-        .min(smem_cap.saturating_sub(gate_scratch) / per_row)
+    let staged_rows = (smem_cap.saturating_sub(gate_scratch) / per_row)
         .min(hp)
         / FUSED_ROW_PAD
         * FUSED_ROW_PAD;
@@ -2735,14 +2571,12 @@ pub fn slstm_fused_time_bwd_geometry(
     h: usize,
     b: usize,
 ) -> Option<(usize, usize, usize)> {
-    let blocks = fused_blocks_override().unwrap_or(gpu.sm_count).clamp(1, h);
+    let blocks = gpu.sm_count.clamp(1, h);
     let units = h.div_ceil(blocks);
     // Rounding the slice up may need fewer blocks than requested.
     let blocks = h.div_ceil(units);
     let lane_cap = (MAX_BLOCK_THREADS / (32 * units).max(1)).max(1);
-    let warps_per_unit = fused_threads_override()
-        .map_or(b, |t| t / (32 * units).max(1))
-        .clamp(1, b.min(lane_cap).max(1));
+    let warps_per_unit = b.clamp(1, b.min(lane_cap).max(1));
     let threads = 32 * units * warps_per_unit;
     if threads > MAX_BLOCK_THREADS || b * units > threads || blocks > gpu.sm_count {
         return None;
@@ -2838,12 +2672,6 @@ const SB_MAX_WH_REGS: usize = 64;
 /// Units per block for a `[B, H]` sweep: the NARROWEST whose grid stays inside
 /// `max_blocks`, else the widest.
 fn sb_nj_for(h: usize, b: usize, max_blocks: usize) -> usize {
-    if let Some(n) = std::env::var("SLSTM_BATCH_NJ")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        return n;
-    }
     // `rpt` is 1 for every shape this path takes, so a block owns 16 rows.
     let rows = b.div_ceil(16);
     let last = SB_NJ_CANDIDATES[SB_NJ_CANDIDATES.len() - 1];
@@ -2877,15 +2705,6 @@ pub fn slstm_batched_pays(gpu: &Gpu, h: usize, b: usize) -> bool {
 
 /// Rows-per-thread candidates for [`slstm_batched_geometry`], smallest first.
 const SB_RPT_CANDIDATES: [usize; 4] = [1, 2, 4, 8];
-
-/// `SLSTM_BATCH_RPT` pins the rows per thread, for sweeping the grid shape: `rpt` is
-/// the only handle on how many ROW blocks the grid has, and how the grid lands against
-/// the SM count is worth more here than anything inside a block.
-fn sb_rpt_override() -> Option<usize> {
-    std::env::var("SLSTM_BATCH_RPT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-}
 
 /// Resolved launch geometry for [`slstm_batched_fwd`]: the grid is `(cb, blocks_y)`
 /// and one launch covers `blocks_y * 16 * rpt` batch rows.
@@ -2926,9 +2745,6 @@ fn batched_fwd_geometry(gpu: &Gpu, h: usize, b: usize) -> Option<SbGeom> {
     let smem_cap = gpu.max_shared_optin.saturating_sub(1024);
     let ld = h.next_multiple_of(16) + 8; // BF16_LD, in elements; a multiple of 8
     for rpt in SB_RPT_CANDIDATES {
-        if sb_rpt_override().is_some_and(|r| r != rpt) {
-            continue;
-        }
         let br = 16 * rpt;
         // What is live for the whole T-loop: the gate scratch and the `h` tile.
         let live = 16 * 4 * nj * 4 + br * ld * 2;
@@ -3204,9 +3020,6 @@ fn batched_bwd_geometry(gpu: &Gpu, h: usize, b: usize) -> Option<SbGeom> {
     let wk = (nj / 2) / (nj / 8);
     let smem_cap = gpu.max_shared_optin.saturating_sub(1024);
     for rpt in SB_RPT_CANDIDATES {
-        if sb_rpt_override().is_some_and(|r| r != rpt) {
-            continue;
-        }
         let (br, kc) = (16 * rpt, 4 * h / rpt);
         if kc % (16 * wk) != 0 {
             continue; // a warp's share of a chunk is not a whole number of k-tiles
@@ -3662,29 +3475,16 @@ pub fn cumsum_logsig(gpu: &Gpu, f: &GTensor<f32>) -> GTensor<f32> {
     let (bh, t) = (f.rows(), f.cols());
     let mut fc = GTensor::uninit(gpu, &[bh, t]);
     let (ti, bhi) = (t as i32, bh as i32);
-    if !no_block_scan() {
-        let func = gpu.kernels.get("cumsum_logsig_block");
-        let mut lb = gpu.stream.launch_builder(&func);
-        lb.arg(&f.buf).arg(&mut fc.buf).arg(&ti).arg(&bhi);
-        let cfg = LaunchConfig {
-            grid_dim: (bh as u32, 1, 1),
-            block_dim: (scan_block_dim(t), 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { lb.launch(cfg) }.expect("cumsum_logsig_block");
-        return fc;
-    }
-    let func = gpu.kernels.get("cumsum_logsig");
+    let func = gpu.kernels.get("cumsum_logsig_block");
     let mut lb = gpu.stream.launch_builder(&func);
     lb.arg(&f.buf).arg(&mut fc.buf).arg(&ti).arg(&bhi);
-    unsafe { lb.launch(elem_cfg(gpu, bh as u32)) }.expect("cumsum_logsig");
+    let cfg = LaunchConfig {
+        grid_dim: (bh as u32, 1, 1),
+        block_dim: (scan_block_dim(t), 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe { lb.launch(cfg) }.expect("cumsum_logsig_block");
     fc
-}
-
-/// `GPU_NO_BLOCK_SCAN=1` reverts the gate scans to the thread-per-row kernels.
-fn no_block_scan() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("GPU_NO_BLOCK_SCAN").is_ok_and(|v| v != "0"))
 }
 
 /// Block width for the per-row scans: the row length rounded up to a warp, capped at
@@ -3754,12 +3554,6 @@ fn slice_t_inner(
 /// `SLICE_BATCH_MAX` in `mlstm_ops.cu`.
 pub const SLICE_BATCH_MAX: usize = 8;
 
-/// `GPU_NO_SLICE_BATCH=1` reverts slice/unslice to one launch per tensor.
-fn no_slice_batch() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GPU_NO_SLICE_BATCH").is_ok_and(|v| v != "0"))
-}
 
 /// Kernel-argument twin of `SliceBatch` in `mlstm_ops.cu`. Passed by value, so the
 /// field order and types must match the `.cu` definition exactly.
@@ -3797,13 +3591,6 @@ pub fn slice_t_batch(
         c0 + len
     );
 
-    // A/B toggle: one launch per tensor.
-    if no_slice_batch() {
-        return srcs
-            .iter()
-            .map(|&(x, w)| slice_t_as(gpu, x, bh, t, w, c0, len))
-            .collect();
-    }
 
     let mut outs: Vec<GTensor<f32>> = srcs
         .iter()
@@ -3869,12 +3656,6 @@ pub fn unslice_t_batch(
         c0 + len
     );
 
-    if no_slice_batch() {
-        for (dst, src, w) in pairs.iter_mut() {
-            unslice_t_inner(gpu, dst, src, bh, t, *w, len, c0);
-        }
-        return;
-    }
 
     let mut a = SliceBatchArg {
         src: [0; SLICE_BATCH_MAX],
@@ -4016,28 +3797,8 @@ pub fn mlstm_chunk_ab_bwd(
     dig: &mut GTensor<f32>,
 ) {
     let (bh, l) = (b.rows(), b.cols());
-    let (li, bhl) = (l as i32, (bh * l) as i32);
-    if !no_block_scan() {
-        let bh_i = bh as i32;
-        let f = gpu.kernels.get("mlstm_chunk_ab_bwd_block");
-        let mut lb = gpu.stream.launch_builder(&f);
-        lb.arg(&db.buf)
-            .arg(&da.buf)
-            .arg(&b.buf)
-            .arg(&a.buf)
-            .arg(&mut dfc.buf)
-            .arg(&mut dig.buf)
-            .arg(&li)
-            .arg(&bh_i);
-        let cfg = LaunchConfig {
-            grid_dim: (bh as u32, 1, 1),
-            block_dim: (scan_block_dim(l), 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { lb.launch(cfg) }.expect("mlstm_chunk_ab_bwd_block");
-        return;
-    }
-    let f = gpu.kernels.get("mlstm_chunk_ab_bwd");
+    let (li, bh_i) = (l as i32, bh as i32);
+    let f = gpu.kernels.get("mlstm_chunk_ab_bwd_block");
     let mut lb = gpu.stream.launch_builder(&f);
     lb.arg(&db.buf)
         .arg(&da.buf)
@@ -4046,8 +3807,13 @@ pub fn mlstm_chunk_ab_bwd(
         .arg(&mut dfc.buf)
         .arg(&mut dig.buf)
         .arg(&li)
-        .arg(&bhl);
-    unsafe { lb.launch(elem_cfg(gpu, (bh * l) as u32)) }.expect("mlstm_chunk_ab_bwd");
+        .arg(&bh_i);
+    let cfg = LaunchConfig {
+        grid_dim: (bh as u32, 1, 1),
+        block_dim: (scan_block_dim(l), 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe { lb.launch(cfg) }.expect("mlstm_chunk_ab_bwd_block");
 }
 
 /// Copy rows of `src` into arbitrary rows of `dst`: `dst[row_ids[i]] = src[i]`.
@@ -4209,7 +3975,9 @@ pub fn masked_softmax_cross_entropy_u32(
     dmask: &CudaView<'_, u32>,
     inv: f32,
 ) -> (f32, GTensor<f32>) {
-    let (loss, dlogits) = masked_softmax_ce_u32_into(gpu, logits, dtargets, dmask, inv, None);
+    let mut dlogits = GTensor::uninit(gpu, logits.dims());
+    let mut row_loss = GTensor::uninit(gpu, &[logits.rows()]);
+    let loss = masked_softmax_ce_u32_into(gpu, logits, dtargets, dmask, inv, &mut dlogits, &mut row_loss, None);
     (loss, dlogits)
 }
 
@@ -4221,46 +3989,40 @@ pub fn masked_softmax_ce_u32_into(
     dtargets: &CudaView<'_, u32>,
     dmask: &CudaView<'_, u32>,
     inv: f32,
+    dlogits: &mut GTensor<f32>,
+    row_loss: &mut GTensor<f32>,
     acc: Option<&mut CudaSlice<f32>>,
-) -> (f32, GTensor<f32>) {
+) -> f32 {
     let (r, c) = (logits.rows(), logits.cols());
-    let mut dlogits = GTensor::uninit(gpu, &[r, c]);
-    let mut row_loss = gpu.stream.alloc_zeros::<f32>(r).expect("alloc row_loss");
+    assert_eq!(dlogits.dims(), [r, c], "masked CE: dlogits shape");
+    assert_eq!(row_loss.len(), r, "masked CE: row_loss length");
+    row_loss.zero_(gpu);
     let (c_i, r_i) = (c as i32, r as i32);
-    let block = !no_block_scan();
-    let f = gpu.kernels.get(if block {
-        "masked_softmax_ce_block"
-    } else {
-        "masked_softmax_ce"
-    });
+    let f = gpu.kernels.get("masked_softmax_ce_block");
     let mut lb = gpu.stream.launch_builder(&f);
     lb.arg(&logits.buf)
         .arg(dtargets)
         .arg(dmask)
         .arg(&mut dlogits.buf)
-        .arg(&mut row_loss)
+        .arg(&mut row_loss.buf)
         .arg(&c_i)
         .arg(&inv)
         .arg(&r_i);
-    let cfg = if block {
-        // One block per row; the row is C wide, so size the block to it.
-        LaunchConfig {
-            grid_dim: (r as u32, 1, 1),
-            block_dim: (scan_block_dim(c), 1, 1),
-            shared_mem_bytes: 0,
-        }
-    } else {
-        elem_cfg(gpu, r as u32)
+    // One block per row; the row is C wide, so size the block to it.
+    let cfg = LaunchConfig {
+        grid_dim: (r as u32, 1, 1),
+        block_dim: (scan_block_dim(c), 1, 1),
+        shared_mem_bytes: 0,
     };
-    unsafe { lb.launch(cfg) }.expect("masked_softmax_ce");
+    unsafe { lb.launch(cfg) }.expect("masked_softmax_ce_block");
     match acc {
         Some(dst) => {
-            sum_into(gpu, &row_loss, r, inv, dst);
-            (0.0, dlogits)
+            sum_into(gpu, &row_loss.buf, r, inv, dst);
+            0.0
         }
         None => {
-            let losses = gpu.stream.clone_dtoh(&row_loss).expect("download row_loss");
-            (losses.iter().sum::<f32>() * inv, dlogits)
+            let losses = row_loss.to_host(gpu).data;
+            losses.iter().sum::<f32>() * inv
         }
     }
 }
@@ -4352,30 +4114,19 @@ pub fn revcumsum_dlogsig(gpu: &Gpu, dfc: &GTensor<f32>, f: &GTensor<f32>) -> GTe
     let (bh, t) = (dfc.rows(), dfc.cols());
     let mut df = GTensor::uninit(gpu, &[bh, t]);
     let (ti, bhi) = (t as i32, bh as i32);
-    if !no_block_scan() {
-        let func = gpu.kernels.get("revcumsum_dlogsig_block");
-        let mut lb = gpu.stream.launch_builder(&func);
-        lb.arg(&dfc.buf)
-            .arg(&f.buf)
-            .arg(&mut df.buf)
-            .arg(&ti)
-            .arg(&bhi);
-        let cfg = LaunchConfig {
-            grid_dim: (bh as u32, 1, 1),
-            block_dim: (scan_block_dim(t), 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { lb.launch(cfg) }.expect("revcumsum_dlogsig_block");
-        return df;
-    }
-    let func = gpu.kernels.get("revcumsum_dlogsig");
+    let func = gpu.kernels.get("revcumsum_dlogsig_block");
     let mut lb = gpu.stream.launch_builder(&func);
     lb.arg(&dfc.buf)
         .arg(&f.buf)
         .arg(&mut df.buf)
         .arg(&ti)
         .arg(&bhi);
-    unsafe { lb.launch(elem_cfg(gpu, bh as u32)) }.expect("revcumsum_dlogsig");
+    let cfg = LaunchConfig {
+        grid_dim: (bh as u32, 1, 1),
+        block_dim: (scan_block_dim(t), 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe { lb.launch(cfg) }.expect("revcumsum_dlogsig_block");
     df
 }
 
@@ -4571,9 +4322,7 @@ const DCS_STAGES: usize = 4;
 /// prefetch needs more slots per thread than the kernels hold.
 fn dc_scan_blocking(dqk: usize) -> (usize, usize) {
     let tiles = mma_pad(dqk, 8) / 8;
-    let w = warps_pin("MLSTM_WARPS_DCS")
-        .unwrap_or_else(|| tiles.div_ceil(tiles.div_ceil(16)))
-        .max(4);
+    let w = tiles.div_ceil(tiles.div_ceil(16)).max(4);
     (w, tiles.div_ceil(w))
 }
 
@@ -4608,62 +4357,24 @@ fn dc_scan_kernel(
 /// Output tiles one FORWARD parallel block covers — the larger of the `[L, L]`
 /// decay block and the `[L, dhv-slice]` output, since one width serves both loops.
 fn fw_parallel_warps(l: usize, dhv: usize) -> usize {
-    if let Some(w) = warps_pin("MLSTM_WARPS_FW") {
-        return w;
-    }
     let lp = mma_pad(l, 16);
-    let vt = mma_pad(mlstm_vt().min(mma_pad(dhv, 8)), 8);
+    let vt = mma_pad(MLSTM_VT.min(mma_pad(dhv, 8)), 8);
     (lp / 16) * (lp / 8).max(vt / 8)
 }
 
 /// Warps one BACKWARD parallel block wants.
 fn bw_parallel_warps(l: usize, dqk: usize, dhv: usize) -> usize {
-    if let Some(w) = warps_pin("MLSTM_WARPS_BW") {
-        return w;
-    }
     let lp = mma_pad(l, 16);
-    let kt = mma_pad(mlstm_kt().min(mma_pad(dqk, 16)), 16);
-    let vt = mma_pad(mlstm_vt().min(mma_pad(dhv, 16)), 16);
+    let kt = mma_pad(MLSTM_KT.min(mma_pad(dqk, 16)), 16);
+    let vt = mma_pad(MLSTM_VT.min(mma_pad(dhv, 16)), 16);
     (lp * kt.max(vt)).div_ceil(32)
 }
 
 /// Threads per block for a parallel kernel, from the warps one block can keep busy.
 fn parallel_threads(warps: usize) -> u32 {
     const MIN_WARPS: usize = 4;
-    let max_warps = fused_threads_par() as usize / 32;
+    let max_warps = FUSED_THREADS_PAR as usize / 32;
     (warps.clamp(MIN_WARPS, max_warps) * 32) as u32
-}
-
-/// Warp-count pin for one parallel kernel, read from `var` once. The three warp
-/// rules below are fitted per shape, so a new head width is swept through these
-/// rather than guessed — see [`bw_parallel_warps`] for why the rules differ.
-fn warps_pin(var: &'static str) -> Option<usize> {
-    static PINS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<&'static str, Option<usize>>>,
-    > = std::sync::OnceLock::new();
-    let map = PINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = map.lock().unwrap();
-    *map.entry(var).or_insert_with(|| {
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-    })
-}
-
-/// [`FUSED_THREADS_PAR`], with `MLSTM_THREADS_PAR=<n>` honoured so the ceiling
-/// itself can be swept. Rounded down to a power of two — `bw_parallel`'s `dg`
-/// reduction halves the block width.
-fn fused_threads_par() -> u32 {
-    static PIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PIN.get_or_init(|| {
-        std::env::var("MLSTM_THREADS_PAR")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&n| (32..=1024).contains(&n))
-            .map(|n| 1 << n.ilog2())
-            .unwrap_or(FUSED_THREADS_PAR)
-    })
 }
 
 /// Widest block a parallel kernel launches with.
@@ -4683,38 +4394,14 @@ pub const FUSED_MAX_L: usize = 32;
 /// Head-dim slice width the two parallel kernels walk the `dqk` axis in.
 pub const MLSTM_KT: usize = 32;
 
-/// [`MLSTM_VT`], with `MLSTM_VT=<n>` honoured as a pin for a sweep. Rounded to the
-/// mma contraction pad so the value the host sizes for is the value the kernel tiles
-/// to: `dhv` is an output index in the forward but a CONTRACTION in the backward's
-/// phases 4 and 5, so the slice has to be a multiple of the bf16 mma's K = 16.
-pub fn mlstm_vt() -> usize {
-    static PIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let pinned = *PIN.get_or_init(|| {
-        std::env::var("MLSTM_VT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 16)
-    });
-    mma_pad(pinned.unwrap_or(32), 16)
-}
-
-/// `dhv` slice width, the `dhv` twin of [`MLSTM_KT`]. Slices OUTPUT columns rather
-/// than a contraction, so no slice needs accumulating across iterations.
-pub const MLSTM_VT: usize = 64;
+/// `dhv` slice width the two parallel kernels walk, the `dhv` twin of [`MLSTM_KT`]: an
+/// output index in the forward but a contraction in the backward's phases 4 and 5,
+/// so a multiple of the bf16 mma's K = 16. Must match `MLSTM_VT` in
+/// `mlstm_fused.cu`.
+pub const MLSTM_VT: usize = 32;
 
 /// Widest head dim the fused kernels are efficient at.
 pub const FUSED_MAX_HEAD: usize = 128;
-
-pub fn mlstm_kt() -> usize {
-    static PIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let pinned = *PIN.get_or_init(|| {
-        std::env::var("MLSTM_KT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 8)
-    });
-    mma_pad(pinned.unwrap_or(MLSTM_KT), 16)
-}
 
 /// What forward hands to backward. Everything here is `[BH, …]` head-major.
 ///
@@ -4743,7 +4430,7 @@ pub struct MlstmFused {
     c0: Option<GTensor<f32>>,
     /// The allocation the views above live in, when this cache owns one — see
     /// [`alloc`](Self::alloc). `None` for a cache carved from a block's frame.
-    _own: Option<CudaSlice<u8>>,
+    _own: Option<super::GBuf<u8>>,
 }
 
 impl MlstmFused {
@@ -4784,8 +4471,7 @@ impl MlstmFused {
         let probe = Self::carve(gpu, &mut m, st, l, true);
         states(&mut m, &probe);
         // SAFETY: the forward writes every region before the backward reads it.
-        super::graph::before_alloc(gpu);
-        let own = unsafe { gpu.stream.alloc::<u8>(m.bytes().max(1)) }.expect("fused cache");
+        let own = unsafe { super::GBuf::alloc(gpu, m.bytes().max(1)) };
         let mut f = super::Frame::over(gpu, &own);
         let mut out = Self::carve(gpu, &mut f, st, l, true);
         out.cst = Some(states(&mut f, &out));
@@ -4924,8 +4610,8 @@ fn fused_smem(kind: &str, l: usize, dqk: usize, dhv: usize) -> usize {
         }
         "fw_parallel" => {
             let (lp, kp, vp) = (mma_pad(l, 16), mma_pad(dqk, 16), mma_pad(dhv, 8));
-            let kt = mma_pad(mlstm_kt().min(kp), 16);
-            let vt = mma_pad(mlstm_vt().min(vp), 8);
+            let kt = mma_pad(MLSTM_KT.min(kp), 16);
+            let vt = mma_pad(MLSTM_VT.min(vp), 8);
             let (ls, la) = (lp + 1, vt + 1);
             let (lq, lv, ld) = (bf16_ld(kt), bf16_ld(vt), bf16_ld(lp));
             // fp32: the decay matrix, the per-row scalars and the output tile.
@@ -4936,8 +4622,8 @@ fn fused_smem(kind: &str, l: usize, dqk: usize, dhv: usize) -> usize {
         }
         "bw_parallel" => {
             let (lp, kp, vp) = (mma_pad(l, 16), mma_pad(dqk, 16), mma_pad(dhv, 16));
-            let kt = mma_pad(mlstm_kt().min(kp), 16);
-            let vt = mma_pad(mlstm_vt().min(vp), 16);
+            let kt = mma_pad(MLSTM_KT.min(kp), 16);
+            let vt = mma_pad(MLSTM_VT.min(vp), 16);
             let (ls, lv, lk) = (lp + 1, vt + 1, kt + 1);
             let (lqb, lvb, ldb) = (bf16_ld(kt), bf16_ld(vt), bf16_ld(lp));
             // Phase 5 reuses the three fp32 tiles' space for all of V and d_num.
@@ -4966,11 +4652,11 @@ fn bf16_ld(w: usize) -> usize {
 /// Whether `(name, spec)` has not yet been opted into `bytes` of dynamic shared memory,
 /// recording it if so. The attribute stays on the function, so one call per size is
 /// enough; every further call is a driver round trip per launch.
-fn smem_opt_in_new(gpu: &Gpu, name: &str, spec: Option<super::kernels::MlstmSpec>, bytes: u32) -> bool {
+fn smem_opt_in_new(gpu: &Gpu, name: &str, spec: super::kernels::MlstmSpec, bytes: u32) -> bool {
     use std::cell::RefCell;
     use std::collections::HashSet;
     thread_local! {
-        static DONE: RefCell<HashSet<(usize, String, Option<super::kernels::MlstmSpec>, u32)>> =
+        static DONE: RefCell<HashSet<(usize, String, super::kernels::MlstmSpec, u32)>> =
             RefCell::new(HashSet::new());
     }
     DONE.with(|d| {
@@ -4984,24 +4670,8 @@ fn smem_opt_in_new(gpu: &Gpu, name: &str, spec: Option<super::kernels::MlstmSpec
     })
 }
 
-/// Fetch a fused kernel and opt it into the shared memory it needs.
-///
-/// Past 48 KB the driver requires an explicit per-function opt-in.
-fn fused_kernel(gpu: &Gpu, name: &str, smem_floats: usize) -> (cudarc::driver::CudaFunction, u32) {
-    let bytes = (smem_floats * std::mem::size_of::<f32>()) as u32;
-    let f = gpu.kernels.get(name);
-    if bytes > 48 * 1024 && smem_opt_in_new(gpu, name, None, bytes) {
-        f.set_attribute(
-            cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            bytes as i32,
-        )
-        .unwrap_or_else(|e| panic!("{name}: cannot opt into {bytes} B of shared memory: {e:?}"));
-    }
-    (f, bytes)
-}
-
-/// [`fused_kernel`], but preferring a build with the shape baked in as compile-time
-/// constants — the reference's `tl.constexpr` shape parameters.
+/// A fused kernel built with the shape baked in as compile-time constants — the
+/// reference's `tl.constexpr` shape parameters.
 fn fused_kernel_spec(
     gpu: &Gpu,
     name: &'static str,
@@ -5009,21 +4679,15 @@ fn fused_kernel_spec(
     spec: super::kernels::MlstmSpec,
 ) -> (cudarc::driver::CudaFunction, u32) {
     let bytes = (smem_floats * std::mem::size_of::<f32>()) as u32;
-    match gpu.kernels.mlstm_specialized(&gpu.context, name, spec) {
-        Some(f) => {
-            if bytes > 48 * 1024 && smem_opt_in_new(gpu, name, Some(spec), bytes) {
-                f.set_attribute(
-                    cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    bytes as i32,
-                )
-                .unwrap_or_else(|e| {
-                    panic!("{name}: cannot opt into {bytes} B of shared memory: {e:?}")
-                });
-            }
-            (f, bytes)
-        }
-        None => fused_kernel(gpu, name, smem_floats),
+    let f = gpu.kernels.mlstm_specialized(&gpu.context, name, spec);
+    if bytes > 48 * 1024 && smem_opt_in_new(gpu, name, spec, bytes) {
+        f.set_attribute(
+            cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes as i32,
+        )
+        .unwrap_or_else(|e| panic!("{name}: cannot opt into {bytes} B of shared memory: {e:?}"));
     }
+    (f, bytes)
 }
 
 fn fused_cfg(grid: (u32, u32, u32), threads: u32, smem: u32) -> LaunchConfig {
@@ -5336,8 +5000,8 @@ pub fn mlstm_fused_fw_into(
             dhv,
             h: st.heads,
             threads: par_threads,
-            kt: mlstm_kt(),
-            vt: mlstm_vt(),
+            kt: MLSTM_KT,
+            vt: MLSTM_VT,
         },
     );
     let mut lb = gpu.stream.launch_builder(&f);
@@ -5473,8 +5137,8 @@ pub fn mlstm_fused_bw(
             dhv,
             h: st.heads,
             threads: par_threads,
-            kt: mlstm_kt(),
-            vt: mlstm_vt(),
+            kt: MLSTM_KT,
+            vt: MLSTM_VT,
         },
     );
     let mut lb = gpu.stream.launch_builder(&f);
@@ -5566,7 +5230,7 @@ mod tests {
             let inv = 0.25;
 
             let (tv, mv) = (dt.slice(..), dm.slice(..));
-            let (_, fast) = masked_softmax_ce_u32_into(&gpu, &logits, &tv, &mv, inv, None);
+            let (_, fast) = masked_softmax_cross_entropy_u32(&gpu, &logits, &tv, &mv, inv);
 
             let (c_i, r_i) = (c as i32, r as i32);
             let mut slow = GTensor::uninit(&gpu, &[r, c]);
