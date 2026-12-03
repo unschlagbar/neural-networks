@@ -127,7 +127,7 @@ pub const PARQUET_LANGUAGE_COLUMN: &str = "language";
 /// with `PARQUET_TEXT_COLUMN`), anything else is text with `<|endoftext|>`
 /// separators. A directory is walked shard by shard.
 pub const TRAIN_DATA: &str = "data/mix/pretrain_v2";
-pub const VAL_DATA: &str = "../../training_data/TinyStoriesV2-GPT4-valid.txt";
+pub const VAL_DATA: &str = "data/mix/val_fineweb/val.txt";
 /// LAMBADA, the OpenAI test split (`EleutherAI/lambada_openai`): one `{"text": …}` per line.
 pub const LAMBADA_DATA: &str = "../../training_data/lambada/lambada_test_en.jsonl";
 /// Multiple-choice task files (`<task>.jsonl`) from `scripts/fetch_mc_evals.py`.

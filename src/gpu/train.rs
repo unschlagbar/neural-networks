@@ -364,8 +364,12 @@ pub fn validate_hierarchical_gpu(model_path: &str) {
 
     model.set_offload(&gpu, false);
     model.set_forward_only(true);
+    model.set_stateful(true);
 
-    println!("Streaming validation set from '{VAL_DATA}' in {CHUNK_BYTES}-byte chunks ...");
+    println!(
+        "Streaming validation set from '{VAL_DATA}' in {CHUNK_BYTES}-byte chunks, \
+         each document on its own, state carried through its windows ..."
+    );
     let mut data = ChunkedWordDataSet::open(
         tokenizer,
         VAL_DATA,
@@ -375,36 +379,40 @@ pub fn validate_hierarchical_gpu(model_path: &str) {
         CHUNK_BYTES,
     );
 
+    // Pooled over every scored row, so a document weighs what it holds.
     let start = Instant::now();
-    let mut c_total = 0.0;
-    let mut w_total = 0.0;
+    let mut nll = 0.0f64;
+    let mut rows = 0usize;
+    let mut scored_words = 0usize;
     let mut windows = 0usize;
     while let Some(chunk) = data.next_chunk() {
-        for batch in chunk.iter() {
-            let tokens: Vec<usize> = batch.tokens.iter().map(|&t| t as usize).collect();
-            let words = &batch.words;
-            if words.len() < 2 {
-                continue; // no decoded word in this window
+        for win in chunk.document_windows(WORDS_PER_SEQ, MAX_WINDOW_TOKENS) {
+            let tokens: Vec<usize> = win.tokens.iter().map(|&t| t as usize).collect();
+            model.set_continues(win.continues);
+            model.set_doc_starts(&win.doc_starts);
+            let loss = model.eval_loss(&gpu, &tokens, &win.words);
+            if model.last_rows() == 0 {
+                continue;
             }
-            model.set_doc_starts(&batch.doc_starts);
-            c_total += model.eval_loss(&gpu, &tokens, words);
-            w_total += model.last_word_loss();
+            nll += loss as f64 * model.last_rows() as f64;
+            rows += model.last_rows();
+            scored_words += model.last_scored_words();
             windows += 1;
         }
         println!(
             "  {windows} windows  char {:.3}  word {:.3}  ({:.0?})",
-            c_total / windows.max(1) as f32,
-            w_total / windows.max(1) as f32,
+            nll / rows.max(1) as f64,
+            nll / scored_words.max(1) as f64,
             start.elapsed(),
         );
     }
 
-    if windows == 0 {
+    if windows == 0 || rows == 0 {
         eprintln!("no windows in validation set");
         std::process::exit(2);
     }
-    let c_loss = c_total / windows as f32;
-    let w_loss = w_total / windows as f32;
+    let c_loss = (nll / rows as f64) as f32;
+    let w_loss = (nll / scored_words as f64) as f32;
     println!(
         "\n── validation ({windows} windows, {:.0?}) ──",
         start.elapsed()

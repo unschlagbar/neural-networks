@@ -16,14 +16,131 @@ const OPERATORS: &[&[u8]] = &[
     b">>", b"..", b"//", b"/*", b"*/", b"#[",
 ];
 
+const ZWJ: char = '\u{200D}';
+
 #[inline]
 fn byte_of(tok: u16) -> Option<u8> {
     ((tok as usize) < BYTE_TOKENS).then_some(tok as u8)
 }
 
+/// Decode the UTF-8 character starting at `i`, returning its byte length.
+/// `None` for a special token, a stray continuation byte or a truncated char.
+fn char_at(seq: &[u16], i: usize) -> Option<(usize, char)> {
+    let b0 = byte_of(*seq.get(i)?)?;
+    let len = match b0 {
+        0x00..=0x7F => return Some((1, b0 as char)),
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => return None,
+    };
+    if i + len > seq.len() {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    for (slot, &t) in buf[..len].iter_mut().zip(&seq[i..i + len]) {
+        *slot = byte_of(t)?;
+    }
+    let ch = std::str::from_utf8(&buf[..len]).ok()?.chars().next()?;
+    Some((len, ch))
+}
+
+/// A letter or digit in some script. `ʼ` (U+02BC) is a modifier letter to
+/// Unicode but segments as the apostrophe it stands in for.
 #[inline]
-fn is_ws(tok: u16) -> bool {
-    matches!(byte_of(tok), Some(b' ' | b'\t' | b'\n' | b'\r'))
+fn is_alnum(c: char) -> bool {
+    c.is_alphanumeric() && c != '\u{02BC}'
+}
+
+/// The non-ASCII character at `i`: its byte length and whether it is
+/// alphanumeric.
+fn non_ascii(seq: &[u16], i: usize) -> Option<(usize, bool)> {
+    char_at(seq, i)
+        .filter(|&(len, _)| len > 1)
+        .map(|(len, c)| (len, is_alnum(c)))
+}
+
+/// Byte length of an apostrophe at `i`: ASCII `'` or a look-alike (`’ ‘ ʼ`),
+/// which segments exactly like `'`.
+fn apostrophe_len(seq: &[u16], i: usize) -> Option<usize> {
+    match char_at(seq, i)? {
+        (1, '\'') => Some(1),
+        (len, '\u{2018}' | '\u{2019}' | '\u{02BC}') => Some(len),
+        _ => None,
+    }
+}
+
+/// Byte length of the whitespace character at `i`: ASCII space, tab, CR, LF,
+/// or a Unicode space (NBSP, narrow NBSP, ideographic space, ...).
+fn ws_len(seq: &[u16], i: usize) -> Option<usize> {
+    match byte_of(*seq.get(i)?)? {
+        b' ' | b'\t' | b'\n' | b'\r' => Some(1),
+        0x80..=0xFF => char_at(seq, i)
+            .filter(|&(_, c)| c.is_whitespace())
+            .map(|(len, _)| len),
+        _ => None,
+    }
+}
+
+/// A character that belongs to the one before it and never starts a word:
+/// combining marks, joiners and invisible format characters (soft hyphen,
+/// zero-width space), variation selectors, emoji skin tones and tags,
+/// Brahmic and Thai/Lao dependent signs.
+fn is_extend(c: char) -> bool {
+    let u = c as u32;
+    match u {
+        0x00AD
+        | 0x200B
+        | 0x2060..=0x2064
+        | 0xFEFF
+        | 0x0300..=0x036F
+        | 0x0483..=0x0489
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x200C..=0x200D
+        | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F
+        | 0x1F3FB..=0x1F3FF
+        | 0xE0020..=0xE007F
+        | 0xE0100..=0xE01EF => true,
+        // Every Brahmic block shares the ISCII layout: signs, nukta, vowel
+        // signs, virama, length marks.
+        0x0900..=0x0DFF => matches!(u & 0x7F, 0x00..=0x03 | 0x3A..=0x3C | 0x3E..=0x4F | 0x51..=0x57 | 0x62..=0x63),
+        0x0E00..=0x0EFF => matches!(u & 0x7F, 0x31 | 0x34..=0x3C | 0x47..=0x4E),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Extend `e` over combining characters, and across a zero-width joiner into
+/// the character it joins (emoji sequences such as 👨‍👩‍👧).
+fn absorb_extend(seq: &[u16], mut e: usize) -> usize {
+    while let Some((len, c)) = char_at(seq, e).filter(|&(_, c)| is_extend(c)) {
+        e += len;
+        if c == ZWJ
+            && let Some((len, _)) = char_at(seq, e).filter(|&(_, n)| !n.is_whitespace())
+        {
+            e += len;
+        }
+    }
+    e
 }
 
 /// ASCII identifier byte. Non-ASCII is handled by `non_ascii`, which needs the
@@ -41,36 +158,16 @@ fn is_ident_start(tok: u16) -> bool {
     is_ident(tok) && !matches!(byte_of(tok), Some(b'0'..=b'9'))
 }
 
-/// Decode the non-ASCII UTF-8 character starting at `i`, returning its byte
-/// length and whether it is alphanumeric (a letter or digit in some script).
-fn non_ascii(seq: &[u16], i: usize) -> Option<(usize, bool)> {
-    let b0 = byte_of(seq[i])?;
-    let len = match b0 {
-        0x80..=0xBF => return None, // stray continuation byte
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => return None, // ASCII, or invalid lead
-    };
-    if i + len > seq.len() {
-        return None;
-    }
-    let mut buf = [0u8; 4];
-    for (slot, &t) in buf[..len].iter_mut().zip(&seq[i..i + len]) {
-        *slot = byte_of(t)?;
-    }
-    let ch = std::str::from_utf8(&buf[..len]).ok()?.chars().next()?;
-    Some((len, ch.is_alphanumeric()))
-}
-
 /// Length of the identifier run at `i` (ASCII bytes plus whole non-ASCII
-/// alphanumeric characters), or 0 if none starts here.
+/// alphanumeric or combining characters), or 0 if none starts here.
 fn ident_run(seq: &[u16], mut e: usize) -> usize {
     let start = e;
     while e < seq.len() {
         if is_ident(seq[e]) {
             e += 1;
-        } else if let Some((len, true)) = non_ascii(seq, e) {
+        } else if let Some((len, _)) = char_at(seq, e)
+            .filter(|&(len, c)| len > 1 && (is_alnum(c) || is_extend(c)))
+        {
             e += len;
         } else {
             break;
@@ -82,6 +179,58 @@ fn ident_run(seq: &[u16], mut e: usize) -> usize {
 #[inline]
 fn is_digit(tok: u16) -> bool {
     matches!(byte_of(tok), Some(b'0'..=b'9'))
+}
+
+/// Start of the second word in a camelCase run: a capital after a lowercase
+/// letter, or the last capital of an acronym followed by two lowercase letters
+/// (`XML|Http`, while `IDs` and `APIs` stay whole). A hex literal's digits
+/// (`0x1aF`) are not camelCase.
+fn camel_cut(seq: &[u16], i: usize, e: usize) -> Option<usize> {
+    let b = |k: usize| byte_of(seq[k]).unwrap_or(0);
+    if b(i) == b'x' && (i + 1..e).all(|k| b(k).is_ascii_hexdigit()) {
+        return None;
+    }
+    (i + 1..e).find(|&k| {
+        b(k).is_ascii_uppercase()
+            && (b(k - 1).is_ascii_lowercase()
+                || (b(k - 1).is_ascii_uppercase()
+                    && k + 2 < e
+                    && b(k + 1).is_ascii_lowercase()
+                    && b(k + 2).is_ascii_lowercase()))
+    })
+}
+
+/// Whether the identifier run `i..e` is an encoded blob (base64, a key) rather
+/// than a name: a blob switches between lowercase, uppercase and digits at
+/// most of its characters, a camelCase name at a third of them or fewer.
+fn is_blob(seq: &[u16], i: usize, e: usize) -> bool {
+    let class = |t: u16| match byte_of(t) {
+        Some(b'a'..=b'z') => 0,
+        Some(b'A'..=b'Z') => 1,
+        Some(b'0'..=b'9') => 2,
+        _ => 3,
+    };
+    let changes = seq[i..e].windows(2).filter(|w| class(w[0]) != class(w[1])).count();
+    e - i >= 16 && 2 * changes > e - i
+}
+
+/// Length of a hex blob at `i` (a hash, a checksum): 8+ hex digits with at
+/// least two digits and two letters, all letters in one case. It stays one
+/// word for `push_capped` to chop instead of splitting at every digit/letter
+/// seam.
+fn hex_blob_len(seq: &[u16], i: usize) -> Option<usize> {
+    let run = seq[i..]
+        .iter()
+        .take_while(|&&t| byte_of(t).is_some_and(|b| b.is_ascii_hexdigit()))
+        .count();
+    if run < 8 || seq.get(i + run).is_some_and(|&t| is_ident(t)) {
+        return None;
+    }
+    let bytes = || seq[i..i + run].iter().map(|&t| t as u8);
+    let digits = bytes().filter(u8::is_ascii_digit).count();
+    let lower = bytes().filter(u8::is_ascii_lowercase).count();
+    let upper = bytes().filter(u8::is_ascii_uppercase).count();
+    (digits >= 2 && ((lower >= 2 && upper == 0) || (upper >= 2 && lower == 0))).then_some(run)
 }
 
 /// Length of the operator matching at `i`, if any.
@@ -101,8 +250,15 @@ fn operator_len(seq: &[u16], i: usize) -> Option<usize> {
 fn core_end(seq: &[u16], i: usize) -> usize {
     let tok = seq[i];
 
+    if let Some(len) = hex_blob_len(seq, i) {
+        return i + len;
+    }
+
     if is_ident_start(tok) || matches!(non_ascii(seq, i), Some((_, true))) {
         let mut e = i + ident_run(seq, i).max(1);
+        if is_blob(seq, i, e) {
+            return e;
+        }
         if let Some(u) = seq[i..e]
             .iter()
             .position(|&t| byte_of(t) == Some(b'_'))
@@ -117,15 +273,29 @@ fn core_end(seq: &[u16], i: usize) -> usize {
                 return u;
             }
         }
-        if let Some(d) = seq[i..e].iter().position(|&t| is_digit(t)) {
+        // Up to three trailing digits stay in the name (`u128`, `sha256`); a
+        // longer number is cut off and paired like any other.
+        let digit_cut = seq[i..e].iter().position(|&t| is_digit(t)).and_then(|d| {
             let d = i + d;
             let run = seq[d..e].iter().take_while(|&&t| is_digit(t)).count();
-            if run > 2 || d + run < e {
-                return d + run.min(2);
+            if run > 3 {
+                Some(d)
+            } else {
+                (d + run < e).then_some(d + run)
             }
+        });
+        let cut = match (digit_cut, camel_cut(seq, i, e)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(c) = cut {
+            return c;
         }
-        while e + 1 < seq.len() && byte_of(seq[e]) == Some(b'\'') && is_ident(seq[e + 1]) {
-            e += 1; // over the apostrophe
+        while let Some(q) = apostrophe_len(seq, e)
+            && e + q < seq.len()
+            && is_ident(seq[e + q])
+        {
+            e += q;
             e += ident_run(seq, e);
         }
         if e + 1 < seq.len() && byte_of(seq[e]) == Some(b'-') && is_ident(seq[e + 1]) {
@@ -135,16 +305,25 @@ fn core_end(seq: &[u16], i: usize) -> usize {
     }
 
     if is_digit(tok) {
+        if byte_of(tok) == Some(b'0')
+            && byte_of(*seq.get(i + 1).unwrap_or(&0)) == Some(b'x')
+            && hex_blob_len(seq, i + 2).is_some()
+        {
+            return i + 2;
+        }
         let run = seq[i..].iter().take_while(|&&t| is_digit(t)).count();
         return i + run.min(2);
     }
 
-    if byte_of(tok) == Some(b'\'') && i + 1 < seq.len() && is_ident_start(seq[i + 1]) {
-        let mut e = i + 1;
+    if let Some(q) = apostrophe_len(seq, i)
+        && i + q < seq.len()
+        && is_ident_start(seq[i + q])
+    {
+        let mut e = i + q;
         while e < seq.len() && is_ident(seq[e]) {
             e += 1;
         }
-        if e >= seq.len() || byte_of(seq[e]) != Some(b'\'') {
+        if apostrophe_len(seq, e).is_none() {
             return e;
         }
     }
@@ -163,7 +342,14 @@ fn core_end(seq: &[u16], i: usize) -> usize {
         return i + len;
     }
 
-    if let Some((len, false)) = non_ascii(seq, i) {
+    if let Some((len, c)) = char_at(seq, i).filter(|&(len, _)| len > 1) {
+        // A flag is a pair of regional indicators.
+        if is_regional_indicator(c)
+            && let Some((next, r)) = char_at(seq, i + len)
+            && is_regional_indicator(r)
+        {
+            return i + len + next;
+        }
         return i + len;
     }
 
@@ -171,7 +357,7 @@ fn core_end(seq: &[u16], i: usize) -> usize {
 }
 
 /// Segment `seq` into words, returning exclusive ends: word `i` spans
-/// `ends[i-1]..ends[i]` (`0..ends[0]` for the first). See the module docs.
+/// `ends[i-1]..ends[i]` (`0..ends[0]` for the first).
 pub fn word_ends(seq: &[u16]) -> Vec<u32> {
     let n = seq.len();
     let mut ends: Vec<u32> = Vec::new();
@@ -180,42 +366,63 @@ pub fn word_ends(seq: &[u16]) -> Vec<u32> {
     while i < n {
         let start = i;
 
-        if is_ws(seq[i]) {
-            let mut ws = i;
-            while ws < n && is_ws(seq[ws]) {
-                ws += 1;
+        if ws_len(seq, i).is_some() {
+            while let Some(len) = ws_len(seq, i) {
+                i += len;
             }
-            push_capped(&mut ends, i, ws);
-            i = ws;
+            push_capped(seq, &mut ends, start, i);
             continue;
         }
 
-        let core = core_end(seq, i);
+        let core = absorb_extend(seq, core_end(seq, i));
 
         let mut end = core;
-        while end < n && is_ws(seq[end]) && end - core < MAX_WS_SUFFIX {
-            end += 1;
+        while let Some(len) = ws_len(seq, end)
+            && end + len - core <= MAX_WS_SUFFIX
+        {
+            end += len;
         }
-        if end < n && is_ws(seq[end]) {
+        if ws_len(seq, end).is_some() {
             end = core; // run is longer than the cap — none of it belongs here
         }
 
-        push_capped(&mut ends, start, end);
+        push_capped(seq, &mut ends, start, end);
         i = end;
     }
 
     ends
 }
 
-/// Push word `start..end`, chopping it into `MAX_WORD_BYTES` pieces if it is
-/// longer (a huge identifier, a base64 blob, an indent block).
-fn push_capped(ends: &mut Vec<u32>, start: usize, end: usize) {
+/// Push word `start..end`, chopping it into pieces of at most
+/// `MAX_WORD_BYTES` if it is longer (a huge identifier, a base64 blob, an
+/// indent block, a sentence in a script without spaces).
+fn push_capped(seq: &[u16], ends: &mut Vec<u32>, start: usize, end: usize) {
     let mut s = start;
     while end - s > MAX_WORD_BYTES {
-        s += MAX_WORD_BYTES;
+        s = cap_cut(seq, s);
         ends.push(s as u32);
     }
     ends.push(end as u32);
+}
+
+/// Where to cut an over-long word starting at `s`: the last character boundary
+/// at or before `s + MAX_WORD_BYTES`, moved back so a combining character stays
+/// with its base. Falls back to the plain boundary when the piece would be
+/// nothing but combining characters.
+fn cap_cut(seq: &[u16], s: usize) -> usize {
+    let starts_char = |k: usize| !matches!(byte_of(seq[k]), Some(0x80..=0xBF));
+    let mut cut = s + MAX_WORD_BYTES;
+    while cut > s + 1 && !starts_char(cut) {
+        cut -= 1;
+    }
+    let mut base = cut;
+    while base > s && char_at(seq, base).is_some_and(|(_, c)| is_extend(c)) {
+        base -= 1;
+        while base > s && !starts_char(base) {
+            base -= 1;
+        }
+    }
+    if base > s { base } else { cut }
 }
 
 /// Split a sampling prefix into the words that are certainly complete and the
@@ -239,186 +446,5 @@ pub fn split_prefix(prefix: &[u16]) -> (Vec<&[u16]>, &[u16]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tokenizer_utf8::Utf8Tokenizer;
-
-    /// Segment `text` and render the words back as strings.
-    fn words(text: &str) -> Vec<String> {
-        let tok = Utf8Tokenizer::new();
-        let seq = tok.to_tokens(text);
-        let mut out = Vec::new();
-        let mut start = 0;
-        for e in word_ends(&seq) {
-            out.push(tok.to_text(&seq[start..e as usize]));
-            start = e as usize;
-        }
-        out
-    }
-
-    #[test]
-    fn words_tile_the_input_exactly() {
-        let src = "fn main() {\n    let x: Vec<u8> = vec![1, 2];\n}\n";
-        assert_eq!(words(src).concat(), src);
-    }
-
-    #[test]
-    fn identifiers_paths_and_operators_stay_whole() {
-        assert_eq!(
-            words("foo::bar(x) -> u32"),
-            ["foo", "::", "bar", "(", "x", ") ", "-> ", "u32"]
-        );
-    }
-
-    #[test]
-    fn whitespace_closes_the_word_it_follows() {
-        assert_eq!(
-            words("fn f() {\n    let y = 1;\n}"),
-            [
-                "fn ", "f", "(", ") ", "{\n    ", "let ", "y ", "= ", "1", ";\n", "}"
-            ]
-        );
-    }
-
-    /// Digits come out in pairs — a number is where byte-level spelling carries
-    /// the meaning, and two digits per backbone step keeps magnitude legible
-    /// without spending a step per digit. Pairing runs from the left, so an odd
-    /// count leaves the lone digit last.
-    #[test]
-    fn digits_segment_into_pairs() {
-        assert_eq!(words("128"), ["12", "8"]);
-        assert_eq!(words("1234"), ["12", "34"]);
-        assert_eq!(words("7"), ["7"]);
-        assert_eq!(words("1000000"), ["10", "00", "00", "0"]);
-        assert_eq!(words("x = 42;"), ["x ", "= ", "42", ";"]);
-    }
-
-    /// The digit/letter cut is one-directional: a letter AFTER digits closes the
-    /// word, so a hex prefix or a type suffix comes out whole; digits after
-    /// letters stay inside the name they belong to.
-    #[test]
-    fn letters_after_digits_split_but_not_the_reverse() {
-        assert_eq!(words("0xFF"), ["0", "xFF"]);
-        assert_eq!(words("1u32"), ["1", "u32"]);
-        assert_eq!(words("1_000u32"), ["1", "_00", "0", "u32"]);
-        assert_eq!(words("3.14"), ["3", ".", "14"]);
-        assert_eq!(words("0..=9"), ["0", "..=", "9"]);
-        // Digits following letters do not open a new word.
-        assert_eq!(words("Vec2"), ["Vec2"]);
-        assert_eq!(words("u32"), ["u32"]);
-        assert_eq!(words("sha256"), ["sha25", "6"]);
-    }
-
-    /// An underscore between identifier bytes closes the word it follows, the
-    /// way the hyphen and a trailing space do — a snake_case name reaches the
-    /// backbone as its parts rather than as one opaque blob.
-    #[test]
-    fn underscore_cuts_the_word() {
-        assert_eq!(
-            words("build_hierarchical_model"),
-            ["build_", "hierarchical_", "model"]
-        );
-        assert_eq!(words("MAX_LEN"), ["MAX_", "LEN"]);
-        assert_eq!(words("foo__bar"), ["foo__", "bar"]);
-        assert_eq!(words("_private"), ["_private"]);
-        assert_eq!(words("x_ = 1"), ["x_ ", "= ", "1"]);
-        assert_eq!(words("let x_y = 1;"), ["let ", "x_", "y ", "= ", "1", ";"]);
-    }
-
-    #[test]
-    fn lifetimes_differ_from_char_literals() {
-        assert_eq!(words("&'a str"), ["&", "'a ", "str"]);
-        assert_eq!(words("'a'"), ["'", "a", "'"]);
-    }
-
-    /// English contractions and possessives stay one word — an apostrophe that
-    /// FOLLOWS letters is absorbed, so prose isn't shredded into `can` + `'t`.
-    /// Lifetimes (apostrophe FIRST) are unaffected, checked above.
-    #[test]
-    fn contractions_stay_whole() {
-        assert_eq!(words("can't"), ["can't"]);
-        assert_eq!(words("they've"), ["they've"]);
-        assert_eq!(words("o'clock"), ["o'clock"]);
-        assert_eq!(words("rock'n'roll"), ["rock'n'roll"]);
-        // A contraction mid-sentence keeps its trailing space suffix.
-        assert_eq!(words("it's fine"), ["it's ", "fine"]);
-    }
-
-    #[test]
-    fn multibyte_chars_stay_inside_one_word() {
-        assert_eq!(words("\"Größe\""), ["\"", "Größe", "\""]);
-        assert_eq!(words("日本語"), ["日本語"]);
-    }
-
-    /// A divider rule is one word, not one word per byte. Operators are unaffected:
-    /// the run rule needs three or more of the same byte.
-    #[test]
-    fn punctuation_runs_are_one_word() {
-        assert_eq!(words("--------"), ["--------"]);
-        assert_eq!(words("===="), ["===="]);
-        assert_eq!(words("****"), ["****"]);
-        assert_eq!(words("###"), ["###"]);
-        assert_eq!(words("// ------- x"), ["// ", "------- ", "x"]);
-        // Two of a kind is still an operator, and mixed runs stay split.
-        assert_eq!(words("a..=b"), ["a", "..=", "b"]);
-        assert_eq!(words("x::y"), ["x", "::", "y"]);
-        assert_eq!(words("/// doc"), ["/// ", "doc"]);
-        assert_eq!(words("a // c"), ["a ", "// ", "c"]);
-        assert_eq!(words("0..9"), ["0", "..", "9"]);
-        assert_eq!(words("x <<= 2"), ["x ", "<<= ", "2"]);
-        assert_eq!(words("#![allow]"), ["#![", "allow", "]"]);
-        // A rule longer than the cap still splits, and still tiles exactly.
-        let rule = "-".repeat(80);
-        assert!(words(&rule).iter().all(|w| w.len() <= MAX_WORD_BYTES));
-        assert_eq!(words(&rule).concat(), rule);
-    }
-
-    /// A hyphen between identifier bytes closes the word it follows, the way a
-    /// trailing space does — so a compound splits into its parts instead of
-    /// spending a whole backbone step on a lone `-`. Arithmetic and operator
-    /// minus are unaffected.
-    #[test]
-    fn hyphen_sticks_to_the_word_before_it() {
-        assert_eq!(words("cross-entropy"), ["cross-", "entropy"]);
-        assert_eq!(words("well-known word"), ["well-", "known ", "word"]);
-        assert_eq!(words("a-b-c"), ["a-", "b-", "c"]);
-        // No identifier byte before the `-` → it stays its own word.
-        assert_eq!(words("a - b"), ["a ", "- ", "b"]);
-        assert_eq!(words("-5"), ["-", "5"]);
-        assert_eq!(words("x -= 1"), ["x ", "-= ", "1"]);
-        assert_eq!(words("-> u32"), ["-> ", "u32"]);
-        // A trailing hyphen has no identifier after it, so it stands alone.
-        assert_eq!(words("wait- x"), ["wait", "- ", "x"]);
-    }
-
-    /// Non-ASCII *punctuation* segments like its ASCII twin instead of gluing
-    /// onto the neighbouring word — but stays one word per character, not one
-    /// per UTF-8 byte.
-    #[test]
-    fn typographic_punctuation_splits_like_ascii() {
-        assert_eq!(words("“hi”"), ["“", "hi", "”"]);
-        assert_eq!(words("\"hi\""), ["\"", "hi", "\""]);
-        assert_eq!(words("a — b"), ["a ", "— ", "b"]);
-        assert_eq!(words("wait…"), ["wait", "…"]);
-        // Accented letters are alphanumeric, so they still bind into the word.
-        assert_eq!(words("café “x”"), ["café ", "“", "x", "”"]);
-    }
-
-    #[test]
-    fn no_word_exceeds_the_cap() {
-        let long = "x".repeat(MAX_WORD_BYTES * 3 + 5);
-        let text = format!("let {long} = 1;");
-        assert!(words(&text).iter().all(|w| w.len() <= MAX_WORD_BYTES));
-        assert_eq!(words(&text).concat(), text);
-    }
-
-    #[test]
-    fn prefix_splits_off_the_partial_word() {
-        let tok = Utf8Tokenizer::new();
-        let seq = tok.to_tokens("fn ma");
-        let (complete, tail) = split_prefix(&seq);
-        assert_eq!(complete.len(), 1);
-        assert_eq!(tok.to_text(complete[0]), "fn ");
-        assert_eq!(tok.to_text(tail), "ma");
-    }
-}
+#[path = "tests/segment.rs"]
+mod tests;

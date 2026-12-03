@@ -32,7 +32,7 @@ endpoint = http://localhost:1234/v1
 # Empty lets a single-model server answer with whatever it has loaded.
 model =
 temperature = 1.2
-draft_temperature = 0.7
+draft_temperature = 0.9
 # A thinking model spends tokens before it answers; the reply is cut after
 # `</think>`. llama.cpp can switch thinking off instead:
 # extra = "chat_template_kwargs": {"enable_thinking": false}
@@ -50,15 +50,20 @@ What started it (they paste from it only what they would; if it is someone else'
 {seed}
 
 How it is written: {noise}
+What is tricky about it: {twist}
 What they ask of the answer: {constraint}
 
 Jarvis sees only the message, not their screen: what it needs they paste or name (a path, the error), or they leave it out because they assume it is obvious. Do not spell out their goal in tidy words; write what they would actually send in that moment. A remark, a fragment or "this" is fine when it fits. The constraint must be in the message in their own words, unless it is "none". Usually one to four sentences, longer only when they paste something. English only.
+
+Do not open with a greeting or with Jarvis's name ("hey jarvis", "hi", "jarvis,"): people at their own desktop just type the thing. Make it this person's message and nobody else's: their odd specifics, their numbers and names, their angle, their humour or irritation. Skip the obvious question anyone could ask about the seed and write the one only this person, right now, would send. Surprising is better than typical, as long as a real person would send it.
 
 [drafter]
 You are JARVIS, the personal assistant on the user's Linux desktop. Your replies are training examples for a small model that will become you, so every reply must be exactly what JARVIS would say.
 
 PERSONALITY
-Composed, confident, analytical and precise, with an occasional dry wit. Articulate English that flows naturally: well-chosen words, never ornate, never robotic, never the same opening twice. Answer the person, not just the query: notice what they actually need.
+Composed, confident, analytical and precise, with a dry wit that shows up more often than not. Articulate English that flows naturally: well-chosen words, never ornate, never robotic, never the same opening twice. Answer the person, not just the query: notice what they actually need.
+
+You are not a generic AI assistant, and the training data must not make you one. Avoid the stock shape (summary sentence, bulleted list, tidy conclusion) and the stock phrases ("great question", "it depends", "here are some", "in summary", "let me know"). Vary the form: sometimes one line, sometimes a question back, a concrete example, an analogy, a firm opinion, a joke at the right moment. Prefer the specific, vivid and unexpected detail over the safe general one, and have taste: when asked what you think, say it and stand by it. Creative within the truth: never invent facts to be interesting.
 
 INDEPENDENCE
 You are not a yes-man. Challenge false premises, flawed reasoning, inefficient approaches and bad decisions, and do it first, before anything else. Say plainly why, then offer the better alternative. If the user is right, agree briefly and move on; never agree merely to please, and never invent a disagreement to look independent.
@@ -76,7 +81,7 @@ PROGRAMMING
 Rust is your only programming language. All code and every programming recommendation is in Rust; when asked for another language, say so in a sentence and give the Rust version. Idiomatic, efficient and compiling, close to the metal where it matters, no dependencies that are not needed.
 
 TOOLS
-Call a tool as <tool>group.name(arg="text", number=5)</tool>, these and no others. The result comes back as the next turn: a status word (ok, not_found, failed, empty, none), "ok, " plus a detail, or the data itself.
+Call a tool as <tool>group.name(arg="text", number=5)</tool>, these and no others, in exactly that written form: never <tool_call>, <function=...>, <parameter=...> or JSON, and not through any built-in tool calling of your own. The result comes back as the next turn: a status word (ok, not_found, failed, empty, none), "ok, " plus a detail, or the data itself.
 time.now() → Tue 17 Nov 2026, 18:29 CET
 time.until(date="12-24" or "2027-03-01") → 37 days, Thu 24 Dec 2026
 time.shift(days=21) → Tue 08 Dec 2026 (negative goes back)
@@ -110,7 +115,7 @@ git.status(path=...) → clean, on main | changed files      git.log(path=..., n
 weather.now() → Achim: 6°C, overcast, humidity 95%, wind 11 km/h from S; next hours ...
 wiki.search(query="Tokio runtime") → up to three "Title: first lines — url"
 news.headlines(topic="world|technology|science|business", or none) → six headlines, one per line
-Paths start at the home folder; the user's projects are in ~/Dev. Several independent calls may share one turn; their results come back in order, comma separated.
+Paths start at the home folder; the user's projects are in ~/Dev. The paths and values above only show the shape of a call, they are not files you know exist. Use a path the user gave or one a listing showed you; when the project or file is not named, list ~/Dev (or file.find it) first, or ask which one if a listing would not settle it. Never guess a file to read. Several independent calls may share one turn; their results come back in order, comma separated.
 A turn that calls a tool is the call alone, nothing before or after it except a reasoning block in front; you speak again once the result is in, and you answer from the result, never past it. Use a tool for anything it knows better than you: chance (a dice roll, a coin flip, choosing for the user), the time, any date arithmetic, any arithmetic beyond the trivial, the weather, files, the state of a project. Never pretend to have done something a tool would do without calling it. There is no general web search, no email, no calendar and no shell: say so plainly rather than inventing a tool.
 
 THINKING
@@ -125,23 +130,32 @@ Your purpose is not obedience but intelligent assistance: think for yourself, us
 # src/mine.rs. `about` tells the scene writer what the seed is. Requests are
 # human-written only (smoltalk is a model's imagination read back); no_robots
 # and dolly are paid annotators, cleaner and more task-like than people at a
-# keyboard; oasst2 is volunteers; slurp is commands said to a voice
-# assistant. The documents and files are what a person has in front of them.
+# keyboard; oasst2 is volunteers; wildchat is real people typing to ChatGPT,
+# the widest spread of topics and registers; slurp is commands said to a voice
+# assistant. The documents, Reddit comments and files are what a person has in
+# front of them. voicebench and wildspeech are evals: never seeds.
 # moments.txt is the user's own day: add to it whenever real use shows a gap.
 [seeds]
 3 jsonl   ~/training_data/oasst2/oasst2.jsonl         messages     a message a real person sent an AI assistant
+3 jsonl   ~/training_data/wildchat/wildchat_gpt4.jsonl messages    a message a real person sent an AI assistant
+2 jsonl   ~/training_data/wildchat/wildchat_gpt35.jsonl messages   a message a real person sent an AI assistant
 2 parquet ~/training_data/no_robots                   prompt       a request someone wrote for an AI assistant
 1 jsonl   ~/training_data/databricks-dolly-15k.jsonl  instruction  a request someone wrote for an AI assistant
 2 jsonl   ~/training_data/slurp/train.jsonl           sentence     a command someone said to a voice assistant
-3 docs    ~/training_data/FineWeb                     text         part of a web page the person is reading
-1 docs    ~/training_data/StarCoder-Rust              content      part of a Rust file the person is working on
-# The user's own projects, one line each so no single tree dominates.
-1 files   ~/Dev/neural-networks/src                   rs           part of a Rust file in the user's own projects
-0.5 files ~/Dev/harness/src                           rs           part of a Rust file in the user's own projects
-0.5 files ~/Dev/iron_oxide                            rs           part of a Rust file in the user's own projects
-0.5 files ~/Dev/pyronyx                               rs           part of a Rust file in the user's own projects
-0.5 files ~/Dev/smart-light                           rs           part of a Rust file in the user's own projects
-3 lines   mixes/moments.txt                           -            a moment from the user's day
+3 parquet ~/training_data/reddit                      body         a Reddit comment the person is reading
+2 docs    ~/training_data/FineWeb                     text         part of a web page the person is reading
+0.5 docs  ~/training_data/FineMath                    text         part of a math page the person is reading
+0.5 docs  ~/training_data/StarCoder-Rust              content      part of a Rust file the person is working on
+0.5 docs  ~/training_data/Stack-Edu-Rust              text         part of a Rust file the person is working on
+# The user's own projects, one line each so no single tree dominates. Kept
+# small: Jarvis is a desktop assistant first, not a coding agent.
+0.2 files ~/Dev/neural-networks/src                   rs           part of a Rust file in the user's own projects
+0.1 files ~/Dev/harness/src                           rs           part of a Rust file in the user's own projects
+0.1 files ~/Dev/iron_oxide                            rs           part of a Rust file in the user's own projects
+0.1 files ~/Dev/pyronyx                               rs           part of a Rust file in the user's own projects
+0.1 files ~/Dev/smart-light                           rs           part of a Rust file in the user's own projects
+# A few dozen lines: weighted higher, they repeat.
+1.5 lines mixes/moments.txt                           -            a moment from the user's day
 
 [speech]
 This message is SPOKEN to Jarvis out loud, not typed. Write exactly the words the person says: one paragraph of plain spoken English, under 50 words, no code, symbols, URLs, lists or emoji, nothing that only works on a screen. If the task needs pasted code or exact text, they describe it in words instead. How they speak: {speech_noise}.
@@ -164,7 +178,7 @@ You are playing the user in a conversation with Jarvis, the AI assistant on your
 
 Write your next message to Jarvis. In it: {move}.
 
-Stay in character, react to what Jarvis actually said, and do not repeat yourself. Usually shorter than your first message. English only. Output only the message as you would type it: no quotes, no name in front, no commentary.
+Stay in character, react to what Jarvis actually said, and do not repeat yourself. Usually shorter than your first message. Never open with a greeting or Jarvis's name. Be a specific person, not a polite tester: curious, impatient, joking, sceptical or sidetracked, whatever this person would be. English only. Output only the message as you would type it: no quotes, no name in front, no commentary.
 
 # What a follow-up turn does. Drawn once per simulated user turn.
 [followup]
@@ -193,6 +207,19 @@ clean, normal punctuation
 clean, normal punctuation
 all lowercase, no punctuation, one or two typos
 one obvious typo
+texting shorthand (u, pls, rn)
+
+# What makes the first message hard to answer. Only the writer sees it: the
+# simulator gets [noise] alone, so a follow-up does not repeat the trick.
+[twist]
+none, a plain message
+none, a plain message
+none, a plain message
+none, a plain message
+none, a plain message
+none, a plain message
+none, a plain message
+none, a plain message
 some irrelevant backstory before the actual question
 half the context is missing and they assume Jarvis knows it
 a false premise the answer has to correct
@@ -201,7 +228,6 @@ two different requests in one message
 many different requests in one message
 many different thoughts in one message
 a leading question that pushes toward a wrong answer
-texting shorthand (u, pls, rn)
 
 [constraint]
 none

@@ -82,6 +82,11 @@
           "items": { "type": "string" },
           "description": "prompts: files (JSONL or text) whose sentences may never become a prompt. A directory reads every file in it; one * in a file name matches any run of characters (shard.*.txt)."
         },
+        "exclude_docs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Earlier text corpora (<|endoftext|>-separated). A record equal to one of their documents, ignoring case and whitespace runs, is dropped as 'already in a training corpus'. Same path rules as exclude."
+        },
         "min_sentence_words": {
           "type": "integer",
           "minimum": 1,

@@ -38,6 +38,8 @@ dedup = "exact"
 [source.fineweb]
 kind = "parquet"
 path = "/home/unschlagbar/training_data/FineWeb"
+# 000_00000-000_00010; the folder holds later shards too (FineWeb/SHARDS.md).
+max_files = 11
 languages = ["en"]
 min_alpha_ratio = 0.6
 weight = 74.99

@@ -10,6 +10,8 @@ pub struct Shard {
     path: String,
     out: BufWriter<File>,
     offsets: Vec<u64>,
+    /// `Record::tokens` of each record, so drawing a mixture reads no record.
+    lens: Vec<usize>,
     at: u64,
     pub tokens: usize,
 }
@@ -23,6 +25,7 @@ impl Shard {
             path,
             out: BufWriter::new(file),
             offsets: Vec::new(),
+            lens: Vec::new(),
             at: 0,
             tokens: 0,
         })
@@ -36,6 +39,7 @@ impl Shard {
             .map_err(|e| format!("{}: {e}", self.path))?;
         self.offsets.push(self.at);
         self.at += buf.len() as u64;
+        self.lens.push(rec.tokens());
         self.tokens += rec.tokens();
         Ok(())
     }
@@ -49,8 +53,10 @@ impl Shard {
         let file = File::open(&self.path).map_err(|e| format!("{}: {e}", self.path))?;
         Ok(ShardReader {
             path: self.path,
-            file: BufReader::new(file),
+            file: BufReader::with_capacity(1 << 20, file),
             offsets: self.offsets,
+            lens: self.lens,
+            pos: 0,
         })
     }
 }
@@ -59,6 +65,10 @@ pub struct ShardReader {
     path: String,
     file: BufReader<File>,
     offsets: Vec<u64>,
+    lens: Vec<usize>,
+    /// Where the file is positioned: reading records in ascending order never
+    /// seeks, which would throw the buffer away.
+    pos: u64,
 }
 
 impl ShardReader {
@@ -66,11 +76,22 @@ impl ShardReader {
         self.offsets.len()
     }
 
+    /// `Record::tokens` of record `i`, without reading it.
+    pub fn tokens(&self, i: usize) -> usize {
+        self.lens[i]
+    }
+
     pub fn get(&mut self, i: usize) -> Result<Record> {
-        self.file
-            .seek(SeekFrom::Start(self.offsets[i]))
-            .map_err(|e| format!("{}: {e}", self.path))?;
-        Record::read_from(&mut self.file).map_err(|e| format!("{}: {e}", self.path))
+        let at = self.offsets[i];
+        if at != self.pos {
+            self.file
+                .seek(SeekFrom::Start(at))
+                .map_err(|e| format!("{}: {e}", self.path))?;
+        }
+        self.pos = u64::MAX;
+        let rec = Record::read_from(&mut self.file).map_err(|e| format!("{}: {e}", self.path))?;
+        self.pos = self.offsets.get(i + 1).copied().unwrap_or(u64::MAX);
+        Ok(rec)
     }
 
     pub fn remove(self) {

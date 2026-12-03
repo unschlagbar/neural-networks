@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 
 use crate::config::{Filters, Mix, OutKind, Result, Source, WeightUnit};
 use crate::filter::{Filter, Reject};
@@ -106,9 +107,13 @@ pub fn build(mix: &Mix, opts: &Options) -> Result<BuildStats> {
         _ => None,
     };
 
+    let excluded = Arc::new(used_docs(&mix.output.exclude_docs)?);
+    let seen = std::rc::Rc::new(RefCell::new(HashSet::new()));
+
     for (si, src) in mix.sources.iter().enumerate() {
         println!("[{}/{}] staging '{}'", si + 1, mix.sources.len(), src.name);
-        let (reader, st) = stage(src, mix.output.seed ^ (si as u64 + 1), &llm, gate.as_ref())?;
+        let seed = mix.output.seed ^ (si as u64 + 1);
+        let (reader, st) = stage(src, seed, &llm, gate.as_ref(), &excluded, &seen)?;
         println!(
             "      {} read, {} kept ({} tokens)",
             st.read,
@@ -203,14 +208,14 @@ pub fn build(mix: &Mix, opts: &Options) -> Result<BuildStats> {
             }
             let idx = order[i];
             i += 1;
-            let rec = readers[si].get(idx)?;
+            let tokens = readers[si].tokens(idx);
             drawn += match unit {
-                WeightUnit::Tokens => rec.tokens(),
+                WeightUnit::Tokens => tokens,
                 WeightUnit::Records => 1,
             };
             plan.push((si, idx));
             st.emitted += 1;
-            st.emitted_tokens += rec.tokens();
+            st.emitted_tokens += tokens;
         }
         st.epochs_used = if st.kept_units() > 0 {
             st.emitted_units() as f32 / st.kept_units() as f32
@@ -270,9 +275,8 @@ pub fn build(mix: &Mix, opts: &Options) -> Result<BuildStats> {
 
     if !opts.write || mix.output.kind == OutKind::None {
         for (si, idx) in &plan {
-            let rec = readers[*si].get(*idx)?;
             out.written += 1;
-            out.written_tokens += rec.tokens();
+            out.written_tokens += readers[*si].tokens(*idx);
         }
     } else {
         write_corpus(mix, &plan, &mut readers, &mut out, gate.as_ref())?;
@@ -571,14 +575,74 @@ fn unique_prompts(
     Ok(usable)
 }
 
+/// `hash_normalized` of every document in the earlier corpora `paths`, read in
+/// parallel, one file per thread.
+fn used_docs(paths: &[String]) -> Result<HashSet<u64>> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        prompts::collect_files(std::path::Path::new(p), &mut files)
+            .map_err(|e| format!("{p}: {e}"))?;
+    }
+    if files.is_empty() {
+        return Err(format!("exclude_docs {paths:?} matches no files"));
+    }
+    println!("hashing the documents of {} excluded files", files.len());
+    let started = std::time::Instant::now();
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(files.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Result<(HashSet<u64>, usize)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut set = HashSet::new();
+                    let mut docs = 0usize;
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = files.get(i) else { return Ok((set, docs)) };
+                        source::read_file(&file.display().to_string(), "<|endoftext|>", &mut |rec| {
+                            set.insert(crate::filter::hash_normalized(&rec.train_text()));
+                            docs += 1;
+                            true
+                        })?;
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut set = HashSet::new();
+    let mut docs = 0usize;
+    for part in parts {
+        let (s, n) = part?;
+        docs += n;
+        set.extend(s);
+    }
+    println!(
+        "      {} documents, {} distinct ({:.0} s)",
+        human(docs),
+        human(set.len()),
+        started.elapsed().as_secs_f32()
+    );
+    Ok(set)
+}
+
 fn stage(
     src: &Source,
     seed: u64,
     llm: &RefCell<Client>,
     gate: Option<&Gate>,
+    excluded: &Arc<HashSet<u64>>,
+    seen: &std::rc::Rc<RefCell<HashSet<u64>>>,
 ) -> Result<(crate::shard::ShardReader, SourceStats)> {
     let mut shard = Shard::create(&stage_dir(), &src.name)?;
-    let mut filter = Filter::new(src.filters.clone());
+    let mut filter = Filter::new(src.filters.clone())
+        .excluding(excluded.clone())
+        .sharing_seen(seen.clone());
     let mut st = SourceStats {
         name: src.name.clone(),
         read: 0,
@@ -763,8 +827,7 @@ fn write_corpus(
     };
 
     let mut writer = Writer::new(mix)?;
-    for (n, (si, idx)) in plan.iter().enumerate() {
-        let rec = readers[*si].get(*idx)?;
+    in_plan_order(plan, readers, BUCKET_BYTES, |n, si, rec| {
         let text = match mix.output.kind {
             OutKind::Prompts => {
                 let text = rec.train_text();
@@ -772,24 +835,25 @@ fn write_corpus(
                 if let Some((doc, _)) = origin {
                     docs_used.insert(doc);
                 }
-                prompts::render(&text, &mix.sources[*si].name, origin)
+                prompts::render(&text, &mix.sources[si].name, origin)
             }
             kind => render(&rec, kind),
         };
         let Some(text) = text else {
             out.dropped_shape += 1;
-            continue;
+            return Ok(());
         };
         if n < holdout {
             let w = eval.as_mut().unwrap();
             w.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
             out.held_out += 1;
-            continue;
+            return Ok(());
         }
         writer.write(&text)?;
         out.written += 1;
         out.written_tokens += rec.tokens();
-    }
+        Ok(())
+    })?;
     writer.finish(out)?;
     if let Some(mut w) = eval {
         w.flush().map_err(|e| e.to_string())?;
@@ -803,6 +867,83 @@ fn write_corpus(
         println!("{n} source records -> {path}");
         out.out_paths.push(path);
     }
+    Ok(())
+}
+
+/// Bytes of staged records per bucket of [`in_plan_order`]: one bucket is held
+/// in memory at a time.
+const BUCKET_BYTES: usize = 256 << 20;
+
+/// Hand `f` every planned record as `(position, source, record)`, in plan order.
+/// A shuffled plan visits the staged records at random, and once they outgrow
+/// the page cache every visit is a disk read; so each source is read once in
+/// file order into buckets of consecutive plan positions, and each bucket is
+/// then sorted in memory.
+fn in_plan_order(
+    plan: &[(usize, usize)],
+    readers: &mut [crate::shard::ShardReader],
+    bucket_bytes: usize,
+    mut f: impl FnMut(usize, usize, Record) -> Result<()>,
+) -> Result<()> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let total: usize = plan.iter().map(|&(si, idx)| readers[si].tokens(idx)).sum();
+    let buckets = (total / bucket_bytes.max(1) + 1).min(plan.len());
+    let bucket_of = |n: usize| n * buckets / plan.len();
+    let dir = format!("{}/order", stage_dir());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    let path = |b: usize| format!("{dir}/{b:05}.bin");
+
+    let mut outs = (0..buckets)
+        .map(|b| {
+            File::create(path(b))
+                .map(|f| BufWriter::with_capacity(256 << 10, f))
+                .map_err(|e| format!("{}: {e}", path(b)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut by_source: Vec<Vec<(usize, usize)>> = vec![Vec::new(); readers.len()];
+    for (n, &(si, idx)) in plan.iter().enumerate() {
+        by_source[si].push((idx, n));
+    }
+    for (si, mut wanted) in by_source.into_iter().enumerate() {
+        wanted.sort_unstable();
+        for (idx, n) in wanted {
+            let rec = readers[si].get(idx)?;
+            let w = &mut outs[bucket_of(n)];
+            let io = |e: std::io::Error| format!("{}: {e}", path(bucket_of(n)));
+            w.write_all(&(n as u64).to_le_bytes()).map_err(io)?;
+            w.write_all(&(si as u32).to_le_bytes()).map_err(io)?;
+            rec.write_to(w).map_err(io)?;
+        }
+    }
+    for w in &mut outs {
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    drop(outs);
+
+    for b in 0..buckets {
+        let p = path(b);
+        let bytes = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
+        let mut cur = std::io::Cursor::new(bytes.as_slice());
+        let mut recs = Vec::new();
+        while (cur.position() as usize) < bytes.len() {
+            let mut n = [0u8; 8];
+            let mut si = [0u8; 4];
+            let io = |e: std::io::Error| format!("{p}: {e}");
+            std::io::Read::read_exact(&mut cur, &mut n).map_err(io)?;
+            std::io::Read::read_exact(&mut cur, &mut si).map_err(io)?;
+            let rec = Record::read_from(&mut cur).map_err(io)?;
+            recs.push((u64::from_le_bytes(n) as usize, u32::from_le_bytes(si) as usize, rec));
+        }
+        drop(bytes);
+        let _ = std::fs::remove_file(&p);
+        recs.sort_unstable_by_key(|r| r.0);
+        for (n, si, rec) in recs {
+            f(n, si, rec)?;
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
     Ok(())
 }
 
@@ -966,3 +1107,7 @@ pub fn human(n: usize) -> String {
         n => n.to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/mix.rs"]
+mod tests;

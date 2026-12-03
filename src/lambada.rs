@@ -1,7 +1,8 @@
 //! LAMBADA (mode `hl`): predict the last word of each passage from the passage
 //! before it, on the GPU. Accuracy counts a passage when greedy decoding spells
-//! the target exactly and closes it with `[W]`; perplexity is over the target's
-//! chars plus that `[W]`. Passages are packed into windows as separate documents,
+//! the target exactly and ends it, with `[W]` or with a space (whitespace attaches
+//! to the word before it, and the passage does not say what follows the target);
+//! perplexity is over the target's chars plus that ending. Passages are packed into windows as separate documents,
 //! so one forward pass scores dozens of them, and only the targets are decoded.
 
 use std::{fs, range::Range, time::Instant};
@@ -64,6 +65,9 @@ struct Window {
     doc_starts: Vec<usize>,
     /// Passage owning each word, or `usize::MAX` for words that are not a target.
     owner: Vec<usize>,
+    /// The word closes its passage's target: nothing after it is given, so a space
+    /// after it is as good as the target's end.
+    closes: Vec<bool>,
 }
 
 impl Window {
@@ -83,6 +87,7 @@ impl Window {
             });
             let target = i >= p.target && i + 1 < p.words.len();
             self.owner.push(if target { id } else { usize::MAX });
+            self.closes.push(i + 2 == p.words.len());
         }
     }
 
@@ -94,7 +99,8 @@ impl Window {
 
 /// Every passage's target scored by the model.
 pub(crate) struct Scores {
-    /// Nats over the target's chars and each word's closing `[W]`.
+    /// Nats over the target's chars and each word's closing `[W]`, the last one
+    /// merged with `' '`.
     pub nll: Vec<f64>,
     /// Greedy decoding spells the whole target.
     pub greedy: Vec<bool>,
@@ -118,8 +124,13 @@ pub(crate) fn score(gpu: &Gpu, model: &mut Hierarchical, passages: &[Passage]) -
         model.set_doc_starts(&win.doc_starts);
         for s in model.score_words(gpu, &win.tokens, &win.words, &win.scored()) {
             let p = win.owner[s.word];
-            nll[p] += s.nll;
-            greedy[p] &= s.greedy;
+            if win.closes[s.word] {
+                nll[p] += s.nll_open;
+                greedy[p] &= s.greedy_open;
+            } else {
+                nll[p] += s.nll;
+                greedy[p] &= s.greedy;
+            }
             scored_words[p] += 1;
         }
         windows += 1;

@@ -90,12 +90,15 @@
 
 <body>
   <h1>Word segmentation demo</h1>
-  <p class="sub">Exact port of <code>src/segment.rs</code> (<code>word_ends</code>), operating on UTF-8 bytes.</p>
+  <p class="sub">Exact port of <code>wordseg/src/segment.rs</code> (<code>word_ends</code>), operating on UTF-8 bytes.</p>
 
-  <textarea id="in" spellcheck="false">fn build_hierarchical_model(vocab: usize) -> Hierarchical {
+  <textarea id="in" spellcheck="false">fn build_hierarchical_model(vocab: usize) -> HashMap&lt;String, i128&gt; {
     let x: Vec&lt;u8&gt; = vec![1_000u32, 0..=9, 128, 0xFF];
-    println!("Größe: {}", x.len()); // it's fine, can't fail
-}</textarea>
+    println!("Größe: {}", x.len()); // it’s fine, can't fail
+}
+An xLSTM beats the XMLHttpRequest at 10 000 °C — café́ 👨‍👩 🇩🇪 👍🏽
+sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
+中文没有空格的句子很长很长很长。 ภาษาไทยไม่มีช่องว่าง</textarea>
 
   <label class="opt"><input type="checkbox" id="showws"> show spaces as ·</label>
 
@@ -103,13 +106,13 @@
   <div id="out"></div>
 
   <script>
-    // port of src/segment.rs
+    // port of wordseg/src/segment.rs
     // The Rust code runs over token ids where 0..256 are raw UTF-8 bytes; here the
     // sequence IS the byte array, which is equivalent for every predicate used.
 
     const enc = new TextEncoder(), dec = new TextDecoder();
 
-    const MAX_WORD_BYTES = 16;   // config::MAX_WORD_BYTES
+    const MAX_WORD_BYTES = 16;   // wordseg::MAX_WORD_BYTES
     const MAX_WS_SUFFIX = 16;   // segment::MAX_WS_SUFFIX
 
     // Multi-byte operators, longest first (the scanner takes the first match).
@@ -119,48 +122,169 @@
       ">>", "..", "//", "/*", "*/", "#[",
     ].map(s => Array.from(s, c => c.charCodeAt(0)));
 
-    const SP = 32, TAB = 9, LF = 10, CR = 13, UND = 95, DOT = 46, QUOTE = 39, DASH = 45;
+    const SP = 32, TAB = 9, LF = 10, CR = 13, UND = 95, QUOTE = 39, DASH = 45;
+    const ZERO = 48, X = 120, ZWJ = 0x200D;
 
-    const isWs = b => b === SP || b === TAB || b === LF || b === CR;
     const isDigit = b => b >= 48 && b <= 57;
-    const isAlnum = b => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
-    // ASCII identifier byte. Non-ASCII goes through nonAscii, which needs context.
-    const isIdent = b => isAlnum(b) || b === UND;
+    const isUpper = b => b >= 65 && b <= 90;
+    const isLower = b => b >= 97 && b <= 122;
+    const isHex = b => isDigit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+    // ASCII identifier byte. Non-ASCII goes through charAt, which needs context.
+    const isIdent = b => isDigit(b) || isUpper(b) || isLower(b) || b === UND;
     const isIdentStart = b => isIdent(b) && !isDigit(b);
 
     // Matches Rust's u8::is_ascii_punctuation: the four ASCII punctuation ranges.
     const isPunct = b => (b >= 0x21 && b <= 0x2F) || (b >= 0x3A && b <= 0x40) ||
       (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E);
 
-    const ALNUM_RE = /\p{L}|\p{N}/u;
+    // Rust's char::is_alphanumeric is Alphabetic || Numeric; is_whitespace is White_Space.
+    const ALNUM_RE = /[\p{Alphabetic}\p{N}]/u, WS_RE = /\p{White_Space}/u;
+    // `ʼ` (U+02BC) is a modifier letter to Unicode but segments as an apostrophe.
+    const isAlnumCp = cp => cp !== 0x02BC && ALNUM_RE.test(String.fromCodePoint(cp));
+    const isWsCp = cp => WS_RE.test(String.fromCodePoint(cp));
 
-    // Decode the non-ASCII UTF-8 character at `i` → [byteLen, isAlphanumeric].
-    // Deciding per character (not per byte) is what keeps `Größe` whole while
-    // letting typographic punctuation (`“ ” — …`) stand alone like `"` does.
-    function nonAscii(seq, i) {
+    // Decode the UTF-8 character at `i` → [byteLen, codePoint], or null for a
+    // stray continuation byte, an invalid lead or a truncated character.
+    function charAt(seq, i) {
+      if (i >= seq.length) return null;
       const b0 = seq[i];
-      let len;
-      if (b0 >= 0xC0 && b0 <= 0xDF) len = 2;
-      else if (b0 >= 0xE0 && b0 <= 0xEF) len = 3;
-      else if (b0 >= 0xF0 && b0 <= 0xF7) len = 4;
-      else return null; // ASCII, stray continuation byte, or invalid lead
+      if (b0 < 0x80) return [1, b0];
+      let len, cp;
+      if (b0 >= 0xC0 && b0 <= 0xDF) { len = 2; cp = b0 & 0x1F; }
+      else if (b0 >= 0xE0 && b0 <= 0xEF) { len = 3; cp = b0 & 0x0F; }
+      else if (b0 >= 0xF0 && b0 <= 0xF7) { len = 4; cp = b0 & 0x07; }
+      else return null;
       if (i + len > seq.length) return null;
-      const ch = dec.decode(Uint8Array.from(seq.slice(i, i + len)));
-      if (ch === "�") return null;
-      return [len, ALNUM_RE.test(ch)];
+      for (let k = 1; k < len; k++) {
+        const b = seq[i + k];
+        if ((b & 0xC0) !== 0x80) return null;
+        cp = (cp << 6) | (b & 0x3F);
+      }
+      return [len, cp];
+    }
+
+    // The non-ASCII character at `i` → [byteLen, isAlphanumeric].
+    function nonAscii(seq, i) {
+      const c = charAt(seq, i);
+      return c && c[0] > 1 ? [c[0], isAlnumCp(c[1])] : null;
+    }
+
+    // Byte length of an apostrophe at `i`: ASCII `'` or a look-alike (`’ ‘ ʼ`),
+    // which segments exactly like `'`.
+    function apostropheLen(seq, i) {
+      const c = charAt(seq, i);
+      if (!c) return null;
+      return c[1] === QUOTE || c[1] === 0x2018 || c[1] === 0x2019 || c[1] === 0x02BC ? c[0] : null;
+    }
+
+    // Byte length of the whitespace character at `i`: ASCII space, tab, CR, LF,
+    // or a Unicode space (NBSP, narrow NBSP, ideographic space, ...).
+    function wsLen(seq, i) {
+      if (i >= seq.length) return null;
+      const b = seq[i];
+      if (b === SP || b === TAB || b === LF || b === CR) return 1;
+      if (b >= 0x80) {
+        const c = charAt(seq, i);
+        if (c && isWsCp(c[1])) return c[0];
+      }
+      return null;
+    }
+
+    const EXTEND = [
+      [0x00AD, 0x00AD], [0x200B, 0x200B], [0x2060, 0x2064], [0xFEFF, 0xFEFF],
+      [0x0300, 0x036F], [0x0483, 0x0489], [0x0591, 0x05BD], [0x05BF, 0x05BF],
+      [0x05C1, 0x05C2], [0x05C4, 0x05C5], [0x05C7, 0x05C7], [0x0610, 0x061A],
+      [0x064B, 0x065F], [0x0670, 0x0670], [0x06D6, 0x06DC], [0x06DF, 0x06E4],
+      [0x06E7, 0x06E8], [0x06EA, 0x06ED], [0x1AB0, 0x1AFF], [0x1DC0, 0x1DFF],
+      [0x200C, 0x200D], [0x20D0, 0x20FF], [0xFE00, 0xFE0F], [0xFE20, 0xFE2F],
+      [0x1F3FB, 0x1F3FF], [0xE0020, 0xE007F], [0xE0100, 0xE01EF],
+    ];
+
+    // A character that belongs to the one before it and never starts a word:
+    // combining marks, joiners and invisible format characters, variation
+    // selectors, emoji skin tones and tags, Brahmic and Thai/Lao dependent signs.
+    function isExtend(u) {
+      if (EXTEND.some(([lo, hi]) => u >= lo && u <= hi)) return true;
+      const o = u & 0x7F;
+      // Every Brahmic block shares the ISCII layout.
+      if (u >= 0x0900 && u <= 0x0DFF)
+        return o <= 0x03 || (o >= 0x3A && o <= 0x3C) || (o >= 0x3E && o <= 0x4F) ||
+          (o >= 0x51 && o <= 0x57) || o === 0x62 || o === 0x63;
+      if (u >= 0x0E00 && u <= 0x0EFF)
+        return o === 0x31 || (o >= 0x34 && o <= 0x3C) || (o >= 0x47 && o <= 0x4E);
+      return false;
+    }
+
+    const isRegionalIndicator = u => u >= 0x1F1E6 && u <= 0x1F1FF;
+
+    // Extend `e` over combining characters, and across a zero-width joiner into
+    // the character it joins (emoji sequences such as 👨‍👩‍👧).
+    function absorbExtend(seq, e) {
+      for (;;) {
+        const c = charAt(seq, e);
+        if (!c || !isExtend(c[1])) return e;
+        e += c[0];
+        if (c[1] === ZWJ) {
+          const n = charAt(seq, e);
+          if (n && !isWsCp(n[1])) e += n[0];
+        }
+      }
     }
 
     // Length of the identifier run at `e`: ASCII bytes plus whole non-ASCII
-    // alphanumeric characters. 0 if none starts there.
+    // alphanumeric or combining characters. 0 if none starts there.
     function identRun(seq, e) {
       const start = e;
       while (e < seq.length) {
         if (isIdent(seq[e])) { e++; continue; }
-        const na = nonAscii(seq, e);
-        if (na && na[1]) { e += na[0]; continue; }
+        const c = charAt(seq, e);
+        if (c && c[0] > 1 && (isAlnumCp(c[1]) || isExtend(c[1]))) { e += c[0]; continue; }
         break;
       }
       return e - start;
+    }
+
+    // Start of the second word in a camelCase run: a capital after a lowercase
+    // letter, or the last capital of an acronym followed by two lowercase letters
+    // (`XML|Http`, while `IDs` and `APIs` stay whole). A hex literal's digits
+    // (`0x1aF`) are not camelCase.
+    function camelCut(seq, i, e) {
+      if (seq[i] === X) {
+        let hex = true;
+        for (let k = i + 1; k < e; k++) if (!isHex(seq[k])) { hex = false; break; }
+        if (hex) return null;
+      }
+      for (let k = i + 1; k < e; k++) {
+        if (isUpper(seq[k]) && (isLower(seq[k - 1]) ||
+          (isUpper(seq[k - 1]) && k + 2 < e && isLower(seq[k + 1]) && isLower(seq[k + 2]))))
+          return k;
+      }
+      return null;
+    }
+
+    // Whether the identifier run `i..e` is an encoded blob (base64, a key): a
+    // blob switches between lowercase, uppercase and digits at most of its
+    // characters, a camelCase name at a third of them or fewer.
+    function isBlob(seq, i, e) {
+      const cls = t => isLower(t) ? 0 : isUpper(t) ? 1 : isDigit(t) ? 2 : 3;
+      let changes = 0;
+      for (let k = i; k + 1 < e; k++) if (cls(seq[k]) !== cls(seq[k + 1])) changes++;
+      return e - i >= 16 && 2 * changes > e - i;
+    }
+
+    // Length of a hex blob at `i` (a hash, a checksum): 8+ hex digits with at
+    // least two digits and two letters, all letters in one case.
+    function hexBlobLen(seq, i) {
+      let run = 0;
+      while (i + run < seq.length && isHex(seq[i + run])) run++;
+      if (run < 8 || (i + run < seq.length && isIdent(seq[i + run]))) return null;
+      let digits = 0, lower = 0, upper = 0;
+      for (let k = i; k < i + run; k++) {
+        if (isDigit(seq[k])) digits++;
+        else if (isLower(seq[k])) lower++;
+        else upper++;
+      }
+      return digits >= 2 && ((lower >= 2 && upper === 0) || (upper >= 2 && lower === 0)) ? run : null;
     }
 
     function operatorLen(seq, i) {
@@ -178,37 +302,43 @@
     function coreEnd(seq, i) {
       const tok = seq[i];
 
+      const blob = hexBlobLen(seq, i);
+      if (blob !== null) return i + blob;
+
       // An identifier starts at an ASCII ident-start byte or a non-ASCII
       // alphanumeric character (`Größe`, `日本語`); non-ASCII punctuation does not.
       const na0 = nonAscii(seq, i);
       if (isIdentStart(tok) || (na0 && na0[1])) {
         let e = i + Math.max(identRun(seq, i), 1);
+        if (isBlob(seq, i, e)) return e;
         // An underscore BETWEEN identifier bytes closes the word, exactly like
         // the hyphen rule below: `build_hierarchical_model` → `build_` +
-        // `hierarchical_` + `model`. A LEADING `_` (`_private`) has no word
-        // before it to close, so it stays glued to the one that follows.
+        // `hierarchical_` + `model`. Only the run's first underscore counts, and
+        // a LEADING one (`_private`) has no word before it to close.
         let u = -1;
-        for (let k = i + 1; k < e; k++) if (seq[k] === UND) { u = k; break; }
-        if (u >= 0) {
+        for (let k = i; k < e; k++) if (seq[k] === UND) { u = k; break; }
+        if (u > i) {
           // A run of underscores (`foo__bar`) closes as one separator.
           while (u < e && seq[u] === UND) u++;
           if (u < e) return u;
         }
-        // Digits inside the identifier pair off like a standalone number, and a
-        // letter after them closes the word (`1u32` → `1` + `u32`). Digits
-        // FOLLOWING letters do not open a new word — `Vec2` and `u32` are one
-        // name — so the leading letters ride along with the run's first pair
-        // (`sha256` → `sha25` + `6`).
+        // Up to three trailing digits stay in the name (`u128`, `sha256`); a
+        // longer number is cut off and paired like any other.
+        let cut = null;
         let d = -1;
         for (let k = i; k < e; k++) if (isDigit(seq[k])) { d = k; break; }
         if (d >= 0) {
           let run = 0;
           while (d + run < e && isDigit(seq[d + run])) run++;
-          if (run > 2 || d + run < e) return d + Math.min(run, 2);
+          if (run > 3) cut = d;
+          else if (d + run < e) cut = d + run;
         }
+        const camel = camelCut(seq, i, e);
+        if (camel !== null && (cut === null || camel < cut)) cut = camel;
+        if (cut !== null) return cut;
         // Absorb an English contraction / possessive suffix.
-        while (e + 1 < seq.length && seq[e] === QUOTE && isIdent(seq[e + 1])) {
-          e++;
+        for (let q; (q = apostropheLen(seq, e)) !== null && e + q < seq.length && isIdent(seq[e + q]);) {
+          e += q;
           e += identRun(seq, e);
         }
         // A hyphen BETWEEN identifier bytes closes the word instead of standing
@@ -218,6 +348,7 @@
       }
 
       if (isDigit(tok)) {
+        if (tok === ZERO && seq[i + 1] === X && hexBlobLen(seq, i + 2) !== null) return i + 2;
         // A digit run is emitted in PAIRS: `128` → `12` + `8`. A letter after
         // them closes the word, so a hex prefix or type suffix comes out whole
         // (`0xFF` → `0` + `xFF`, `3.14` → `3` + `.` + `14`).
@@ -227,10 +358,11 @@
       }
 
       // Lifetime `'a`: quote, identifier, and no closing quote.
-      if (tok === QUOTE && i + 1 < seq.length && isIdentStart(seq[i + 1])) {
-        let e = i + 1;
+      const q = apostropheLen(seq, i);
+      if (q !== null && i + q < seq.length && isIdentStart(seq[i + q])) {
+        let e = i + q;
         while (e < seq.length && isIdent(seq[e])) e++;
-        if (e >= seq.length || seq[e] !== QUOTE) return e;
+        if (apostropheLen(seq, e) === null) return e;
       }
 
       // A run of 3+ of the same punctuation byte is a divider (`--------`, `====`),
@@ -246,40 +378,61 @@
       if (len !== null) return i + len;
 
       // Non-ASCII punctuation (`“`, `—`, `…`) is its own word — but one word per
-      // character, never one per byte.
-      const na = nonAscii(seq, i);
-      if (na && !na[1]) return i + na[0];
+      // character, never one per byte. A flag is a pair of regional indicators.
+      const c = charAt(seq, i);
+      if (c && c[0] > 1) {
+        if (isRegionalIndicator(c[1])) {
+          const r = charAt(seq, i + c[0]);
+          if (r && isRegionalIndicator(r[1])) return i + c[0] + r[0];
+        }
+        return i + c[0];
+      }
 
       return i + 1;
     }
 
-    function pushCapped(ends, start, end) {
+    // Where to cut an over-long word starting at `s`: the last character boundary
+    // at or before `s + MAX_WORD_BYTES`, moved back so a combining character stays
+    // with its base.
+    function capCut(seq, s) {
+      const startsChar = k => !(seq[k] >= 0x80 && seq[k] <= 0xBF);
+      let cut = s + MAX_WORD_BYTES;
+      while (cut > s + 1 && !startsChar(cut)) cut--;
+      let base = cut;
+      while (base > s) {
+        const c = charAt(seq, base);
+        if (!c || !isExtend(c[1])) break;
+        base--;
+        while (base > s && !startsChar(base)) base--;
+      }
+      return base > s ? base : cut;
+    }
+
+    function pushCapped(seq, ends, start, end) {
       let s = start;
-      while (end - s > MAX_WORD_BYTES) { s += MAX_WORD_BYTES; ends.push(s); }
+      while (end - s > MAX_WORD_BYTES) { s = capCut(seq, s); ends.push(s); }
       ends.push(end);
     }
 
     function wordEnds(seq) {
       const n = seq.length, ends = [];
-      let i = 0;
+      let i = 0, len;
       while (i < n) {
         const start = i;
 
-        if (isWs(seq[i])) {
-          let ws = i;
-          while (ws < n && isWs(seq[ws])) ws++;
-          pushCapped(ends, i, ws);
-          i = ws;
+        if (wsLen(seq, i) !== null) {
+          while ((len = wsLen(seq, i)) !== null) i += len;
+          pushCapped(seq, ends, start, i);
           continue;
         }
 
-        const core = coreEnd(seq, i);
+        const core = absorbExtend(seq, coreEnd(seq, i));
 
         let end = core;
-        while (end < n && isWs(seq[end]) && end - core < MAX_WS_SUFFIX) end++;
-        if (end < n && isWs(seq[end])) end = core; // run longer than the cap
+        while ((len = wsLen(seq, end)) !== null && end + len - core <= MAX_WS_SUFFIX) end += len;
+        if (wsLen(seq, end) !== null) end = core; // run longer than the cap
 
-        pushCapped(ends, start, end);
+        pushCapped(seq, ends, start, end);
         i = end;
       }
       return ends;

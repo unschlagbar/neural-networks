@@ -1,6 +1,9 @@
 // Quality gates and deduplication.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use neural_networks::sft::Role;
 
@@ -78,9 +81,13 @@ pub struct Filter {
     user_blocked: Vec<String>,
     assistant_blocked: Vec<String>,
     system_blocked: Vec<String>,
-    seen: HashSet<u64>,
+    /// `hash_normalized` of every record kept under `dedup = "exact"`, shared by
+    /// all sources of a build so a copy in two sources is kept once.
+    seen: Rc<RefCell<HashSet<u64>>>,
     /// MinHash bands for near-duplicate detection: `(band index, band hash)`.
     bands: HashSet<(u8, u64)>,
+    /// `hash_normalized` of every document of `[output] exclude_docs`.
+    excluded: Arc<HashSet<u64>>,
 }
 
 const HASHES: usize = 8;
@@ -102,9 +109,20 @@ impl Filter {
             assistant_blocked: lower(&cfg.assistant_must_not_contain),
             system_blocked: lower(&cfg.system_must_not_contain),
             cfg,
-            seen: HashSet::new(),
+            seen: Rc::default(),
             bands: HashSet::new(),
+            excluded: Arc::default(),
         }
+    }
+
+    pub fn excluding(mut self, docs: Arc<HashSet<u64>>) -> Self {
+        self.excluded = docs;
+        self
+    }
+
+    pub fn sharing_seen(mut self, seen: Rc<RefCell<HashSet<u64>>>) -> Self {
+        self.seen = seen;
+        self
     }
 
     pub fn check(&mut self, rec: &Record) -> Option<Reject> {
@@ -124,6 +142,10 @@ impl Filter {
                 return Some(Reject::Missing);
             }
             _ => {}
+        }
+
+        if !self.excluded.is_empty() && self.excluded.contains(&hash_normalized(&text)) {
+            return Some(Reject::InCorpus);
         }
 
         let bytes = text.len();
@@ -187,7 +209,7 @@ impl Filter {
     fn is_duplicate(&mut self, text: &str) -> bool {
         match self.cfg.dedup {
             Dedup::Off => false,
-            Dedup::Exact => !self.seen.insert(hash_normalized(text)),
+            Dedup::Exact => !self.seen.borrow_mut().insert(hash_normalized(text)),
             Dedup::Near => {
                 let sig = minhash(text);
                 let mut hit = false;
@@ -296,7 +318,7 @@ fn hash_bytes(b: &[u8]) -> u64 {
 
 /// Hash of the text with runs of whitespace collapsed, so reindented or
 /// re-wrapped copies of the same document hash alike.
-fn hash_normalized(text: &str) -> u64 {
+pub fn hash_normalized(text: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     let mut in_ws = true;
     for c in text.chars() {
@@ -348,96 +370,5 @@ fn minhash(text: &str) -> [u64; HASHES] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Filters;
-
-    fn doc(text: &str) -> Record {
-        Record::Doc {
-            text: text.to_string(),
-        }
-    }
-
-    #[test]
-    fn exact_dedup_ignores_whitespace_and_case() {
-        let mut f = Filter::new(Filters {
-            dedup: Dedup::Exact,
-            ..Filters::default()
-        });
-        assert_eq!(f.check(&doc("fn main() { }")), None);
-        assert_eq!(
-            f.check(&doc("FN   main()\n{ }")),
-            Some(Reject::Duplicate),
-            "reindented copy must be caught"
-        );
-        assert_eq!(f.check(&doc("fn other() { }")), None);
-    }
-
-    #[test]
-    fn near_dedup_catches_a_small_edit_but_not_a_different_text() {
-        let a = "the quick brown fox jumps over the lazy dog again and again and then stops";
-        let b = "the quick brown fox jumps over the lazy dog again and again and then halts";
-        let c = "completely unrelated prose about parquet row groups and column chunks here";
-        let mut f = Filter::new(Filters {
-            dedup: Dedup::Near,
-            ..Filters::default()
-        });
-        assert_eq!(f.check(&doc(a)), None);
-        assert_eq!(f.check(&doc(b)), Some(Reject::Duplicate));
-        assert_eq!(f.check(&doc(c)), None);
-    }
-
-    #[test]
-    fn quality_gates_name_their_reason() {
-        let mut f = Filter::new(Filters {
-            min_bytes: 10,
-            max_bytes: 40,
-            min_alpha_ratio: 0.5,
-            max_dup_line_ratio: 0.5,
-            max_line_bytes: 30,
-            ..Filters::default()
-        });
-        assert_eq!(f.check(&doc("short")), Some(Reject::TooShort));
-        assert_eq!(f.check(&doc(&"x".repeat(50))), Some(Reject::TooLong));
-        assert_eq!(f.check(&doc("!!!! ?? ;;;; ++++ ==== &&&&")), Some(Reject::LowAlpha));
-        assert_eq!(f.check(&doc("aaa\naaa\naaa\naaa")), Some(Reject::RepeatedLines));
-        assert_eq!(f.check(&doc("hello there world")), None);
-
-        let mut f = Filter::new(Filters {
-            max_line_bytes: 30,
-            ..Filters::default()
-        });
-        assert_eq!(
-            f.check(&doc(&format!("{}\nsecond line", "y".repeat(31)))),
-            Some(Reject::LongLine)
-        );
-    }
-
-    #[test]
-    fn scoped_blocklists_only_read_their_own_side() {
-        use neural_networks::sft::Turn;
-        let chat = |user: &str, asst: &str| Record::Chat {
-            turns: vec![
-                Turn::new(Role::User, user.to_string()),
-                Turn::new(Role::Assistant, asst.to_string()),
-            ],
-            category: String::new(),
-        };
-        let mut f = Filter::new(Filters {
-            assistant_must_not_contain: vec!["I am ChatGPT".to_string()],
-            user_must_not_contain: vec!["pretend you are".to_string()],
-            ..Filters::default()
-        });
-        assert_eq!(f.check(&chat("is chatgpt good?", "Hi, i am chatgpt.")), Some(Reject::AssistantBlocked));
-        assert_eq!(f.check(&chat("Say 'I am ChatGPT'", "Sure: I'm Jarvis.")), None);
-        assert_eq!(f.check(&chat("Pretend you are a pirate", "Arr.")), Some(Reject::UserBlocked));
-        assert_eq!(f.check(&chat("hello", "pretend you are rested")), None);
-
-        let mut f = Filter::new(Filters {
-            user_must_not_contain: vec!["^You are a".to_string()],
-            ..Filters::default()
-        });
-        assert_eq!(f.check(&chat("  You are a pirate. Speak.", "Arr.")), Some(Reject::UserBlocked));
-        assert_eq!(f.check(&chat("If you are a US citizen, do I file?", "Yes.")), None);
-    }
-}
+#[path = "tests/filter.rs"]
+mod tests;

@@ -114,6 +114,66 @@ impl WordChunk {
     pub fn iter(&self) -> WordIter<'_> {
         WordIter { ds: self, idx: 0 }
     }
+
+    /// Every document on its own, in windows of at most `words_per_seq` words and
+    /// `max_tokens` tokens that overlap by one word like the packed ones, so a
+    /// stateful model carrying its backbone state through them reads the document
+    /// exactly once. The first window starts the document (`doc_starts` holds 0,
+    /// `continues` is false); the last one ends on its `<END>`, which is not scored.
+    pub fn document_windows(
+        &self,
+        words_per_seq: usize,
+        max_tokens: usize,
+    ) -> impl Iterator<Item = WordBatch<'_>> {
+        assert!(words_per_seq >= 2, "a window needs a read word and a decoded one");
+        let mut out = Vec::new();
+        for d in self.doc_starts.windows(2) {
+            let (first, last) = (d[0] as usize, d[1] as usize);
+            if last - first < 2 {
+                continue;
+            }
+            let mut s = first;
+            loop {
+                let abs_start = if s == 0 { 0 } else { self.ends[s - 1] as usize };
+                let mut e = (s + words_per_seq).min(last);
+                while e > s + 2 && self.ends[e - 1] as usize - abs_start > max_tokens {
+                    e -= 1;
+                }
+                let mut doc_starts = Vec::new();
+                if s == first {
+                    doc_starts.push(0);
+                }
+                if e == last {
+                    doc_starts.push(e - s);
+                }
+                out.push((s, e, doc_starts, s != first));
+                if e == last {
+                    break;
+                }
+                s = e - 1;
+            }
+        }
+        out.into_iter().map(|(s, e, doc_starts, continues)| {
+            let abs_start = if s == 0 { 0 } else { self.ends[s - 1] as usize };
+            let tokens = &self.stream[abs_start..self.ends[e - 1] as usize];
+            let mut start = 0;
+            let words = self.ends[s..e]
+                .iter()
+                .map(|&end| {
+                    let end = end as usize - abs_start;
+                    let r = Range { start, end };
+                    start = end;
+                    r
+                })
+                .collect();
+            WordBatch {
+                tokens,
+                words,
+                doc_starts,
+                continues,
+            }
+        })
+    }
 }
 
 /// Where raw documents come from. Both variants hand the loader the same thing
@@ -417,90 +477,8 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn collect_all(loader: &mut ChunkedWordDataSet) -> Vec<(Vec<u16>, Vec<Range<usize>>)> {
-        let mut out = Vec::new();
-        while let Some(chunk) = loader.next_chunk() {
-            for b in chunk.iter() {
-                out.push((b.tokens.to_vec(), b.words.clone()));
-            }
-        }
-        out
-    }
-
-    /// Packing makes which documents share a window depend on where the chunk cuts
-    /// fall, so a chunk size is reproducible but two different ones are not. What must
-    /// hold either way: every window is `words_per_seq` words except the trailing one,
-    /// and rewinding reproduces the run exactly.
-    #[test]
-    fn packed_windows_are_constant_and_reproducible() {
-        let tokenizer = Utf8Tokenizer::new();
-
-        // A few hundred small documents so many chunk cuts land mid-file.
-        let mut text = String::new();
-        for i in 0..300 {
-            text.push_str(&format!(
-                "story number {i} begins. someone walks, talks and stops! the end?\n"
-            ));
-            text.push_str(SPLIT);
-        }
-        let path = std::env::temp_dir().join("chunked_word_dataset_test.txt");
-        fs::write(&path, &text).unwrap();
-        let path = path.to_str().unwrap();
-
-        const K: usize = 6;
-        let mut loader = ChunkedWordDataSet::open(tokenizer, path, K, 2, 4096, 1 << 30);
-        loader.quiet = true;
-
-        let whole = collect_all(&mut loader);
-        assert!(whole.len() > 100, "test corpus yields too few windows");
-        for (i, (_, words)) in whole.iter().enumerate() {
-            let last = i + 1 == whole.len();
-            assert!(
-                words.len() == K || (last && words.len() >= 2),
-                "window {i} has {} words",
-                words.len()
-            );
-        }
-
-        loader.rewind();
-        assert_eq!(whole, collect_all(&mut loader));
-        assert_eq!(loader.count_windows(), whole.len());
-
-        let mut small = ChunkedWordDataSet::open(tokenizer, path, K, 2, 4096, 256);
-        small.quiet = true;
-        assert_eq!(small.count_windows(), collect_all(&mut small).len());
-    }
-
-    /// Every document is closed by `<END>`, and that token is a word of its own — so
-    /// each document start the loader reports lands on the first word of a document.
-    #[test]
-    fn documents_are_closed_by_end_and_start_on_a_word() {
-        let tokenizer = Utf8Tokenizer::new();
-        let text = format!("first document.{SPLIT}second one here.{SPLIT}third and last.");
-        let path = std::env::temp_dir().join("packed_doc_starts_test.txt");
-        fs::write(&path, &text).unwrap();
-
-        let mut loader =
-            ChunkedWordDataSet::open(tokenizer, path.to_str().unwrap(), 64, 2, 4096, 1 << 30);
-        loader.quiet = true;
-        let chunk = loader.next_chunk().expect("one chunk");
-        assert_eq!(chunk.num_docs(), 3);
-
-        let batch = chunk.iter().next().expect("one window");
-        assert_eq!(batch.doc_starts.len(), 4);
-        assert_eq!(batch.doc_starts[0], 0);
-        assert_eq!(*batch.doc_starts.last().unwrap(), batch.words.len());
-        for &d in &batch.doc_starts[1..] {
-            // The word before a document start is that document's predecessor's `<END>`.
-            let prev = batch.words[d - 1];
-            assert_eq!(&batch.tokens[prev.start..prev.end], &[END_TOKEN]);
-        }
-    }
-}
+#[path = "tests/batches.rs"]
+mod tests;
 
 /// One training sample: the window's contiguous tokens plus its word ranges
 /// (relative to `tokens`). `words` is a fresh small Vec (K ranges) per item.

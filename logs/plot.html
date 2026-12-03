@@ -215,6 +215,21 @@
     outline: none;
   }
   .offset-wrap input[type=number]:focus { border-color: #c8a96e; }
+
+  .clickable { cursor: zoom-in; }
+  .clickable:hover { border-color: #2e2e3a; }
+  .chart-hint { color: #55555f; text-transform: none; letter-spacing: 0; margin-left: 8px; }
+
+  #focus {
+    display: none;
+    flex: 1;
+    flex-direction: column;
+    padding: 12px 16px;
+    min-height: 0;
+  }
+  #focus .chart-wrap { padding: 14px 18px 10px; }
+  .focus-only { display: none; }
+  body.focused .focus-only { display: flex; }
 </style>
 </head>
 <body>
@@ -237,6 +252,12 @@
     <label for="end-input">End</label>
     <input type="number" id="end-input" min="0" step="100" placeholder="max">
   </div>
+  <div class="offset-wrap focus-only">
+    <label for="cap-input" title="word loss values above this are clipped; the bpb axis is scaled to match">Cap</label>
+    <input type="number" id="cap-input" min="0" step="0.1" placeholder="none">
+  </div>
+  <button class="btn focus-only" id="png-btn" title="save the chart as PNG">PNG</button>
+  <button class="btn focus-only" id="back-btn" title="back to all charts (Esc)">Back</button>
   <span id="status">drop a CSV anywhere or click open</span>
   <input type="file" id="file-input" accept=".csv" multiple>
 </header>
@@ -251,19 +272,23 @@
 <div id="charts">
   <div class="row">
     <div class="chart-wrap"><div class="chart-label">Loss</div><canvas id="c-loss"></canvas></div>
-    <div class="chart-wrap"><div class="chart-label">Word Loss</div><canvas id="c-wl"></canvas></div>
+    <div class="chart-wrap clickable" id="wl-wrap" title="click: word loss + bits per byte"><div class="chart-label">Word Loss<span class="chart-hint">click to focus</span></div><canvas id="c-wl"></canvas></div>
   </div>
   <div class="row">
-    <div class="chart-wrap"><div class="chart-label">Delta Word</div><canvas id="c-dw"></canvas></div>
-    <div class="chart-wrap"><div class="chart-label">Delta Char1</div><canvas id="c-dc"></canvas></div>
+    <div class="chart-wrap"><div class="chart-label">Grad Norm</div><canvas id="c-gn"></canvas></div>
+    <div class="chart-wrap"><div class="chart-label">Bits per Byte</div><canvas id="c-bpb"></canvas></div>
   </div>
   <div class="row">
     <div class="stat-card" id="stat-card">
-      <div class="stat-label">s / norm seq</div>
+      <div class="stat-label">speed</div>
       <div id="stat-entries"></div>
     </div>
     <div class="chart-wrap"><div class="chart-label">Learning rate</div><canvas id="c-lr"></canvas></div>
   </div>
+</div>
+
+<div id="focus">
+  <div class="chart-wrap"><canvas id="c-focus"></canvas></div>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
@@ -283,7 +308,7 @@ const registry = new Map();
 const handleMap = new Map();
 let pollTimer = null;
 
-let lossChart, wlChart, dwChart, dcChart, lrChart;
+let lossChart, wlChart, gnChart, bpbChart, lrChart;
 
 let convWindow = 1;
 let startOffset = 0;
@@ -313,7 +338,12 @@ function parseCSV(text) {
   const headers = lines[0].split(',').map(h => h.trim());
   return lines.slice(1).filter(l => l.trim()).map(l => {
     const v = l.split(',');
-    return Object.fromEntries(headers.map((h, i) => [h, v[i]]));
+    const r = Object.fromEntries(headers.map((h, i) => [h, v[i]]));
+    // word_loss = loss·rows/words and rows = bytes + words, so
+    // bpb = loss·rows/bytes/ln2 = loss·wl / ((wl − loss)·ln2)
+    const loss = +r.loss, wl = +r.word_loss;
+    if (wl > loss && loss > 0) r.bpb = loss * wl / ((wl - loss) * Math.LN2);
+    return r;
   });
 }
 
@@ -412,35 +442,42 @@ function updateStatCard(datasets) {
   const el = document.getElementById('stat-entries');
   el.innerHTML = datasets.map(d => {
     const last = d.rows.at(-1);
-    const val = (last && last.s_per_norm_seq !== undefined) ? (+last.s_per_norm_seq).toFixed(3) + ' s' : '—';
+    // older logs have no tokens_per_s; s_per_norm_seq is seconds per SEQ_LEN = 512 tokens
+    let tps = last && last.tokens_per_s !== undefined ? +last.tokens_per_s
+            : last && +last.s_per_norm_seq > 0 ? 512 / +last.s_per_norm_seq : NaN;
+    const tok = isFinite(tps) ? (tps >= 1000 ? (tps / 1000).toFixed(1) + 'k' : tps.toFixed(0)) + ' tok/s' : '—';
+    const ms  = (last && last.ms_per_step !== undefined) ? (+last.ms_per_step).toFixed(0) + ' ms/step' : '—';
     return `<div class="stat-entry">
       <span class="stat-label" style="color:${d.color}">${d.name}</span>
-      <span class="stat-value" style="color:${d.color}">${val}</span>
+      <span class="stat-value" style="color:${d.color}">${tok}</span>
+      <span class="stat-label" style="color:${d.color};opacity:.7">${ms}</span>
     </div>`;
   }).join('');
 }
 
 function buildCharts(datasets) {
   document.getElementById('empty').style.display  = 'none';
+  if (focused) { buildFocus(datasets); return; }
   document.getElementById('charts').style.display = 'flex';
 
-  ['c-loss','c-wl','c-dw','c-dc','c-lr'].forEach(id => {
+  ['c-loss','c-wl','c-gn','c-bpb','c-lr'].forEach(id => {
     const existing = Chart.getChart(id);
     if (existing) existing.destroy();
   });
-  lossChart = wlChart = dwChart = dcChart = lrChart = null;
+  lossChart = wlChart = gnChart = bpbChart = lrChart = null;
 
   lossChart = new Chart(document.getElementById('c-loss'), chartCfg('Loss',          'loss',        datasets));
   wlChart   = new Chart(document.getElementById('c-wl'),   chartCfg('Word Loss',     'word_loss',   datasets));
-  dwChart   = new Chart(document.getElementById('c-dw'),   chartCfg('Delta Word',    'delta_word',  datasets));
-  dcChart   = new Chart(document.getElementById('c-dc'),   chartCfg('Delta Char1',   'delta_char1', datasets));
+  gnChart   = new Chart(document.getElementById('c-gn'),   chartCfg('Grad Norm',     'grad_norm',   datasets));
+  bpbChart  = new Chart(document.getElementById('c-bpb'),  chartCfg('Bits per Byte', 'bpb',         datasets));
   lrChart   = new Chart(document.getElementById('c-lr'),   chartCfg('Learning rate', 'lr',          datasets));
   updateStatCard(datasets);
 }
 
 function refreshCharts(datasets) {
   updateStatCard(datasets);
-  [[lossChart,'loss'],[wlChart,'word_loss'],[dwChart,'delta_word'],[dcChart,'delta_char1'],[lrChart,'lr']].forEach(([chart, key]) => {
+  if (focused) { buildFocus(datasets); return; }
+  [[lossChart,'loss'],[wlChart,'word_loss'],[gnChart,'grad_norm'],[bpbChart,'bpb'],[lrChart,'lr']].forEach(([chart, key]) => {
     if (!chart) return;
     datasets.forEach((d, i) => {
       if (chart.data.datasets[i])
@@ -449,6 +486,149 @@ function refreshCharts(datasets) {
     chart.update('none');
   });
 }
+
+// focus view: word loss (left axis) and bits per byte (right axis)
+
+let focused = false;
+let focusChart = null;
+let lossCap = Infinity;
+
+const WL_COLOR  = '#c8a96e';
+const BPB_COLOR = '#5fc4d8';
+
+const bgPlugin = {
+  id: 'opaqueBg',
+  beforeDraw(chart) {
+    const { ctx, width, height } = chart;
+    ctx.save();
+    ctx.fillStyle = '#101014';
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+};
+
+function clip(points, cap) {
+  return isFinite(cap) ? points.map(p => ({ x: p.x, y: Math.min(p.y, cap) })) : points;
+}
+
+function buildFocus(datasets) {
+  const old = Chart.getChart('c-focus');
+  if (old) old.destroy();
+
+  const single = datasets.length === 1;
+  const series = datasets.map(d => ({ d, wl: smooth(d.rows, 'word_loss'), bpb: smooth(d.rows.filter(r => r.bpb !== undefined), 'bpb') }));
+
+  // the bpb cap follows the word loss cap through the latest bpb/wl ratio, so both curves clip at the same height
+  let bpbCap = Infinity;
+  if (isFinite(lossCap)) {
+    const s = series.find(s => s.wl.length && s.bpb.length);
+    if (s) bpbCap = lossCap * s.bpb.at(-1).y / s.wl.at(-1).y;
+  }
+
+  const ds = [];
+  for (const { d, wl, bpb } of series) {
+    const suffix = single ? '' : ` · ${d.name}`;
+    ds.push({
+      label: 'word loss' + suffix, data: clip(wl, lossCap), yAxisID: 'y',
+      borderColor: single ? WL_COLOR : d.color, borderWidth: 1.8,
+      pointRadius: 0, tension: 0, fill: false,
+    });
+    ds.push({
+      label: 'bits per byte' + suffix, data: clip(bpb, bpbCap), yAxisID: 'y1',
+      borderColor: single ? BPB_COLOR : d.color, borderWidth: 1.8, borderDash: single ? [] : [6, 4],
+      pointRadius: 0, tension: 0, fill: false,
+    });
+  }
+
+  const xs = ds.flatMap(s => s.data.map(p => p.x));
+  const axis = (pos, text, color, cap, grid) => ({
+    type: 'linear', position: pos,
+    max: isFinite(cap) ? cap : undefined,
+    title: { display: true, text, color, font: { size: 13 } },
+    ticks: { color, font: { size: 12 } },
+    grid: grid ? { color: gridColor } : { drawOnChartArea: false },
+    border: { color: '#555566' },
+  });
+
+  focusChart = new Chart(document.getElementById('c-focus'), {
+    type: 'line',
+    data: { datasets: ds },
+    options: {
+      animation: false,
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        title: {
+          display: true, color: '#fff', font: { size: 15, weight: '500' }, padding: { bottom: 6 },
+          text: (single ? datasets[0].name + ' · ' : '') + 'word loss & bits per byte',
+        },
+        legend: { labels: { color: '#ccc', font: { size: 13 }, usePointStyle: true, pointStyle: 'line', padding: 18 } },
+        tooltip: {
+          backgroundColor: '#0e0e12', borderColor: '#25252e', borderWidth: 1,
+          titleColor: '#fff', bodyColor: '#fff', padding: 10,
+          callbacks: { label: c => `${c.dataset.label}: ${c.parsed.y.toFixed(4)}` },
+        },
+      },
+      scales: {
+        x: {
+          type: 'linear',
+          min: xs.length ? Math.min(...xs) : undefined,
+          max: xs.length ? Math.max(...xs) : undefined,
+          title: { display: true, text: xKey === 'step' ? 'windows' : 'updates', color: '#fff', font: { size: 13 } },
+          ticks: { color: '#fff', maxTicksLimit: 10, font: { size: 12 } },
+          grid: { color: gridColor },
+          border: { color: '#555566' },
+        },
+        y:  axis('left',  'word loss (nats)', single ? WL_COLOR  : '#fff', lossCap, true),
+        y1: axis('right', 'bits per byte',    single ? BPB_COLOR : '#fff', bpbCap, false),
+      },
+    },
+    plugins: [bgPlugin],
+  });
+}
+
+function setFocus(on) {
+  focused = on && registry.size > 0;
+  document.body.classList.toggle('focused', focused);
+  document.getElementById('focus').style.display  = focused ? 'flex' : 'none';
+  document.getElementById('charts').style.display = focused ? 'none' : 'flex';
+  if (!focused) {
+    const old = Chart.getChart('c-focus');
+    if (old) old.destroy();
+    focusChart = null;
+  }
+  if (registry.size) buildCharts(getDatasets());
+}
+
+document.getElementById('wl-wrap').addEventListener('click', e => {
+  // legend clicks toggle datasets instead of focusing
+  const chart = Chart.getChart('c-wl');
+  if (chart && chart.chartArea) {
+    const rect = chart.canvas.getBoundingClientRect();
+    if (e.target === chart.canvas && e.clientY - rect.top < chart.chartArea.top) return;
+  }
+  setFocus(true);
+});
+document.getElementById('back-btn').onclick = () => setFocus(false);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && focused) setFocus(false);
+});
+
+document.getElementById('cap-input').oninput = e => {
+  const v = e.target.value.trim();
+  lossCap = v === '' || !(+v > 0) ? Infinity : +v;
+  if (focused) buildFocus(getDatasets());
+};
+
+document.getElementById('png-btn').onclick = () => {
+  if (!focusChart) return;
+  const a = document.createElement('a');
+  const names = getDatasets().map(d => d.name).join('_');
+  a.download = `${names}_word_loss_bpb.png`;
+  a.href = focusChart.toBase64Image('image/png', 1);
+  a.click();
+};
 
 function setStatus(msg, cls = '') {
   const el = document.getElementById('status');

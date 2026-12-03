@@ -1,0 +1,85 @@
+#:schema ../datamix/mixture.schema.json
+# Second English pretraining corpus: 80% web, 10% Rust, 10% math, none of it
+# in an earlier corpus.
+#
+#   cargo run -p datamix --release -- check mixes/pretrain_v3.toml
+#   cargo run -p datamix --release -- build mixes/pretrain_v3.toml
+#
+# Disjoint from pretrain_v2 and pretrain_audio by document (`exclude_docs`), not
+# by file: v2 drew its code and math by seeded shuffle, so their unused records
+# are scattered across every file, and FineWeb-Edu repeats some documents across
+# shards of one dump. Exact dedup is shared by all sources, so a file that is in
+# both StarCoderData and Stack-Edu is kept once.
+#
+# Sizing (check, 2026-11-27): after exclusion and filters FineWeb-Edu
+# CC-MAIN-2025-26 000_00015-000_00049 holds 41.3G, Stack-Edu Rust 4.04G,
+# StarCoderData's unused Rust 1.04G (28k more files dropped as copies of
+# Stack-Edu ones), FineMath 5.8G. The code binds at ~50.7G; its two sources are
+# weighted by what they hold, so both run out together and web is drawn to ~98%.
+# rust-std's weight is what it holds.
+
+[output]
+kind = "text"
+path = "data/mix/pretrain_v3/shard.txt"
+shard_bytes = "512M"
+report = "data/mix/pretrain_v3/report.md"
+seed = 17
+tokens = 0            # 0 = everything the weights allow without repeating
+holdout = 0.0005
+shuffle = true
+exclude_docs = [
+    "data/mix/pretrain_v2/shard.*",
+    "data/mix/pretrain_audio/shard.*",
+]
+
+[filter]
+min_bytes = 200
+max_bytes = "400k"
+max_dup_line_ratio = 0.5
+dedup = "exact"
+
+# The folder also holds the 11 shards pretrain_v2 read (FineWeb/SHARDS.md).
+[source.fineweb]
+kind = "parquet"
+path = "/home/unschlagbar/training_data/FineWeb"
+skip_files = 11
+languages = ["en"]
+min_alpha_ratio = 0.6
+weight = 80
+epochs = 1
+
+[source.stack-edu-rust]
+kind = "parquet"
+path = "/home/unschlagbar/training_data/Stack-Edu-Rust"
+text_column = "text"
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+weight = 7.95
+epochs = 1
+
+[source.rust-code]
+kind = "parquet"
+path = "/home/unschlagbar/training_data/StarCoder-Rust"
+text_column = "content"
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+weight = 2.05
+epochs = 1
+
+[source.rust-std]
+kind = "dir"
+path = "data/rust-std"
+ext = ["rs"]
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+dedup = "near"
+weight = 0.0008
+epochs = 1
+
+# Symbol-heavy (LaTeX, formulae), so the letter-ratio gate is much looser.
+[source.finemath]
+kind = "parquet"
+path = "/home/unschlagbar/training_data/FineMath"
+min_alpha_ratio = 0.3
+weight = 10
+epochs = 1
