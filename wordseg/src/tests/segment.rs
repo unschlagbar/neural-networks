@@ -48,7 +48,7 @@ fn whitespace_closes_the_word_it_follows() {
     assert_eq!(
         words("fn f() {\n    let y = 1;\n}"),
         [
-            "fn ", "f", "(", ") ", "{\n    ", "let ", "y ", "= ", "1", ";\n", "}"
+            "fn ", "f", "() ", "{\n    ", "let ", "y ", "= ", "1", ";\n", "}"
         ]
     );
 }
@@ -57,22 +57,22 @@ fn whitespace_closes_the_word_it_follows() {
 #[test]
 fn unicode_spaces_are_whitespace() {
     assert_eq!(words("a\u{a0}b"), ["a\u{a0}", "b"]);
-    assert_eq!(words("10\u{202f}%"), ["10\u{202f}", "%"]);
+    assert_eq!(words("10\u{202f}%"), ["1", "0\u{202f}", "%"]);
     assert_eq!(words("x\u{3000}y"), ["x\u{3000}", "y"]);
     assert_eq!(words("\u{a0}\u{a0}a"), ["\u{a0}\u{a0}", "a"]);
 }
 
-/// Digits come out in pairs — a number is where byte-level spelling carries
-/// the meaning, and two digits per backbone step keeps magnitude legible
-/// without spending a step per digit. Pairing runs from the left, so an odd
-/// count leaves the lone digit last.
+/// Every digit of a number is its own word, so a number written with or
+/// without separators is built from the same words.
 #[test]
-fn digits_segment_into_pairs() {
-    assert_eq!(words("128"), ["12", "8"]);
-    assert_eq!(words("1234"), ["12", "34"]);
+fn digits_are_single_words() {
+    assert_eq!(words("128"), ["1", "2", "8"]);
     assert_eq!(words("7"), ["7"]);
-    assert_eq!(words("1000000"), ["10", "00", "00", "0"]);
-    assert_eq!(words("x = 42;"), ["x ", "= ", "42", ";"]);
+    assert_eq!(words("1000000"), ["1", "0", "0", "0", "0", "0", "0"]);
+    assert_eq!(words("1.000"), ["1", ".", "0", "0", "0"]);
+    assert_eq!(words("06.12.2026"), ["0", "6", ".", "1", "2", ".", "2", "0", "2", "6"]);
+    assert_eq!(words("x = 42;"), ["x ", "= ", "4", "2", ";"]);
+    assert_eq!(words("in 2026 "), ["in ", "2", "0", "2", "6 "]);
 }
 
 /// The digit/letter cut is one-directional: a letter AFTER digits closes the
@@ -83,13 +83,13 @@ fn letters_after_digits_split_but_not_the_reverse() {
     assert_eq!(words("0xFF"), ["0", "xFF"]);
     assert_eq!(words("1u32"), ["1", "u32"]);
     assert_eq!(words("1_000u32"), ["1", "_000", "u32"]);
-    assert_eq!(words("3.14"), ["3", ".", "14"]);
+    assert_eq!(words("3.14"), ["3", ".", "1", "4"]);
     assert_eq!(words("0..=9"), ["0", "..=", "9"]);
     assert_eq!(words("Vec2"), ["Vec2"]);
     assert_eq!(words("u32"), ["u32"]);
     assert_eq!(words("i128"), ["i128"]);
     assert_eq!(words("sha256"), ["sha256"]);
-    assert_eq!(words("year2023"), ["year", "20", "23"]);
+    assert_eq!(words("year2023"), ["year", "2", "0", "2", "3"]);
 }
 
 /// camelCase splits where snake_case would put its underscore.
@@ -120,7 +120,7 @@ fn camel_case_splits_at_capitals() {
     // base64 is a blob, chopped at the cap rather than at every capital.
     assert_eq!(
         words("SGVsbG8gV29ybGQhIFRoaXMgaXM="),
-        ["SGVsbG8gV29ybGQh", "IFRoaXMgaXM", "="]
+        ["SGVsbG8gV29ybGQhIFRo", "aXMgaXM", "="]
     );
 }
 
@@ -129,12 +129,12 @@ fn camel_case_splits_at_capitals() {
 fn hex_blobs_stay_whole() {
     assert_eq!(
         words("3f786850e387550fdab836ed7e6dc881de23001b"),
-        ["3f786850e387550f", "dab836ed7e6dc881", "de23001b"]
+        ["3f786850e387550fdab8", "36ed7e6dc881de23001b"]
     );
     assert_eq!(words("0x9E3779B97F4A7C15"), ["0x", "9E3779B97F4A7C15"]);
     // Words and plain numbers are not hex blobs.
     assert_eq!(words("deadbeef"), ["deadbeef"]);
-    assert_eq!(words("1000000f"), ["10", "00", "00", "0", "f"]);
+    assert_eq!(words("1000000f"), ["1", "0", "0", "0", "0", "0", "0", "f"]);
 }
 
 #[test]
@@ -148,6 +148,27 @@ fn underscore_cuts_the_word() {
     assert_eq!(words("_private"), ["_private"]);
     assert_eq!(words("x_ = 1"), ["x_ ", "= ", "1"]);
     assert_eq!(words("let x_y = 1;"), ["let ", "x_", "y ", "= ", "1", ";"]);
+}
+
+/// Leading underscores stay on the first part but do not stop the later cuts.
+#[test]
+fn leading_underscores_still_split() {
+    assert_eq!(words("_MM_FROUND_NO_EXC"), ["_MM_", "FROUND_", "NO_", "EXC"]);
+    assert_eq!(words("__shfl_down_sync"), ["__shfl_", "down_", "sync"]);
+    assert_eq!(words("__init__"), ["__init__"]);
+    assert_eq!(words("_Foo"), ["_Foo"]);
+}
+
+/// Whichever cut comes first wins, so camelCase before an underscore splits too.
+#[test]
+fn earliest_cut_wins() {
+    assert_eq!(
+        words("cudaStreamGetCaptureInfo_v2"),
+        ["cuda", "Stream", "Get", "Capture", "Info_", "v2"]
+    );
+    assert_eq!(words("NetworkManagement_t"), ["Network", "Management_", "t"]);
+    assert_eq!(words("year2023_total"), ["year", "2", "0", "2", "3", "_total"]);
+    assert_eq!(words("u32_max"), ["u32_", "max"]);
 }
 
 #[test]
@@ -264,6 +285,30 @@ fn typographic_punctuation_splits_like_ascii() {
     assert_eq!(words("wait…"), ["wait", "…"]);
     // Accented letters are alphanumeric, so they still bind into the word.
     assert_eq!(words("café “x”"), ["café ", "“", "x", "”"]);
+}
+
+/// Unit and an empty call, Markdown bold and heading levels are one word each.
+#[test]
+fn paired_operators_are_one_word() {
+    assert_eq!(words("f() -> ()"), ["f", "() ", "-> ", "()"]);
+    assert_eq!(words("**bold** text"), ["**", "bold", "** ", "text"]);
+    assert_eq!(words("## Title"), ["## ", "Title"]);
+    assert_eq!(words("2**3"), ["2", "**", "3"]);
+    assert_eq!(words("(x)"), ["(", "x", ")"]);
+}
+
+/// A word that fills the cap keeps its trailing whitespace with its last
+/// character instead of leaving the whitespace as a word of its own.
+#[test]
+fn capped_word_keeps_its_whitespace() {
+    let w = "a".repeat(MAX_WORD_BYTES);
+    assert_eq!(words(&format!("{w} b")), [&w[1..], "a ", "b"]);
+    // The combining mark stays with its base in the last piece.
+    let e = "e".repeat(MAX_WORD_BYTES - 2);
+    assert_eq!(
+        words(&format!("{e}\u{301} x")),
+        [&e[1..], "e\u{301} ", "x"]
+    );
 }
 
 #[test]

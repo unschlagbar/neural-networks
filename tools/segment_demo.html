@@ -112,14 +112,14 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
 
     const enc = new TextEncoder(), dec = new TextDecoder();
 
-    const MAX_WORD_BYTES = 16;   // wordseg::MAX_WORD_BYTES
+    const MAX_WORD_BYTES = 20;   // wordseg::MAX_WORD_BYTES
     const MAX_WS_SUFFIX = 16;   // segment::MAX_WS_SUFFIX
 
     // Multi-byte operators, longest first (the scanner takes the first match).
     const OPERATORS = [
       "..=", "...", "<<=", ">>=", "///", "//!", "#![", "::", "->", "=>", "==", "!=",
       "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<",
-      ">>", "..", "//", "/*", "*/", "#[",
+      ">>", "..", "//", "/*", "*/", "#[", "()", "**", "##",
     ].map(s => Array.from(s, c => c.charCodeAt(0)));
 
     const SP = 32, TAB = 9, LF = 10, CR = 13, UND = 95, QUOTE = 39, DASH = 45;
@@ -313,29 +313,32 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
         if (isBlob(seq, i, e)) return e;
         // An underscore BETWEEN identifier bytes closes the word, exactly like
         // the hyphen rule below: `build_hierarchical_model` → `build_` +
-        // `hierarchical_` + `model`. Only the run's first underscore counts, and
-        // a LEADING one (`_private`) has no word before it to close.
-        let u = -1;
-        for (let k = i; k < e; k++) if (seq[k] === UND) { u = k; break; }
-        if (u > i) {
+        // `hierarchical_` + `model`. Leading underscores (`_private`, `__init`)
+        // belong to the first part.
+        const cuts = [];
+        let lead = i;
+        while (lead < e && seq[lead] === UND) lead++;
+        for (let u = lead; u < e; u++) {
+          if (seq[u] !== UND) continue;
           // A run of underscores (`foo__bar`) closes as one separator.
           while (u < e && seq[u] === UND) u++;
-          if (u < e) return u;
+          if (u < e) cuts.push(u);
+          break;
         }
         // Up to three trailing digits stay in the name (`u128`, `sha256`); a
-        // longer number is cut off and paired like any other.
-        let cut = null;
+        // longer number is cut off and split like any other.
         let d = -1;
         for (let k = i; k < e; k++) if (isDigit(seq[k])) { d = k; break; }
         if (d >= 0) {
           let run = 0;
           while (d + run < e && isDigit(seq[d + run])) run++;
-          if (run > 3) cut = d;
-          else if (d + run < e) cut = d + run;
+          if (run > 3) cuts.push(d);
+          else if (d + run < e && seq[d + run] !== UND) cuts.push(d + run);
         }
         const camel = camelCut(seq, i, e);
-        if (camel !== null && (cut === null || camel < cut)) cut = camel;
-        if (cut !== null) return cut;
+        if (camel !== null) cuts.push(camel);
+        // The earliest cut wins.
+        if (cuts.length) return Math.min(...cuts);
         // Absorb an English contraction / possessive suffix.
         for (let q; (q = apostropheLen(seq, e)) !== null && e + q < seq.length && isIdent(seq[e + q]);) {
           e += q;
@@ -349,12 +352,10 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
 
       if (isDigit(tok)) {
         if (tok === ZERO && seq[i + 1] === X && hexBlobLen(seq, i + 2) !== null) return i + 2;
-        // A digit run is emitted in PAIRS: `128` → `12` + `8`. A letter after
-        // them closes the word, so a hex prefix or type suffix comes out whole
-        // (`0xFF` → `0` + `xFF`, `3.14` → `3` + `.` + `14`).
-        let run = 0;
-        while (i + run < seq.length && isDigit(seq[i + run])) run++;
-        return i + Math.min(run, 2);
+        // One digit per word: any grouping depends on the number's length,
+        // which a left-to-right generator does not know yet (`128` → `1` +
+        // `2` + `8`, `0xFF` → `0` + `xFF`).
+        return i + 1;
       }
 
       // Lifetime `'a`: quote, identifier, and no closing quote.
@@ -408,10 +409,34 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
       return base > s ? base : cut;
     }
 
-    function pushCapped(seq, ends, start, end) {
+    // `core..end` is the whitespace suffix, which keeps at least the core's last
+    // character with it rather than becoming a piece of its own.
+    function pushCapped(seq, ends, start, core, end) {
       let s = start;
-      while (end - s > MAX_WORD_BYTES) { s = capCut(seq, s); ends.push(s); }
+      while (end - s > MAX_WORD_BYTES) {
+        let cut = capCut(seq, s);
+        if (cut >= core) {
+          const last = lastCharStart(seq, s, core);
+          if (last !== null && end - last <= MAX_WORD_BYTES) cut = last;
+        }
+        ends.push(cut);
+        s = cut;
+      }
       ends.push(end);
+    }
+
+    // Start of the last character in `s..e` together with its combining marks,
+    // if that leaves something before it.
+    function lastCharStart(seq, s, e) {
+      const startsChar = k => !(seq[k] >= 0x80 && seq[k] <= 0xBF);
+      let k = e - 1;
+      if (k < 0) return null;
+      while (k > s) {
+        const c = startsChar(k) ? charAt(seq, k) : null;
+        if (startsChar(k) && !(c && isExtend(c[1]))) break;
+        k--;
+      }
+      return k > s ? k : null;
     }
 
     function wordEnds(seq) {
@@ -422,7 +447,7 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
 
         if (wsLen(seq, i) !== null) {
           while ((len = wsLen(seq, i)) !== null) i += len;
-          pushCapped(seq, ends, start, i);
+          pushCapped(seq, ends, start, i, i);
           continue;
         }
 
@@ -432,7 +457,7 @@ sha: 3f786850e387550fdab836ed7e6dc881de23001b, key SGVsbG8gV29ybGQhIFRoaXMgaXM=
         while ((len = wsLen(seq, end)) !== null && end + len - core <= MAX_WS_SUFFIX) end += len;
         if (wsLen(seq, end) !== null) end = core; // run longer than the cap
 
-        pushCapped(seq, ends, start, end);
+        pushCapped(seq, ends, start, core, end);
         i = end;
       }
       return ends;

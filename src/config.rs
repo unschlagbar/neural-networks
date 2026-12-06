@@ -27,7 +27,7 @@ pub const LR: f32 = 8e-5;
 pub const WARMUP_WINDOWS: usize = 1_200;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
-pub const BATCH_SIZE: usize = 16;
+pub const BATCH_SIZE: usize = 8;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
 pub const RESUME_WARMUP_WINDOWS: usize = 960;
@@ -42,9 +42,9 @@ pub const LOG_EVERY: usize = 100;
 
 // Per-stack decoupled weight decay (λ): `0.0` is plain Adam, positive is AdamW
 // on the interior projections only (never embeddings, heads, biases, norms).
-pub const ENCODER_WEIGHT_DECAY: f32 = 0.01;
+pub const ENCODER_WEIGHT_DECAY: f32 = 0.05;
 pub const BACKBONE_WEIGHT_DECAY: f32 = 0.05;
-pub const DECODER_WEIGHT_DECAY: f32 = 0.01;
+pub const DECODER_WEIGHT_DECAY: f32 = 0.05;
 
 // Per-stack learning rate, as a multiple of `LR`. Under Adam the update is about
 // `lr` per parameter whatever the gradient is, so the change a step makes to a
@@ -53,8 +53,8 @@ pub const DECODER_WEIGHT_DECAY: f32 = 0.01;
 // `lr ∝ 1/fan_in`, which puts the `CHAR_HIDDEN`-wide encoder and decoder at
 // `WORD_HIDDEN / CHAR_HIDDEN` times the backbone's rate. `1.0` is one rate for
 // the whole model.
-pub const ENCODER_LR_SCALE: f32 = 1.0;
-pub const DECODER_LR_SCALE: f32 = 1.0;
+pub const ENCODER_LR_SCALE: f32 = 2.0;
+pub const DECODER_LR_SCALE: f32 = 2.0;
 
 // Sampling
 
@@ -67,8 +67,8 @@ pub const TOOL_TEMPERATURE: f32 = 0.1;
 
 // Model dimensions
 
-pub const CHAR_HIDDEN: usize = 384;
-pub const OUT_HIDDEN: usize = 384;
+pub const CHAR_HIDDEN: usize = 512;
+pub const OUT_HIDDEN: usize = 512;
 pub const WORD_HIDDEN: usize = 1280;
 
 /// SwiGLU inner width: the `8·hidden/3` paper default rounded up to a multiple

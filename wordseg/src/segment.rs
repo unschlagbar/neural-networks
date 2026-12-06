@@ -13,7 +13,7 @@ const MAX_WS_SUFFIX: usize = 16;
 const OPERATORS: &[&[u8]] = &[
     b"..=", b"...", b"<<=", b">>=", b"///", b"//!", b"#![", b"::", b"->", b"=>", b"==", b"!=",
     b"<=", b">=", b"&&", b"||", b"+=", b"-=", b"*=", b"/=", b"%=", b"^=", b"&=", b"|=", b"<<",
-    b">>", b"..", b"//", b"/*", b"*/", b"#[",
+    b">>", b"..", b"//", b"/*", b"*/", b"#[", b"()", b"**", b"##",
 ];
 
 const ZWJ: char = '\u{200D}';
@@ -259,20 +259,16 @@ fn core_end(seq: &[u16], i: usize) -> usize {
         if is_blob(seq, i, e) {
             return e;
         }
-        if let Some(u) = seq[i..e]
-            .iter()
-            .position(|&t| byte_of(t) == Some(b'_'))
-            .filter(|&p| p > 0)
-        {
-            let mut u = i + u;
+        let is_us = |k: usize| byte_of(seq[k]) == Some(b'_');
+        // Leading underscores (`_private`, `__init`) belong to the first part.
+        let lead = (i..e).take_while(|&k| is_us(k)).count();
+        let underscore_cut = (i + lead..e).find(|&k| is_us(k)).and_then(|mut u| {
             // A run of underscores (`foo__bar`) closes as one separator.
-            while u < e && byte_of(seq[u]) == Some(b'_') {
+            while u < e && is_us(u) {
                 u += 1;
             }
-            if u < e {
-                return u;
-            }
-        }
+            (u < e).then_some(u)
+        });
         // Up to three trailing digits stay in the name (`u128`, `sha256`); a
         // longer number is cut off and paired like any other.
         let digit_cut = seq[i..e].iter().position(|&t| is_digit(t)).and_then(|d| {
@@ -281,14 +277,14 @@ fn core_end(seq: &[u16], i: usize) -> usize {
             if run > 3 {
                 Some(d)
             } else {
-                (d + run < e).then_some(d + run)
+                (d + run < e && !is_us(d + run)).then_some(d + run)
             }
         });
-        let cut = match (digit_cut, camel_cut(seq, i, e)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(c) = cut {
+        if let Some(c) = [underscore_cut, digit_cut, camel_cut(seq, i, e)]
+            .into_iter()
+            .flatten()
+            .min()
+        {
             return c;
         }
         while let Some(q) = apostrophe_len(seq, e)
@@ -311,8 +307,9 @@ fn core_end(seq: &[u16], i: usize) -> usize {
         {
             return i + 2;
         }
-        let run = seq[i..].iter().take_while(|&&t| is_digit(t)).count();
-        return i + run.min(2);
+        // One digit per word: any grouping depends on the number's length,
+        // which a left-to-right generator does not know yet.
+        return i + 1;
     }
 
     if let Some(q) = apostrophe_len(seq, i)
@@ -370,7 +367,7 @@ pub fn word_ends(seq: &[u16]) -> Vec<u32> {
             while let Some(len) = ws_len(seq, i) {
                 i += len;
             }
-            push_capped(seq, &mut ends, start, i);
+            push_capped(seq, &mut ends, start, i, i);
             continue;
         }
 
@@ -386,7 +383,7 @@ pub fn word_ends(seq: &[u16]) -> Vec<u32> {
             end = core; // run is longer than the cap — none of it belongs here
         }
 
-        push_capped(seq, &mut ends, start, end);
+        push_capped(seq, &mut ends, start, core, end);
         i = end;
     }
 
@@ -395,14 +392,34 @@ pub fn word_ends(seq: &[u16]) -> Vec<u32> {
 
 /// Push word `start..end`, chopping it into pieces of at most
 /// `MAX_WORD_BYTES` if it is longer (a huge identifier, a base64 blob, an
-/// indent block, a sentence in a script without spaces).
-fn push_capped(seq: &[u16], ends: &mut Vec<u32>, start: usize, end: usize) {
+/// indent block, a sentence in a script without spaces). `core..end` is the
+/// whitespace suffix, which keeps at least the core's last character with it
+/// rather than becoming a piece of its own.
+fn push_capped(seq: &[u16], ends: &mut Vec<u32>, start: usize, core: usize, end: usize) {
     let mut s = start;
     while end - s > MAX_WORD_BYTES {
-        s = cap_cut(seq, s);
-        ends.push(s as u32);
+        let mut cut = cap_cut(seq, s);
+        if cut >= core
+            && let Some(last) = last_char_start(seq, s, core)
+            && end - last <= MAX_WORD_BYTES
+        {
+            cut = last;
+        }
+        ends.push(cut as u32);
+        s = cut;
     }
     ends.push(end as u32);
+}
+
+/// Start of the last character in `s..e` together with its combining marks,
+/// if that leaves something before it.
+fn last_char_start(seq: &[u16], s: usize, e: usize) -> Option<usize> {
+    let starts_char = |k: usize| !matches!(byte_of(seq[k]), Some(0x80..=0xBF));
+    let mut k = e.checked_sub(1)?;
+    while k > s && (!starts_char(k) || char_at(seq, k).is_some_and(|(_, c)| is_extend(c))) {
+        k -= 1;
+    }
+    (k > s).then_some(k)
 }
 
 /// Where to cut an over-long word starting at `s`: the last character boundary
