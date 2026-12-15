@@ -212,9 +212,8 @@ impl Linear {
                 if !self.x.is_empty() {
                     self.x = GTensor::uninit(gpu, &[0, self.input]);
                 }
-                ops::broadcast_row_resid(gpu, y, resid, &self.b);
                 self.gemm
-                    .run_staged_lhs(gpu, ops::MmForm::Nn, b, &self.w, y, 1.0);
+                    .run_staged_lhs_bias_resid_f32(gpu, b, &self.w, &self.b, resid, y);
             }
         }
     }
@@ -311,6 +310,37 @@ impl Linear {
                     dx_beta,
                     &cache.temps,
                 );
+            }
+        }
+    }
+
+    /// [`backward_slab_x`](Self::backward_slab_x) into a slab `dx` (overwritten): a
+    /// bf16 one comes straight out of the GEMM.
+    pub fn backward_slab_x_slab(
+        &mut self,
+        gpu: &Gpu,
+        x: &ops::SlabBuf,
+        dy: &GTensor<f32>,
+        dx: &mut ops::SlabBuf,
+        cache: &TrainingCache,
+    ) {
+        match (x, dx) {
+            (ops::SlabBuf::Bf16(b), ops::SlabBuf::Bf16(d)) => {
+                assert!(self.bf16, "Linear::backward_slab_x_slab — layer is fp32-pinned");
+                self.gemm.run_backward_staged_x_db_narrow(
+                    gpu,
+                    b,
+                    dy,
+                    &self.w,
+                    &mut self.dw,
+                    &mut self.db,
+                    d,
+                    &cache.temps,
+                );
+            }
+            (_, ops::SlabBuf::F32(d)) => self.backward_slab_x(gpu, x, dy, d, 0.0, cache),
+            (ops::SlabBuf::F32(_), ops::SlabBuf::Bf16(_)) => {
+                panic!("Linear::backward_slab_x_slab — fp32 input into a bf16 dx")
             }
         }
     }

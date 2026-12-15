@@ -912,7 +912,7 @@ fn headnorm_ogate_matches_unfused() {
     );
     let mut hc_old = SlabBuf::Bf16(super::super::GTensor::uninit(&gpu, &[rows, d]));
     ogate_fwd(&gpu, &xh, &yhat, &mut hc_old, o_off);
-    let mut dxh_old = GTensor::zeros(&gpu, &[rows, stride]);
+    let mut dxh_old = SlabBuf::from_f32(&gpu, GTensor::zeros(&gpu, &[rows, stride]));
     let mut d_yhat = GTensor::uninit(&gpu, &[rows, d]);
     ogate_bwd(&gpu, &dch, &xh, &yhat, &mut dxh_old, &mut d_yhat, o_off);
     let mut dg_old = GTensor::zeros(&gpu, &[d]);
@@ -945,7 +945,7 @@ fn headnorm_ogate_matches_unfused() {
         Some(&mut yhat_new),
         &mut hc_new,
     );
-    let mut dxh_new = GTensor::zeros(&gpu, &[rows, stride]);
+    let mut dxh_new = SlabBuf::from_f32(&gpu, GTensor::zeros(&gpu, &[rows, stride]));
     let mut dg_new = GTensor::zeros(&gpu, &[d]);
     let mut dyt_new = GTensor::uninit(&gpu, &[rows, d]);
     let mut dgp = GTensor::uninit(&gpu, &[rows, d]);
@@ -962,9 +962,14 @@ fn headnorm_ogate_matches_unfused() {
         &mut dxh_new,
         &mut dyt_new,
         &mut dgp,
+        None,
         &cache,
     );
 
+    let widen_dxh = |s: &SlabBuf| {
+        let mut t = GTensor::uninit(&gpu, &[rows, stride]);
+        s.as_f32(&gpu, &mut t).to_host(&gpu).data
+    };
     let widen = |s: &SlabBuf| {
         let mut t = GTensor::uninit(&gpu, &[rows, d]);
         s.as_f32(&gpu, &mut t).to_host(&gpu).data
@@ -979,8 +984,8 @@ fn headnorm_ogate_matches_unfused() {
         ("hconcat", widen(&hc_old), widen(&hc_new)),
         (
             "dxh",
-            dxh_old.to_host(&gpu).data,
-            dxh_new.to_host(&gpu).data,
+            widen_dxh(&dxh_old),
+            widen_dxh(&dxh_new),
         ),
         (
             "d_ytil",

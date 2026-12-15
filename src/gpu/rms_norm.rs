@@ -108,6 +108,17 @@ impl RmsNorm {
         self.fwd = Some(saved);
     }
 
+    /// Size the own slot for up to `rows` rows now, so a later [`forward`](Self::forward)
+    /// at any row count up to it does not reallocate.
+    pub fn reserve(&mut self, gpu: &Gpu, rows: usize) {
+        let groups = rows * (self.size / self.group);
+        if self.fwd.as_ref().is_none_or(|s| s.inv_rms.capacity() < groups) {
+            self.fwd = Some(GpuRmsForward {
+                inv_rms: GTensor::uninit(gpu, &[groups]),
+            });
+        }
+    }
+
     /// The own slot at `x`'s row count, reusing its buffer when it already fits.
     fn take_slot(&mut self, gpu: &Gpu, x: &GTensor<f32>) -> GpuRmsForward {
         let groups = x.as_2d().0 * (self.size / self.group);

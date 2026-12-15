@@ -89,6 +89,16 @@ pub fn step_slots(gpu: &Gpu, slots: &mut [ParamSlot<'_>], cfg: &AdamCfg) {
     }
 }
 
+/// Fold `words` into `h`, order-sensitive (FNV-1a over 64-bit words with a final
+/// avalanche per word, so a single flipped bit anywhere changes the result).
+pub fn hash_words(h: &mut u64, words: impl Iterator<Item = u64>) {
+    for w in words {
+        let mut z = w ^ (w >> 29);
+        z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        *h = (*h ^ z).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
 /// Elements sharing one quantization scale. Must match `ADAM_QBLOCK` in `common.cu`.
 pub const QBLOCK: usize = 2048;
 /// Threads per quantization range. Must match `ADAM_QTHREADS` in `common.cu`.
@@ -153,6 +163,14 @@ pub struct ParamArena {
     decay_end: usize,
     /// Elements before this are stepped; the rest are frozen.
     step_end: usize,
+}
+
+/// Captured graphs address the parameters and gradients, so dropping an arena drops
+/// them too.
+impl Drop for ParamArena {
+    fn drop(&mut self) {
+        super::graph::freed();
+    }
 }
 
 impl ParamArena {
@@ -326,6 +344,28 @@ impl ParamArena {
             w.write_all(&bytes)?;
         }
         Ok(())
+    }
+
+    /// Fold the parameters and the quantized moments, bit for bit, into `h`.
+    pub fn hash_state(&self, gpu: &Gpu, h: &mut u64) {
+        let Moments { m, v, m_scale, v_scale, .. } = &self.moments;
+        let n = self.param.len();
+        for at in (0..n).step_by(MOMENT_CHUNK / 4) {
+            let host = gpu.stream.clone_dtoh(&self.param.slice(at..(at + MOMENT_CHUNK / 4).min(n)));
+            hash_words(h, host.expect("param D2H").iter().map(|x| x.to_bits() as u64));
+        }
+        for q in [m, v] {
+            let n = q.len();
+            for at in (0..n).step_by(MOMENT_CHUNK) {
+                let host = gpu.stream.clone_dtoh(&q.slice(at..(at + MOMENT_CHUNK).min(n)));
+                let host = host.expect("moment D2H");
+                hash_words(h, host.chunks(8).map(|c| c.iter().fold(0u64, |a, &b| a << 8 | b as u64)));
+            }
+        }
+        for s in [m_scale, v_scale] {
+            let host = gpu.stream.clone_dtoh(s).expect("moment scale D2H");
+            hash_words(h, host.iter().map(|x| x.to_bits() as u64));
+        }
     }
 
     /// Overwrite the moments with what [`write_moments`](Self::write_moments) wrote

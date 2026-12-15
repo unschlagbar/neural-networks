@@ -934,7 +934,6 @@ impl<C: Cell> Block<C> {
         let dy_flat = GTensor::view(gpu, &dy.buf, 0, &[n, h]);
 
         // Residual 2.
-        let mut d_mixed = cache.temps.get::<f32>(gpu, &[n, u]);
         let ffn_t0 = phase::enabled().then(|| {
             gpu.stream.synchronize().expect("sync");
             std::time::Instant::now()
@@ -965,13 +964,21 @@ impl<C: Cell> Block<C> {
             }
             (None, None) => unreachable!("carve keeps `mixed` unless it is rebuilt"),
         };
+        // bf16 `d_mixed` when every FFN slab is narrow, so the fused SwiGLU backward
+        // reads it; otherwise fp32 for the unfused one.
+        let narrow_dm = self.narrow
+            && gpu.kernels.slab_bf16
+            && [mixed, value, gate_pre]
+                .iter()
+                .all(|s| matches!(s, ops::SlabBuf::Bf16(_)));
+        let mut d_mixed = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], narrow_dm);
         self.lin_down
-            .backward_slab_x(gpu, mixed, &dy_flat, &mut d_mixed, 0.0, cache);
+            .backward_slab_x_slab(gpu, mixed, &dy_flat, &mut d_mixed.x, cache);
         let mut d_gate = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
         let mut d_value = ops::SlabAt::temp(gpu, &cache.temps, &[n, u], self.narrow);
         let db_done = ops::swiglu_backward_colsum(
             gpu,
-            &d_mixed,
+            &d_mixed.x,
             value,
             gate_pre,
             &mut d_gate.x,
@@ -982,7 +989,10 @@ impl<C: Cell> Block<C> {
         )
         .is_some();
         if !db_done {
-            ops::swiglu_backward_into_slab(gpu, &d_mixed, value, gate_pre, &mut d_gate.x, &mut d_value.x);
+            let ops::SlabBuf::F32(dm) = &d_mixed.x else {
+                unreachable!("a bf16 d_mixed always takes the fused backward")
+            };
+            ops::swiglu_backward_into_slab(gpu, dm, value, gate_pre, &mut d_gate.x, &mut d_value.x);
         }
         drop((d_mixed, mixed_tmp, gate_tmp, value_tmp));
         let mut d_norm2_out = cache.temps.get::<f32>(gpu, &[n, h]);

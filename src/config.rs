@@ -97,11 +97,11 @@ pub const CARRY_WINDOW_STATE: bool = true;
 /// Backbone sweep chunk length in words (`0` = one whole-sequence sweep), which
 /// bounds resident activations at O(chunk) instead of O(words). Kept above the
 /// sLSTM's `FUSED_MIN_T` (32) so a chunk still runs time-fused.
-pub const BACKBONE_CHUNK: usize = 512 * 2;
+pub const BACKBONE_CHUNK: usize = 512 * 4;
 
 /// Encoder/decoder chunk in rows (`words × tmax`): a length's words run in chunks of
 /// this many rows, the last one padded (see `word_groups`). `0` = one group per length.
-pub const GROUP_MAX_ROWS: usize = 2048;
+pub const GROUP_MAX_ROWS: usize = 4096;
 
 /// GPU mLSTM chunk length `L` for the chunkwise formulation (`0` = L = 1).
 pub const MLSTM_CHUNK: usize = 256;

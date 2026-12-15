@@ -34,7 +34,7 @@ use crate::tensor::Tensor;
 
 pub use crate::checkpoint::ModelCfg;
 
-const FFN_RECOMPUTE_BLOCKS: usize = 7;
+const FFN_RECOMPUTE_BLOCKS: usize = 12;
 
 /// The three stages' optimizer state, one [`ParamArena`] each.
 struct StageArenas {
@@ -1427,6 +1427,7 @@ impl Hierarchical {
         let hc = self.cfg.hc;
         let sc = self.scratch.take().unwrap_or_else(|| {
             let sc = Scratch::new(gpu, hc, self.dec_head.output_size(), self.group_cap());
+            self.dec_norm.reserve(gpu, max_group_rows(self.group_cap()));
             if self.flags.mem {
                 let mib = |b: usize| b as f64 / (1 << 20) as f64;
                 println!(
@@ -1516,7 +1517,9 @@ impl Hierarchical {
         let (hc, wh) = (self.cfg.hc, self.cfg.wh);
         let eh = 16.min(hc);
         let tmin = 1 + usize::from(crate::config::ENC_W_EOS);
+        // A word that fits one chunk runs stateless and takes no chunk slot.
         let enc = (tmin..=enc_tmax)
+            .filter(|&t| t > l)
             .map(|t| temp::widest_chunk(enc_rows, t, eh, hc / eh, hc / eh, l))
             .max()
             .unwrap_or(0);
@@ -2791,6 +2794,18 @@ impl Hierarchical {
             }
         }
         w.finish()
+    }
+
+    /// Bit-exact hash of every parameter and optimizer moment, for checking that two
+    /// runs computed exactly the same thing. Gradients are not included.
+    pub fn state_hash(&self, gpu: &Gpu) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325;
+        if let Some(arenas) = self.arenas.as_ref() {
+            for (_, a) in arenas.stages() {
+                a.hash_state(gpu, &mut h);
+            }
+        }
+        h
     }
 
     /// Restore the AdamW moments from the optimizer trailer of the checkpoint at

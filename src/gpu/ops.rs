@@ -152,8 +152,39 @@ pub fn matmul_bf16_into(
     c: &mut GTensor<f32>,
     beta: f32,
 ) {
+    use cudarc::driver::DevicePtrMut;
+    let dims = (c.rows(), c.cols());
+    let (pc, _rc) = c.buf.device_ptr_mut(&gpu.stream);
+    gemm_bf16_raw(gpu, form, a, b, pc, dims, false, beta);
+}
+
+/// [`matmul_bf16_into`] with a bf16 `C`, rounded once from the fp32 accumulator.
+pub fn matmul_bf16_into_narrow(
+    gpu: &Gpu,
+    form: MmForm,
+    a: &super::GTensor<u16>,
+    b: &super::GTensor<u16>,
+    c: &mut super::GTensor<u16>,
+) {
+    use cudarc::driver::DevicePtrMut;
+    let dims = (c.dims()[0], c.dims()[1]);
+    let (pc, _rc) = c.buf.device_ptr_mut(&gpu.stream);
+    gemm_bf16_raw(gpu, form, a, b, pc, dims, true, 0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_bf16_raw(
+    gpu: &Gpu,
+    form: MmForm,
+    a: &super::GTensor<u16>,
+    b: &super::GTensor<u16>,
+    pc: u64,
+    c_dims: (usize, usize),
+    c_bf16: bool,
+    beta: f32,
+) {
     use cudarc::cublas::sys;
-    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    use cudarc::driver::DevicePtr;
 
     let (m, ka, n, kb) = match form {
         MmForm::Nn => (a.dims()[0], a.dims()[1], b.dims()[1], b.dims()[0]),
@@ -161,11 +192,7 @@ pub fn matmul_bf16_into(
         MmForm::Tn => (a.dims()[1], a.dims()[0], b.dims()[1], b.dims()[0]),
     };
     assert_eq!(ka, kb, "matmul_bf16: inner dims {ka} != {kb}");
-    assert_eq!(
-        (c.rows(), c.cols()),
-        (m, n),
-        "matmul_bf16: C shape mismatch"
-    );
+    assert_eq!(c_dims, (m, n), "matmul_bf16: C shape mismatch");
 
     // Mirrors the fp32 wrappers' (transa, transb, lda, ldb) per form.
     let (transa, transb, lda, ldb) = match form {
@@ -176,7 +203,11 @@ pub fn matmul_bf16_into(
     let (alpha, beta) = (1.0f32, beta);
     let (pa, _ra) = a.buf.device_ptr(&gpu.stream);
     let (pb, _rb) = b.buf.device_ptr(&gpu.stream);
-    let (pc, _rc) = c.buf.device_ptr_mut(&gpu.stream);
+    let ctype = if c_bf16 {
+        sys::cudaDataType_t::CUDA_R_16BF
+    } else {
+        sys::cudaDataType_t::CUDA_R_32F
+    };
 
     // SAFETY: the handle is live, the three pointers are device allocations of at
     // least the sizes the shape asserts above imply, and the leading dimensions are
@@ -198,7 +229,7 @@ pub fn matmul_bf16_into(
             ldb as i32,
             (&beta) as *const f32 as *const _,
             pc as *mut _,
-            sys::cudaDataType_t::CUDA_R_32F,
+            ctype,
             n as i32,
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
@@ -769,6 +800,26 @@ impl GemmBf16 {
         self.run_staged_lhs(gpu, MmForm::Nn, lhs, w, y, 1.0);
     }
 
+    /// `Y = X·W + b + resid` into an fp32 `Y`, `X` already narrowed: the residual is
+    /// the GEMM's `C` and the bias its epilogue, so nothing seeds `Y` first. Falls
+    /// back to seeding when Lt has no algorithm for the shape.
+    pub fn run_staged_lhs_bias_resid_f32(
+        &mut self,
+        gpu: &Gpu,
+        lhs: &super::GTensor<u16>,
+        w: &GTensor<f32>,
+        b: &GTensor<f32>,
+        resid: &GTensor<f32>,
+        y: &mut GTensor<f32>,
+    ) {
+        let rhs = self.stage_w(gpu, w);
+        if matmul_bf16_lt(gpu, MmForm::Nn, lhs, rhs, Some(resid), y, 1.0, LtEpilogue::Bias(b)) {
+            return;
+        }
+        broadcast_row_resid(gpu, y, resid, b);
+        self.run_staged_lhs(gpu, MmForm::Nn, lhs, w, y, 1.0);
+    }
+
     /// [`run_staged_lhs_bias_f32`](Self::run_staged_lhs_bias_f32) narrowing an fp32
     /// `X` into the owned staging buffer first.
     pub fn run_wb_bias_f32(
@@ -802,7 +853,8 @@ impl GemmBf16 {
     }
 
     /// [`run_backward_staged_x`](Self::run_backward_staged_x) that also adds `dy`'s
-    /// column sums into `db`, in the pass that narrows `dy`.
+    /// column sums into `db`, in the pass that narrows `dy`. The narrowed `dy` lives
+    /// in a `cache` slot for the call, not in this layer's staging.
     #[allow(clippy::too_many_arguments)]
     pub fn run_backward_staged_x_db(
         &mut self,
@@ -816,9 +868,31 @@ impl GemmBf16 {
         dx_beta: f32,
         cache: &super::temp::TempCache,
     ) {
-        self.run_backward_staged_x_with(gpu, x, dy, w, dw, dx, dx_beta, |g, d, s| {
-            add_col_sum_narrow(g, db, d, s, cache)
-        });
+        let mut dy_b = cache.get::<u16>(gpu, dy.dims());
+        add_col_sum_narrow(gpu, db, dy, &mut dy_b, cache);
+        matmul_bf16_into(gpu, MmForm::Tn, x, &dy_b, dw, 1.0);
+        let w_b = self.stage_w(gpu, w);
+        matmul_bf16_into(gpu, MmForm::Nt, &dy_b, w_b, dx, dx_beta);
+    }
+
+    /// [`run_backward_staged_x_db`](Self::run_backward_staged_x_db) with a bf16 `dx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_backward_staged_x_db_narrow(
+        &mut self,
+        gpu: &Gpu,
+        x: &super::GTensor<u16>,
+        dy: &GTensor<f32>,
+        w: &GTensor<f32>,
+        dw: &mut GTensor<f32>,
+        db: &mut GTensor<f32>,
+        dx: &mut super::GTensor<u16>,
+        cache: &super::temp::TempCache,
+    ) {
+        let mut dy_b = cache.get::<u16>(gpu, dy.dims());
+        add_col_sum_narrow(gpu, db, dy, &mut dy_b, cache);
+        matmul_bf16_into(gpu, MmForm::Tn, x, &dy_b, dw, 1.0);
+        let w_b = self.stage_w(gpu, w);
+        matmul_bf16_into_narrow(gpu, MmForm::Nt, &dy_b, w_b, dx);
     }
 
     /// The staged backward, with `stage` narrowing `dy` into the GEMM operand.
@@ -1529,8 +1603,10 @@ pub fn embedding_scatter_add_u32(
     const MAX_SLICES: usize = 16;
     const BLOCK: usize = 64;
     let slices = rows.div_ceil(ROWS_PER_SLICE).clamp(1, MAX_SLICES);
+    // Sized for MAX_SLICES on first use, so a later, longer call does not reallocate.
     let mut part = (slices > 1).then(|| {
-        let p = part.get_grown(gpu, &[slices, vocab, dim]);
+        let p = part.get_grown(gpu, &[MAX_SLICES, vocab, dim]);
+        p.shrink_to(&[slices, vocab, dim]);
         p.zero_(gpu);
         p
     });
@@ -3411,7 +3487,7 @@ pub fn swiglu_backward_into_slab(
 #[allow(clippy::too_many_arguments)]
 pub fn swiglu_backward_colsum(
     gpu: &Gpu,
-    d_mixed: &GTensor<f32>,
+    d_mixed: &SlabBuf,
     value: &SlabBuf,
     gate_pre: &SlabBuf,
     d_gate: &mut SlabBuf,
@@ -3420,15 +3496,15 @@ pub fn swiglu_backward_colsum(
     db_value: &mut GTensor<f32>,
     cache: &super::temp::TempCache,
 ) -> Option<()> {
-    let (SlabBuf::Bf16(v), SlabBuf::Bf16(g), SlabBuf::Bf16(dg), SlabBuf::Bf16(dv)) =
-        (value, gate_pre, d_gate, d_value)
+    let (SlabBuf::Bf16(dm), SlabBuf::Bf16(v), SlabBuf::Bf16(g), SlabBuf::Bf16(dg), SlabBuf::Bf16(dv)) =
+        (d_mixed, value, gate_pre, d_gate, d_value)
     else {
         return None;
     };
     if !gpu.kernels.slab_bf16 {
         return None;
     }
-    let (rows, n) = d_mixed.as_2d();
+    let (rows, n) = (dm.dims()[0], dm.dims()[1]);
     assert!(
         [v.len(), g.len(), dg.len(), dv.len()].iter().all(|&l| l == rows * n),
         "swiglu_backward_colsum: slab sizes"
@@ -3447,7 +3523,7 @@ pub fn swiglu_backward_colsum(
     let mut part = cache.get::<f32>(gpu, &[2 * bands, n]);
     let f = gpu.kernels.get("swiglu_backward_colsum");
     let mut lb = gpu.stream.launch_builder(&f);
-    lb.arg(&d_mixed.buf)
+    lb.arg(&dm.buf)
         .arg(&v.buf)
         .arg(&g.buf)
         .arg(&mut dg.buf)
@@ -4072,20 +4148,20 @@ pub fn ogate_bwd(
     d_hconcat: &GTensor<f32>,
     xh: &SlabBuf,
     yhat: &GTensor<f32>,
-    dxh: &mut GTensor<f32>,
+    dxh: &mut SlabBuf,
     d_yhat: &mut GTensor<f32>,
     o_off: usize,
 ) {
-    let (rows, d, stride) = (d_hconcat.rows(), d_hconcat.cols(), dxh.cols());
+    let (rows, d, stride) = (d_hconcat.rows(), d_hconcat.cols(), dxh.dims()[1]);
     let (d_i, stride_i, off_i) = (d as i32, stride as i32, o_off as i32);
     debug_assert_eq!(d_yhat.dims(), d_hconcat.dims(), "ogate_bwd — d_yhat shape");
     let f = gpu.kernels.get("ogate_bwd");
     let mut lb = gpu.stream.launch_builder(&f);
     lb.arg(&d_hconcat.buf);
     push_slab_ref!(lb, *xh);
-    lb.arg(&yhat.buf)
-        .arg(&mut dxh.buf)
-        .arg(&mut d_yhat.buf)
+    lb.arg(&yhat.buf);
+    push_slab!(lb, *dxh);
+    lb.arg(&mut d_yhat.buf)
         .arg(&d_i)
         .arg(&stride_i)
         .arg(&off_i);
@@ -4252,6 +4328,14 @@ pub fn headnorm_ogate_fwd(
     unsafe { lb.launch(headnorm_cfg(total)) }.expect("headnorm_ogate_fwd");
 }
 
+/// Where [`headnorm_ogate_bwd`] writes the mLSTM's dqn (`[BH, T]`), computed from
+/// the `d_ytil` it makes, so [`mlstm_fused_bw`] need not reduce it again.
+pub struct DqnOut<'a> {
+    pub fused: &'a MlstmFused,
+    pub dqnv: &'a mut GTensor<f32>,
+    pub t: usize,
+}
+
 /// Backward of [`headnorm_ogate_fwd`] from the saved `inv_rms`: `do_pre` into the o
 /// columns of `dxh`, `d_ytil`, and `dγ` accumulated into `dgamma`. `dg_prod` is
 /// `[rows, d]` scratch.
@@ -4266,17 +4350,30 @@ pub fn headnorm_ogate_bwd(
     dgamma: &mut GTensor<f32>,
     o_off: usize,
     heads: usize,
-    dxh: &mut GTensor<f32>,
+    dxh: &mut SlabBuf,
     d_ytil: &mut GTensor<f32>,
     dg_prod: &mut GTensor<f32>,
+    dqn: Option<DqnOut<'_>>,
     cache: &super::temp::TempCache,
 ) {
     let (rows, d) = (d_hconcat.rows(), d_hconcat.cols());
     let dhv = d / heads;
+    let (dqn_p, t_i) = match &dqn {
+        Some(q) => {
+            assert_eq!(q.dqnv.len(), rows * heads, "headnorm_ogate_bwd: dqnv size");
+            assert_eq!(rows % q.t, 0, "headnorm_ogate_bwd: rows not a multiple of T");
+            let f = q.fused;
+            (
+                [dev_addr(gpu, &f.psiv), dev_addr(gpu, &f.qnv), dev_addr(gpu, &f.msv), dev_addr(gpu, &*q.dqnv)],
+                q.t as i32,
+            )
+        }
+        None => ([0u64; 4], 0),
+    };
     assert!(dhv <= HEADNORM_MAX_DHV, "headnorm_ogate_bwd: head width {dhv}");
     assert_eq!(gamma.len(), d, "headnorm_ogate_bwd: gamma width");
     assert_eq!(ytil.dims(), [rows, d], "headnorm_ogate_bwd: ytil shape");
-    assert_eq!(xh.dims()[1], dxh.cols(), "headnorm_ogate_bwd: dxh width");
+    assert_eq!(xh.dims(), dxh.dims(), "headnorm_ogate_bwd: dxh shape");
     assert_eq!((d_ytil.rows(), d_ytil.cols()), (rows, d), "headnorm_ogate_bwd: d_ytil");
     assert_eq!((dg_prod.rows(), dg_prod.cols()), (rows, d), "headnorm_ogate_bwd: dg_prod");
     let total = rows * heads;
@@ -4287,17 +4384,22 @@ pub fn headnorm_ogate_bwd(
     lb.arg(&d_hconcat.buf);
     push_slab_ref!(lb, *xh);
     push_slab_ref!(lb, *ytil);
-    lb.arg(&inv_rms.buf)
-        .arg(&gamma.buf)
-        .arg(&mut dxh.buf)
-        .arg(&mut d_ytil.buf)
+    lb.arg(&inv_rms.buf).arg(&gamma.buf);
+    push_slab!(lb, *dxh);
+    lb.arg(&mut d_ytil.buf)
         .arg(&mut dg_prod.buf)
         .arg(&heads_i)
         .arg(&dhv_i)
         .arg(&stride_i)
         .arg(&off_i)
-        .arg(&total_i);
+        .arg(&total_i)
+        .arg(&dqn_p[0])
+        .arg(&dqn_p[1])
+        .arg(&dqn_p[2])
+        .arg(&dqn_p[3])
+        .arg(&t_i);
     unsafe { lb.launch(headnorm_cfg(total)) }.expect("headnorm_ogate_bwd");
+    drop(dqn);
     col_sum_into(gpu, dgamma, WideOrSlab::F32(dg_prod), None, Some(gamma), cache, None);
 }
 
@@ -4362,11 +4464,16 @@ fn fw_parallel_warps(l: usize, dhv: usize) -> usize {
     (lp / 16) * (lp / 8).max(vt / 8)
 }
 
-/// Warps one BACKWARD parallel block wants.
+/// Warps one BACKWARD parallel block wants: a thread per element of an `[L, slice]`
+/// tile, except for a single 16-row tile (a char-level word), whose blocks are so
+/// small that more of them per SM beats more threads in each.
 fn bw_parallel_warps(l: usize, dqk: usize, dhv: usize) -> usize {
     let lp = mma_pad(l, 16);
     let kt = mma_pad(MLSTM_KT.min(mma_pad(dqk, 16)), 16);
     let vt = mma_pad(MLSTM_VT.min(mma_pad(dhv, 16)), 16);
+    if lp == 16 {
+        return 4;
+    }
     (lp * kt.max(vt)).div_ceil(32)
 }
 
@@ -4428,6 +4535,9 @@ pub struct MlstmFused {
     /// `[BH, dhv, dqk]`: slot 0 of `cst`, the state entering the call, kept in place of
     /// `cstb` by a cache whose backward rebuilds the chunk states.
     c0: Option<GTensor<f32>>,
+    /// One chunk and no state carried in or out, so every chunk state is zero or
+    /// unread: no `cst`, `cstb`, `nst` or `c0`, and no scan in either direction.
+    stateless: bool,
     /// The allocation the views above live in, when this cache owns one — see
     /// [`alloc`](Self::alloc). `None` for a cache carved from a block's frame.
     _own: Option<super::GBuf<u8>>,
@@ -4438,27 +4548,42 @@ impl MlstmFused {
     /// the layout [`mlstm_fused_fw_into`] writes and [`mlstm_fused_bw`] reads.
     /// With `keep_states` the frame holds the bf16 chunk states, otherwise only `c0`
     /// and the backward rebuilds them; either way the caller binds `cst` to scratch
-    /// around each forward (and rebuild).
-    pub fn carve(gpu: &Gpu, f: &mut super::Frame, st: MlstmShape, l: usize, keep_states: bool) -> Self {
+    /// around each forward (and rebuild). With `uncarried`, a call that fits one
+    /// chunk is [stateless](Self::stateless) and keeps neither.
+    pub fn carve(
+        gpu: &Gpu,
+        f: &mut super::Frame,
+        st: MlstmShape,
+        l: usize,
+        keep_states: bool,
+        uncarried: bool,
+    ) -> Self {
         let (bh, t, dqk, dhv) = (st.bh(), st.t, st.dqk, st.dhv);
         let l = l.min(t);
         let nc = t.div_ceil(l);
+        let stateless = uncarried && nc == 1;
         MlstmFused {
             l,
             nc,
             ytil: f.slab(gpu, &[st.batch * t, st.heads * dhv], gpu.kernels.slab_bf16),
             cst: None,
-            cstb: keep_states.then(|| f.bf16(gpu, &[bh, nc + 1, dhv, dqk])),
-            nst: f.f32(gpu, &[bh, nc + 1, dqk]),
+            cstb: (keep_states && !stateless).then(|| f.bf16(gpu, &[bh, nc + 1, dhv, dqk])),
+            nst: if stateless { f.f32(gpu, &[1]) } else { f.f32(gpu, &[bh, nc + 1, dqk]) },
             mst: f.f32(gpu, &[bh, nc + 1]),
             fcb: f.f32(gpu, &[bh, nc, l]),
             gvec: f.f32(gpu, &[bh, nc]),
             msv: f.f32(gpu, &[bh, t]),
             psiv: f.f32(gpu, &[bh, t]),
             qnv: f.f32(gpu, &[bh, t]),
-            c0: (!keep_states).then(|| f.f32(gpu, &[bh, dhv, dqk])),
+            c0: (!keep_states && !stateless).then(|| f.f32(gpu, &[bh, dhv, dqk])),
+            stateless,
             _own: None,
         }
+    }
+
+    /// See [`stateless`](Self#structfield.stateless).
+    pub fn stateless(&self) -> bool {
+        self.stateless
     }
 
     /// [`carve`](Self::carve) into an allocation of its own, for a caller with no frame.
@@ -4468,12 +4593,12 @@ impl MlstmFused {
             f.f32(gpu, &[d[0], d[1], d[2], d[3]])
         };
         let mut m = super::Frame::measure();
-        let probe = Self::carve(gpu, &mut m, st, l, true);
+        let probe = Self::carve(gpu, &mut m, st, l, true, false);
         states(&mut m, &probe);
         // SAFETY: the forward writes every region before the backward reads it.
         let own = unsafe { super::GBuf::alloc(gpu, m.bytes().max(1)) };
         let mut f = super::Frame::over(gpu, &own);
-        let mut out = Self::carve(gpu, &mut f, st, l, true);
+        let mut out = Self::carve(gpu, &mut f, st, l, true, false);
         out.cst = Some(states(&mut f, &out));
         out._own = Some(own);
         out
@@ -4820,7 +4945,8 @@ fn seed_state_slot0(
 }
 
 /// `mlstm_fw_gates` → `mlstm_fw_dC_scan`: every chunk state, from
-/// whatever slot 0 holds when `carry` is set and from zero otherwise.
+/// whatever slot 0 holds when `carry` is set and from zero otherwise. Without
+/// `states` (`cst`, `nst`, `cstb`) only the gate pass runs: a stateless call.
 #[allow(clippy::too_many_arguments)]
 fn fw_states(
     gpu: &Gpu,
@@ -4829,8 +4955,8 @@ fn fw_states(
     st: MlstmShape,
     l: usize,
     nc: usize,
-    [cst, nst, mst, fcb, gvec]: [&mut GTensor<f32>; 5],
-    cstb: &mut GTensor<u16>,
+    [mst, fcb, gvec]: [&mut GTensor<f32>; 3],
+    states: Option<(&mut GTensor<f32>, &mut GTensor<f32>, &mut GTensor<u16>)>,
     avec: &mut GTensor<f32>,
     carry: bool,
 ) {
@@ -4861,6 +4987,9 @@ fn fw_states(
     }
     .expect("mlstm_fw_gates");
 
+    let Some((cst, nst, cstb)) = states else {
+        return;
+    };
     // Every chunk's contribution and the recurrence over them, in one pass.
     let (f, cfg) = dc_scan_kernel(gpu, "mlstm_fw_dC_scan", st, l);
     let mut lb = gpu.stream.launch_builder(&f);
@@ -4900,7 +5029,7 @@ pub fn mlstm_fused_rebuild_states(
     let cstb = cstb.as_mut().expect("fused mLSTM: chunk states not bound");
     let c0 = c0.as_ref().expect("rebuild_states on a cache that keeps its states");
     seed_state_slot0(gpu, c0, cst, bh, nc + 1, dhv * dqk);
-    fw_states(gpu, xh, gates, st, l, nc, [cst, nst, mst, fcb, gvec], cstb, avec, true);
+    fw_states(gpu, xh, gates, st, l, nc, [mst, fcb, gvec], Some((cst, nst, cstb)), avec, true);
 }
 
 /// The logical shape of one fused mLSTM call.
@@ -4968,26 +5097,35 @@ pub fn mlstm_fused_fw_into(
         psiv,
         qnv,
         c0,
+        stateless,
         ..
     } = out;
-    let cst = cst.as_mut().expect("fused mLSTM: chunk states not bound");
-    if let Some(st) = carry_in {
-        state_slot_copy_n(
-            gpu,
-            &mut [(&st.c, &mut *cst, dhv * dqk), (&st.n, &mut *nst, dqk), (&st.m, &mut *mst, 1)],
-            bh,
-            nc + 1,
-            0,
-            false,
-        );
-    }
-    let cstb = cstb.as_mut().expect("fused mLSTM: chunk states not bound");
     let carry_i = carry_in.is_some() as i32;
-    fw_states(gpu, xh, gates, st, l, nc, [cst, nst, mst, fcb, gvec], cstb, avec, carry_in.is_some());
-    if let Some(c0) = c0 {
-        state_slot_copy(gpu, cst, c0, bh, nc + 1, 0, dhv * dqk, true);
-    }
-    let cstb = &*cstb;
+    // Null for a stateless call, whose only chunk starts from zero and so never reads them.
+    let (cstb_p, nst_p) = if *stateless {
+        assert!(carry_in.is_none(), "fused mLSTM: carry into a stateless cache");
+        fw_states(gpu, xh, gates, st, l, nc, [mst, fcb, gvec], None, avec, false);
+        (0u64, 0u64)
+    } else {
+        let cst = cst.as_mut().expect("fused mLSTM: chunk states not bound");
+        if let Some(st) = carry_in {
+            state_slot_copy_n(
+                gpu,
+                &mut [(&st.c, &mut *cst, dhv * dqk), (&st.n, &mut *nst, dqk), (&st.m, &mut *mst, 1)],
+                bh,
+                nc + 1,
+                0,
+                false,
+            );
+        }
+        let cstb = cstb.as_mut().expect("fused mLSTM: chunk states not bound");
+        let states = Some((&mut *cst, &mut *nst, &mut *cstb));
+        fw_states(gpu, xh, gates, st, l, nc, [mst, fcb, gvec], states, avec, carry_in.is_some());
+        if let Some(c0) = c0 {
+            state_slot_copy(gpu, cst, c0, bh, nc + 1, 0, dhv * dqk, true);
+        }
+        (dev_addr(gpu, cstb), dev_addr(gpu, nst))
+    };
 
     let par_threads = parallel_threads(fw_parallel_warps(l, dhv));
     let (f, smem) = fused_kernel_spec(
@@ -5008,8 +5146,8 @@ pub fn mlstm_fused_fw_into(
     push_slab_ref!(lb, *xh);
     lb.arg(&gates.buf)
         .arg(&fcb.buf)
-        .arg(&cstb.buf)
-        .arg(&nst.buf)
+        .arg(&cstb_p)
+        .arg(&nst_p)
         .arg(&mst.buf);
     push_slab!(lb, *ytil);
     lb.arg(&mut msv.buf)
@@ -5027,41 +5165,51 @@ pub fn mlstm_fused_fw_into(
 }
 
 /// Chunkwise backward: `mlstm_bw_dqn` → `mlstm_bw_dC_scan` → `mlstm_bw_parallel` — the mirror of [`mlstm_fused_fw`], launch for launch.
+/// Returns the BPTT state leaving the first chunk, or `None` for a
+/// [stateless](MlstmFused::stateless) cache, which has no scan and no such state.
 #[allow(clippy::too_many_arguments)]
 pub fn mlstm_fused_bw(
     gpu: &Gpu,
     sv: &MlstmFused,
     xh: &SlabBuf,
     gates: &GTensor<f32>,
-    dxh: &mut GTensor<f32>,
+    dxh: &mut SlabBuf,
     d_ytil: &GTensor<f32>, // [BH, T, dhv]
     carry_in: Option<MlstmDState>,
     // Buffers for the outgoing state when `carry_in` brings none.
     spare: Option<MlstmDState>,
     // `[N, 2·heads]`, written in full by `mlstm_bw_parallel`.
     dgates: &mut GTensor<f32>,
+    // dqn as `headnorm_ogate_bwd` wrote it; `None` computes it here.
+    dqn_done: Option<&GTensor<f32>>,
     cache: &super::temp::TempCache,
     st: MlstmShape,
-) -> MlstmDState {
+) -> Option<MlstmDState> {
     let (bh, t, dqk, dhv) = (st.batch * st.heads, st.t, st.dqk, st.dhv);
     let (l, nc) = (sv.l, sv.nc);
     let h_i = st.heads as i32;
     let (t_i, l_i, nc_i, dqk_i, dhv_i) = (t as i32, l as i32, nc as i32, dqk as i32, dhv as i32);
+    let stateless = sv.stateless;
+    assert!(!stateless || carry_in.is_none(), "fused mLSTM: BPTT carry into a stateless cache");
 
     // dcst, its bf16 copy and dnst share one chunk slot.
     let dstates = [bh, nc + 1, dhv, dqk];
     let n_dstates: usize = dstates.iter().product();
     let dn_at = super::temp::with_bf16_mirror(n_dstates).next_multiple_of(4);
-    let dtmp = cache.get_chunk::<f32>(gpu, &[dn_at + bh * (nc + 1) * dqk]);
-    let mut dcst = GTensor::view(gpu, &dtmp.buf, 0, &dstates);
-    let at = dev_addr(gpu, &dtmp) + super::temp::bf16_mirror_at(n_dstates) as u64 * 4;
-    let mut dcstb = GTensor::<u16>::view_at(gpu, at, &dstates);
-    let mut dnst = GTensor::view(gpu, &dtmp.buf, dn_at, &[bh, nc + 1, dqk]);
+    let dtmp = (!stateless).then(|| cache.get_chunk::<f32>(gpu, &[dn_at + bh * (nc + 1) * dqk]));
+    let mut dbufs = dtmp.as_ref().map(|dtmp| {
+        let at = dev_addr(gpu, dtmp) + super::temp::bf16_mirror_at(n_dstates) as u64 * 4;
+        (
+            GTensor::view(gpu, &dtmp.buf, 0, &dstates),
+            GTensor::<u16>::view_at(gpu, at, &dstates),
+            GTensor::view(gpu, &dtmp.buf, dn_at, &[bh, nc + 1, dqk]),
+        )
+    });
     let carry_i = carry_in.is_some() as i32;
-    if let Some(dst) = &carry_in {
+    if let (Some(dst), Some((dcst, _, dnst))) = (&carry_in, &mut dbufs) {
         state_slot_copy_n(
             gpu,
-            &mut [(&dst.dc, &mut dcst, dhv * dqk), (&dst.dn, &mut dnst, dqk)],
+            &mut [(&dst.dc, dcst, dhv * dqk), (&dst.dn, dnst, dqk)],
             bh,
             nc + 1,
             nc,
@@ -5069,8 +5217,8 @@ pub fn mlstm_fused_bw(
         );
     }
 
-    let mut dqnv = cache.get_small::<f32>(gpu, &[bh, t]);
-    {
+    let mut dqnv_tmp = dqn_done.is_none().then(|| cache.get_small::<f32>(gpu, &[bh, t]));
+    if let Some(dqnv) = dqnv_tmp.as_deref_mut() {
         let n = bh * t;
         let (n_i, dhv_only) = (n as i32, dhv as i32);
         let f = gpu.kernels.get("mlstm_bw_dqn");
@@ -5090,29 +5238,47 @@ pub fn mlstm_fused_bw(
         unsafe { lb.launch(fused_cfg((n.div_ceil(warps) as u32, 1, 1), SCAN_THREADS, 0)) }
             .expect("mlstm_bw_dqn");
     }
+    let dqnv: &GTensor<f32> = match (dqn_done, dqnv_tmp.as_deref()) {
+        (Some(d), _) => d,
+        (None, Some(d)) => d,
+        (None, None) => unreachable!("dqnv_tmp exists exactly when dqn_done is None"),
+    };
+    assert_eq!(dqnv.len(), bh * t, "mlstm_fused_bw: dqnv size");
 
     // Every chunk's contribution to the BPTT state and the recurrence over them.
-    let (f, cfg) = dc_scan_kernel(gpu, "mlstm_bw_dC_scan", st, l);
-    let mut lb = gpu.stream.launch_builder(&f);
-    push_slab_ref!(lb, *xh);
-    lb.arg(&d_ytil.buf)
-        .arg(&sv.psiv.buf)
-        .arg(&dqnv.buf)
-        .arg(&sv.fcb.buf)
-        .arg(&sv.mst.buf)
-        .arg(&sv.msv.buf)
-        .arg(&sv.gvec.buf)
-        .arg(&mut dcst.buf)
-        .arg(&mut dnst.buf)
-        .arg(&mut dcstb.buf)
-        .arg(&t_i)
-        .arg(&l_i)
-        .arg(&nc_i)
-        .arg(&dqk_i)
-        .arg(&dhv_i)
-        .arg(&carry_i)
-        .arg(&h_i);
-    unsafe { lb.launch(cfg) }.expect("mlstm_bw_dC_scan");
+    if let Some((dcst, dcstb, dnst)) = &mut dbufs {
+        let (f, cfg) = dc_scan_kernel(gpu, "mlstm_bw_dC_scan", st, l);
+        let mut lb = gpu.stream.launch_builder(&f);
+        push_slab_ref!(lb, *xh);
+        lb.arg(&d_ytil.buf)
+            .arg(&sv.psiv.buf)
+            .arg(&dqnv.buf)
+            .arg(&sv.fcb.buf)
+            .arg(&sv.mst.buf)
+            .arg(&sv.msv.buf)
+            .arg(&sv.gvec.buf)
+            .arg(&mut dcst.buf)
+            .arg(&mut dnst.buf)
+            .arg(&mut dcstb.buf)
+            .arg(&t_i)
+            .arg(&l_i)
+            .arg(&nc_i)
+            .arg(&dqk_i)
+            .arg(&dhv_i)
+            .arg(&carry_i)
+            .arg(&h_i);
+        unsafe { lb.launch(cfg) }.expect("mlstm_bw_dC_scan");
+    }
+    // Null for a stateless call: its one chunk enters and leaves with a zero state.
+    let [cstb_p, nst_p, dcstb_p, dnst_p] = match &dbufs {
+        Some((_, dcstb, dnst)) => [
+            dev_addr(gpu, sv.cstb()),
+            dev_addr(gpu, &sv.nst),
+            dev_addr(gpu, dcstb),
+            dev_addr(gpu, dnst),
+        ],
+        None => [0u64; 4],
+    };
 
     let n = st.batch * t;
     debug_assert_eq!(
@@ -5145,17 +5311,17 @@ pub fn mlstm_fused_bw(
     push_slab_ref!(lb, *xh);
     lb.arg(&gates.buf)
         .arg(&sv.fcb.buf)
-        .arg(&sv.cstb().buf)
-        .arg(&sv.nst.buf)
+        .arg(&cstb_p)
+        .arg(&nst_p)
         .arg(&sv.mst.buf)
-        .arg(&dcstb.buf)
-        .arg(&dnst.buf)
+        .arg(&dcstb_p)
+        .arg(&dnst_p)
         .arg(&d_ytil.buf)
         .arg(&sv.psiv.buf)
         .arg(&dqnv.buf)
-        .arg(&sv.msv.buf)
-        .arg(&mut dxh.buf)
-        .arg(&mut dgates.buf)
+        .arg(&sv.msv.buf);
+    push_slab!(lb, *dxh);
+    lb.arg(&mut dgates.buf)
         .arg(&t_i)
         .arg(&l_i)
         .arg(&nc_i)
@@ -5166,6 +5332,7 @@ pub fn mlstm_fused_bw(
     unsafe { lb.launch(fused_cfg((nc as u32, bh as u32, 1), par_threads, smem)) }
         .expect("mlstm_bw_parallel");
 
+    let (dcst, _, dnst) = dbufs?;
     let (prev_dc, prev_dn) = match carry_in.or(spare) {
         Some(d) => (Some(d.dc), Some(d.dn)),
         None => (None, None),
@@ -5187,7 +5354,8 @@ pub fn mlstm_fused_bw(
         0,
         true,
     );
-    MlstmDState { dc, dn }
+    drop(dtmp);
+    Some(MlstmDState { dc, dn })
 }
 
 #[cfg(test)]

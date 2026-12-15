@@ -409,7 +409,7 @@ extern "C" __global__ void mlstm_chunk_ab_bwd_block(const float* db, const float
 // mLSTM parallel-form backward
 // o-gate backward: hconcat = σ(o_pre) ⊙ yhat.
 extern "C" __global__ void ogate_bwd(const float* d_hconcat, const slab_t* o, const float* yhat,
-                                     float* do_pre, float* d_yhat,
+                                     slab_t* do_pre, float* d_yhat,
                                      int d, int stride, int off) {
     // Four columns per thread.
     int c = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
@@ -417,23 +417,24 @@ extern "C" __global__ void ogate_bwd(const float* d_hconcat, const slab_t* o, co
     long long i = (long long)blockIdx.y * d + c;
     long long oi_idx = (long long)blockIdx.y * stride + off + c;
     if (c + 4 <= d && (d & 3) == 0 && (stride & 3) == 0 && (off & 3) == 0 && slab4_ok(o)
+        && slab4_ok(do_pre)
         && (((unsigned long long)d_hconcat | (unsigned long long)yhat
-             | (unsigned long long)do_pre | (unsigned long long)d_yhat) & 15ull) == 0) {
+             | (unsigned long long)d_yhat) & 15ull) == 0) {
         float4 dch = *reinterpret_cast<const float4*>(d_hconcat + i);
         float4 y = *reinterpret_cast<const float4*>(yhat + i);
         float4 g = slab_ld4w(o, oi_idx);
         float4 s = make_float4(stable_sigmoid(g.x), stable_sigmoid(g.y),
                                stable_sigmoid(g.z), stable_sigmoid(g.w));
-        *reinterpret_cast<float4*>(do_pre + oi_idx) = make_float4(
+        slab_st4w(do_pre, oi_idx, make_float4(
             dch.x * y.x * s.x * (1.0f - s.x), dch.y * y.y * s.y * (1.0f - s.y),
-            dch.z * y.z * s.z * (1.0f - s.z), dch.w * y.w * s.w * (1.0f - s.w));
+            dch.z * y.z * s.z * (1.0f - s.z), dch.w * y.w * s.w * (1.0f - s.w)));
         *reinterpret_cast<float4*>(d_yhat + i) =
             make_float4(dch.x * s.x, dch.y * s.y, dch.z * s.z, dch.w * s.w);
         return;
     }
     for (int k = 0; k < 4 && c + k < d; ++k) {
         float dc = d_hconcat[i + k], s = stable_sigmoid(slab_ld(o, oi_idx + k));
-        do_pre[oi_idx + k] = dc * yhat[i + k] * s * (1.0f - s);
+        slab_st(do_pre, oi_idx + k, dc * yhat[i + k] * s * (1.0f - s));
         d_yhat[i + k] = dc * s;
     }
 }
@@ -484,15 +485,30 @@ extern "C" __global__ void headnorm_ogate_fwd(const slab_t* ytil, const float* g
     }
 }
 
+// The mLSTM's dqn for the (b, t, h) whose `[B, T, H]` row-head index is `w`, from
+// `red = Σ_v d_ytil·ytil` over its head. The scalars are `[BH, T]`.
+__device__ __forceinline__ void mlstm_dqn_store(float red, int w, int T, int H,
+                                                const float* psiv, const float* qnv,
+                                                const float* msv, float* dqnv) {
+    const int h = w % H, bt = w / H, t = bt % T;
+    const long gt = (long)((bt / T) * H + h) * T + t;
+    const float qn = qnv[gt];
+    const float dpsi = -red / psiv[gt];
+    dqnv[gt] = (fabsf(qn) > expf(-msv[gt])) ? ((qn > 0.0f ? 1.0f : -1.0f) * dpsi) : 0.0f;
+}
+
 // Backward of `headnorm_ogate_fwd`, rebuilding `yhat` from `ytil` and the saved
 // `inv_rms`: `do_pre` (the o columns of `dxh`), `d_ytil`, and `dg_prod = d_yhat ⊙ yhat`,
-// whose column sums over γ are `dγ`.
+// whose column sums over γ are `dγ`. With `dqnv` it also writes the mLSTM's dqn
+// (`mlstm_bw_dqn`) from the `d_ytil` it just made.
 extern "C" __global__ void headnorm_ogate_bwd(const float* d_hconcat, const slab_t* o,
                                               const slab_t* ytil, const float* inv_rms,
-                                              const float* gamma, float* do_pre,
+                                              const float* gamma, slab_t* do_pre,
                                               float* d_ytil, float* dg_prod, int heads,
                                               int dhv, int stride, int off,
-                                              int total_groups) {
+                                              int total_groups, const float* psiv,
+                                              const float* qnv, const float* msv,
+                                              float* dqnv, int T) {
     int gi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (gi >= total_groups) return;
@@ -513,7 +529,7 @@ extern "C" __global__ void headnorm_ogate_bwd(const float* d_hconcat, const slab
             y[k] = gamma[g_off + i] * slab_ld(ytil, base + i) * inv;
             float sg = stable_sigmoid(slab_ld(o, obase + i));
             float dc = d_hconcat[base + i];
-            do_pre[obase + i] = dc * y[k] * sg * (1.0f - sg);
+            slab_st(do_pre, obase + i, dc * y[k] * sg * (1.0f - sg));
             dy[k] = dc * sg;
             dg_prod[base + i] = dy[k] * y[k];
         }
@@ -521,12 +537,19 @@ extern "C" __global__ void headnorm_ogate_bwd(const float* d_hconcat, const slab
     }
     float s_over_g = hn_warp_sum(s) / (float)dhv;
 
+    float red = 0.0f;
     #pragma unroll
     for (int k = 0; k < HN_K; ++k) {
         int i = lane + 32 * k;
         if (i >= dhv) break;
         float g = gamma[g_off + i];
-        d_ytil[base + i] = inv * (g * dy[k] - (y[k] / g) * s_over_g);
+        float dyt = inv * (g * dy[k] - (y[k] / g) * s_over_g);
+        d_ytil[base + i] = dyt;
+        red += dyt * slab_ld(ytil, base + i);
+    }
+    if (dqnv) {
+        red = hn_warp_sum(red);
+        if (lane == 0) mlstm_dqn_store(red, gi, T, heads, psiv, qnv, msv, dqnv);
     }
 }
 
@@ -641,7 +664,7 @@ __device__ __forceinline__ float slab_round(float v) {
 // projections' bias gradients) into `db_gate` and `db_value`. Four columns per thread;
 // each column sums the stored narrow values over the same rows, band split and tree as
 // `col_sum_part`, so both sums match it bit for bit. `part` is `[2 * gridDim.y, n]`.
-extern "C" __global__ void swiglu_backward_colsum(const float* d_mixed, const slab_t* value,
+extern "C" __global__ void swiglu_backward_colsum(const slab_t* d_mixed, const slab_t* value,
                                                   const slab_t* gate_pre, slab_t* d_gate,
                                                   slab_t* d_value, float* db_gate,
                                                   float* db_value, float* part,
@@ -655,13 +678,13 @@ extern "C" __global__ void swiglu_backward_colsum(const float* d_mixed, const sl
     const int r0 = blockIdx.y * band;
     const int r1 = min(r0 + band, rows);
     const bool vec = (n & 3) == 0 && slab4_ok(value) && slab4_ok(gate_pre) && slab4_ok(d_gate)
-                     && slab4_ok(d_value) && ((unsigned long long)d_mixed & 15ull) == 0;
+                     && slab4_ok(d_value) && slab4_ok(d_mixed);
     float sg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (o0 < n) {
         for (int r = r0 + threadIdx.y; r < r1; r += blockDim.y) {
             long i = (long)r * n + o0;
             if (vec) {
-                float4 dm = *reinterpret_cast<const float4*>(d_mixed + i);
+                float4 dm = slab_ld4w(d_mixed, i);
                 float4 g = slab_ld4w(gate_pre, i), v = slab_ld4w(value, i);
                 float4 dg, dv;
                 swiglu_grad(dm.x, g.x, v.x, &dg.x, &dv.x);
@@ -677,7 +700,7 @@ extern "C" __global__ void swiglu_backward_colsum(const float* d_mixed, const sl
             } else {
                 for (int k = 0; k < 4 && o0 + k < n; ++k) {
                     float dg, dv;
-                    swiglu_grad(d_mixed[i + k], slab_ld(gate_pre, i + k), slab_ld(value, i + k),
+                    swiglu_grad(slab_ld(d_mixed, i + k), slab_ld(gate_pre, i + k), slab_ld(value, i + k),
                                 &dg, &dv);
                     slab_st(d_gate, i + k, dg);
                     slab_st(d_value, i + k, dv);

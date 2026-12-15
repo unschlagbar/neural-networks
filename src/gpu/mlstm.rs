@@ -249,6 +249,7 @@ impl MLstm {
                 self.shape(b, t),
                 self.fused_chunk(gpu, t),
                 !self.recompute,
+                !self.carry,
             ),
             yhat: (!self.recompute).then(|| f.f32(gpu, &[rows, self.d])),
             headnorm: self.headnorm.carve(gpu, f, rows),
@@ -312,8 +313,11 @@ impl MLstm {
         // The frame keeps the forced logits, so backward's recompute sees the same gates.
         self.force_forget(gpu, &mut sv.gates, batch);
 
-        let cst_tmp = cache.temps.get_chunk::<f32>(gpu, &[sv.fused.states_len()]);
-        sv.fused.bind_states(gpu, &cst_tmp);
+        let cst_tmp = (!sv.fused.stateless()).then(|| {
+            let tmp = cache.temps.get_chunk::<f32>(gpu, &[sv.fused.states_len()]);
+            sv.fused.bind_states(gpu, &tmp);
+            tmp
+        });
         let mut avec = cache
             .temps
             .get_small::<f32>(gpu, &[shape.bh(), sv.fused.nc, sv.fused.l]);
@@ -636,10 +640,15 @@ impl MLstm {
         self.lin_out
             .backward_slab_x(gpu, &hconcat.x, &dy_flat, &mut d_hconcat, 0.0, cache);
         drop(hconcat);
-        let mut dxh = cache
-            .temps
-            .get::<f32>(gpu, &[n, self.lin_qkvo.output_size()]);
+        let mut dxh = ops::SlabAt::temp(
+            gpu,
+            &cache.temps,
+            &[n, self.lin_qkvo.output_size()],
+            gpu.kernels.slab_bf16,
+        );
         let mut d_ytil = cache.temps.get::<f32>(gpu, &[n, d]);
+        // The fused head-norm backward also writes dqn for `mlstm_fused_bw`.
+        let mut dqnv = fused.then(|| cache.temps.get_small::<f32>(gpu, &[b * h, t]));
         if fused {
             let mut dg_prod = cache.temps.get::<f32>(gpu, &[n, d]);
             let o_off = self.o_off();
@@ -653,9 +662,10 @@ impl MLstm {
                 &mut self.headnorm.dgamma,
                 o_off,
                 self.heads,
-                &mut dxh,
+                &mut dxh.x,
                 &mut d_ytil,
                 &mut dg_prod,
+                dqnv.as_deref_mut().map(|dqnv| ops::DqnOut { fused: &sv.fused, dqnv, t }),
                 &cache.temps,
             );
             drop(d_hconcat);
@@ -667,7 +677,7 @@ impl MLstm {
                 &d_hconcat,
                 xh,
                 yhat,
-                &mut dxh,
+                &mut dxh.x,
                 &mut d_yhat,
                 self.o_off(),
             );
@@ -689,20 +699,22 @@ impl MLstm {
             tmp
         });
         let mut dgates = cache.temps.get_small::<f32>(gpu, &[n, 2 * h]);
+        let stateless = sv.fused.stateless();
         let dstate = ops::mlstm_fused_bw(
             gpu,
             &sv.fused,
             xh,
             &sv.gates,
-            &mut dxh,
+            &mut dxh.x,
             &d_ytil,
             if self.carry {
                 self.carry_dstate.take()
             } else {
                 None
             },
-            self.dstate_spare.take(),
+            if stateless { None } else { self.dstate_spare.take() },
             &mut dgates,
+            dqnv.as_deref(),
             &cache.temps,
             ops::MlstmShape {
                 batch: b,
@@ -712,21 +724,23 @@ impl MLstm {
                 dhv,
             },
         );
-        drop(d_ytil);
+        drop((d_ytil, dqnv));
         sv.fused.unbind_states();
         drop(cst_tmp);
         if self.carry {
-            self.carry_dstate = Some(dstate);
-        } else {
-            self.dstate_spare = Some(dstate);
+            self.carry_dstate = dstate;
+        } else if dstate.is_some() {
+            self.dstate_spare = dstate;
         }
         self.fill_reset_rows(gpu, &mut dgates, b, 0.0);
 
         drop(xh_tmp);
         let mut acc = GTensor::view(gpu, &dx.buf, 0, &[n, inp]);
         let xf = xv.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
+        let dy = dxh.x.at_width(gpu, self.lin_qkvo.is_bf16(), &cache.temps);
         self.lin_qkvo
-            .backward_slab_x(gpu, &xf.x, &dxh, &mut acc, 0.0, cache);
+            .backward_slab_xy(gpu, &xf.x, &dy.x, &mut acc, 0.0, cache);
+        drop(dy);
         self.lin_gates
             .backward_slab_x(gpu, &xf.x, &dgates, &mut acc, 1.0, cache);
         drop((acc, xf, dxh, dgates));

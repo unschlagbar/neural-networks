@@ -8,7 +8,7 @@ use cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr, ValidAsZeroBits};
 use super::{GTensor, Gpu};
 
 /// How many slots the cache holds.
-pub const SLOTS: usize = 8;
+pub const SLOTS: usize = 10;
 
 /// How many **small** slots the cache holds.
 pub const SMALL_SLOTS: usize = 4;

@@ -40,6 +40,13 @@ thread_local! {
     static DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// With `NN_NO_GRAPHS` set every pass runs eagerly. A graphed run must match it bit
+/// for bit; a difference means a replay read a stale address or argument.
+pub fn disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("NN_NO_GRAPHS").is_some())
+}
+
 /// Count a device free: every stored graph may address the freed memory.
 pub fn freed() {
     FREES.fetch_add(1, Ordering::Relaxed);
@@ -119,6 +126,10 @@ impl Graphs {
     /// The plan for a pass whose launches are fixed by `parts`. A key's first pass
     /// runs eagerly: it may still create the buffers later passes reuse.
     pub fn plan(&mut self, parts: &[u64]) -> Plan {
+        if disabled() {
+            self.stats.eager += 1;
+            return Plan::Eager;
+        }
         if frees() != self.epoch {
             if !self.slots.is_empty() {
                 self.stats.dropped += 1;

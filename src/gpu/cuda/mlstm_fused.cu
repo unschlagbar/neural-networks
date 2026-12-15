@@ -141,8 +141,9 @@ extern "C" __global__ void mlstm_fw_gates(
 }
 
 // dψ, for every timestep, once. Both backward kernels need it and the reduction it
-// costs is over the whole `dhv` row, so it is a launch of its own rather than the
-// same sum computed twice.
+// costs is over the whole `dhv` row, so it is computed once rather than in each.
+// `headnorm_ogate_bwd` writes it in passing when it makes `d_ytil`; this is the
+// launch for the unfused head norm.
 extern "C" __global__ void mlstm_bw_dqn(
     const float* dytil, const slab_t* ytil, const float* psiv,
     const float* qnv, const float* msv, float* dqnv,
@@ -155,14 +156,7 @@ extern "C" __global__ void mlstm_bw_dqn(
     float red = 0.0f;
     for (int v = lane; v < dhv; v += 32) red += dytil[gy + v] * slab_ld(ytil, gy + v);
     red = warp_sum(red);
-    if (lane == 0) {
-        // The scalars are `[BH, T]`, so the (b, t, h) this warp owns has to be rebuilt.
-        const int h = w % H, bt = w / H, t = bt % T;
-        const long gt = (long)((bt / T) * H + h) * T + t;
-        const float qn = qnv[gt];
-        const float dpsi = -red / psiv[gt];
-        dqnv[gt] = (fabsf(qn) > expf(-msv[gt])) ? ((qn > 0.0f ? 1.0f : -1.0f) * dpsi) : 0.0f;
-    }
+    if (lane == 0) mlstm_dqn_store(red, w, T, H, psiv, qnv, msv, dqnv);
 }
 
 // Tensor-core dots (sm_80+): the m16n8k16 bf16 primitives these kernels contract
@@ -925,13 +919,15 @@ extern "C" __global__ void mlstm_bw_dC_scan(
 }
 
 // The intra-chunk backward, one block per (chunk, bh) — the twin of
-// `mlstm_fw_parallel`; every contraction in it runs on the tensor cores.
+// `mlstm_fw_parallel`; every contraction in it runs on the tensor cores. A null
+// `cst`/`nst` or `dcst`/`dnst` reads as a zero state, for a single chunk with
+// nothing carried in either direction.
 extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
     const slab_t* qkv, const float* gates, const float* fcb,
     const bf16s_t* cst, const float* nst, const float* mst,
     const bf16s_t* dcst, const float* dnst,
     const float* dytil, const float* psiv, const float* dqnv, const float* msv,
-    float* dqkv, float* dgates,
+    slab_t* dqkv, float* dgates,
     MLSTM_SHAPE_ARGS) {
     MLSTM_SHAPE_BIND
     (void)CARRY;
@@ -1030,7 +1026,7 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
             for (int e = tid; e < VT * KT4; e += nthreads) {                          \
                 int vs = e / KT4, q = (e - vs * KT4) * 4;                             \
                 uint2 w = make_uint2(0u, 0u);                                         \
-                if (((v0) + vs < dhv) && ((q0) + q < dqk))                            \
+                if ((src) && ((v0) + vs < dhv) && ((q0) + q < dqk))                   \
                     w = *reinterpret_cast<const uint2*>(src                           \
                         + ((long)bh * (NC + 1) + (slot)) * dhv * dqk                  \
                         + (long)((v0) + vs) * dqk + (q0) + q);                        \
@@ -1039,7 +1035,7 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
         } else {                                                                      \
             for (int e = tid; e < VT * KT; e += nthreads) {                           \
                 int vs = e / KT, q = e - vs * KT;                                     \
-                int ok = ((v0) + vs < dhv) && ((q0) + q < dqk);                       \
+                int ok = (src) && ((v0) + vs < dhv) && ((q0) + q < dqk);              \
                 long off = (long)((v0) + vs) * dqk + (q0) + q;                        \
                 dst[vs * LQb + q] =                                                   \
                     ok ? src[((long)bh * (NC + 1) + (slot)) * dhv * dqk + off] : 0;   \
@@ -1048,8 +1044,8 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
     #define STAGE_N(q0)                                                               \
         for (int e = tid; e < KT; e += nthreads) {                                    \
             int ok = (q0) + e < dqk;                                                  \
-            sN[e] = ok ? nst[((long)bh * (NC + 1) + k) * dqk + (q0) + e] : 0.0f;       \
-            sdN[e] = ok ? dnst[((long)bh * (NC + 1) + (k + 1)) * dqk + (q0) + e] : 0.0f; \
+            sN[e] = (ok && nst) ? nst[((long)bh * (NC + 1) + k) * dqk + (q0) + e] : 0.0f; \
+            sdN[e] = (ok && dnst) ? dnst[((long)bh * (NC + 1) + (k + 1)) * dqk + (q0) + e] : 0.0f; \
         }
 
     // The `v0` slice of V and of d_num.
@@ -1181,7 +1177,7 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
                         pf3[s] = slab_ld4_bf16(qkv, K_BASE(bh) + (long)(c0 + t) * sX_S + q0_ + q); \
                 } else if (e < LP * KT4 + VT * KT4) {                                 \
                     const int ee = e - LP * KT4, vs = ee / KT4, q = (ee - vs * KT4) * 4; \
-                    if (v0_ + vs < dhv && q0_ + q < dqk)                              \
+                    if (dcst && v0_ + vs < dhv && q0_ + q < dqk)                      \
                         pf3[s] = *reinterpret_cast<const uint2*>(                     \
                             dcst + ((long)bh * (NC + 1) + k + 1) * dhv * dqk          \
                             + (long)(v0_ + vs) * dqk + q0_ + q);                      \
@@ -1235,7 +1231,7 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
             int v = v0 + vs;
             if (r < len && v < dhv) {
                 float st = sSt[r * LV + vs];
-                dqkv[V_BASE(bh) + (long)(c0 + r) * sX_S + v] = dnum[i] + sA[r] * st;
+                slab_st(dqkv, V_BASE(bh) + (long)(c0 + r) * sX_S + v, dnum[i] + sA[r] * st);
             }
         }
     };
@@ -1368,7 +1364,7 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
                 const int which = e >= VT * KT4, ee = e - which * VT * KT4;           \
                 const int vs = ee / KT4, q = (ee - vs * KT4) * 4;                     \
                 pf[s] = make_uint2(0u, 0u);                                           \
-                if (e < 2 * VT * KT4 && v0_ + vs < dhv && q0_ + q < dqk)              \
+                if (e < 2 * VT * KT4 && (which ? dcst : cst) && v0_ + vs < dhv && q0_ + q < dqk) \
                     pf[s] = *reinterpret_cast<const uint2*>(                          \
                         (which ? dcst : cst)                                          \
                         + ((long)bh * (NC + 1) + k + which) * dhv * dqk               \
@@ -1499,9 +1495,9 @@ extern "C" __global__ MLSTM_FWP_BOUNDS void mlstm_bw_parallel(
                 if (r < len && q < dqk) {
                     long gq = Q_BASE(bh) + (long)(c0 + r) * sX_S + q;
                     if (isq)
-                        dqkv[gq] = base[s][i] + sB[r] * (acc[s][i] + sDQn[r] * sN[qs]);
+                        slab_st(dqkv, gq, base[s][i] + sB[r] * (acc[s][i] + sDQn[r] * sN[qs]));
                     else
-                        dqkv[gq + MLSTM_OFF_K] = acc[s][i] + sA[r] * sdN[qs];
+                        slab_st(dqkv, gq + MLSTM_OFF_K, acc[s][i] + sA[r] * sdN[qs]);
                 }
             }
         }

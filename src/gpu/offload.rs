@@ -301,6 +301,9 @@ pub struct Offload {
     planned: usize,
     /// Bookkeeping only, no CUDA calls: the sweep's graph does the copies.
     dry: bool,
+    /// The transfer stream waited on compute since the sweep began, so a capture
+    /// forked it and [`sweep_end`](Self::sweep_end) must join it back.
+    forked: bool,
     /// H2D copies issued, for the tests to observe which pops were served in place.
     #[cfg(test)]
     loads: usize,
@@ -331,6 +334,7 @@ impl Offload {
             join: gpu.context.new_event(None).expect("offload: event"),
             planned: 0,
             dry: false,
+            forked: false,
             #[cfg(test)]
             loads: 0,
         }
@@ -413,6 +417,7 @@ impl Offload {
     /// Before a sweep that is captured or replayed: order compute after every copy still
     /// touching a slot, outside the graph, so the graph waits on nothing from before it.
     pub fn sweep_begin(&mut self, gpu: &Gpu) {
+        self.forked = false;
         for s in &mut self.slots {
             if s.done {
                 gpu.stream.wait(&s.ev).expect("offload: wait for slot");
@@ -423,9 +428,10 @@ impl Offload {
 
     /// The end of a captured or replayed sweep. Capturing (not dry), compute waits for
     /// the transfer stream, which joins it into the graph. After it, every copy the
-    /// sweep issued is ordered before what follows on the compute stream.
+    /// sweep issued is ordered before what follows on the compute stream. A sweep whose
+    /// frames all stayed in the ring issued no copy and has nothing to join.
     pub fn sweep_end(&mut self, gpu: &Gpu) {
-        if !self.dry {
+        if !self.dry && self.forked {
             self.join.record(&self.xfer).expect("offload: record");
             gpu.stream.wait(&self.join).expect("offload: join");
         }
@@ -531,6 +537,7 @@ impl Offload {
         }
         self.handoff.record(&gpu.stream).expect("offload: record");
         self.xfer.wait(&self.handoff).expect("offload: xfer waits");
+        self.forked = true;
         let addr = self.slots[s].addr;
         let dst = self.host.slice(j);
         self.xfer.context().bind_to_thread().expect("offload: bind");
@@ -554,6 +561,7 @@ impl Offload {
         }
         self.handoff.record(&gpu.stream).expect("offload: record");
         self.xfer.wait(&self.handoff).expect("offload: xfer waits");
+        self.forked = true;
         let addr = self.slots[s].addr;
         let src = self.host.slice(i);
         self.xfer.context().bind_to_thread().expect("offload: bind");
