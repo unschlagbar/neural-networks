@@ -120,6 +120,7 @@ records = 0              # the budget when weight_by = "records"
 shuffle = true
 holdout = 0.02           # fraction diverted to <path>.eval
 shard_bytes = 0          # >0 splits a text corpus into out.000.txt, ...
+scratch = ""             # where intermediates go (~2x the output); "" = target/
 
 [filter]                 # defaults; every key may be repeated inside a source
 min_bytes = 200

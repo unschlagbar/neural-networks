@@ -39,3 +39,28 @@ fn bpb_ignores_empty_and_nonfinite_windows() {
     s.log_bpb(f32::NAN, 5, 5, 1);
     assert!(s.take_bpb().is_none());
 }
+
+/// The cosine decay starts at `lr` when the warmup ends, only falls, and lands
+/// exactly on `decay_floor · lr` at `decay_end`.
+#[test]
+fn cosine_decay_ends_on_its_floor() {
+    let mut s = TrainingState::new();
+    s.lr = 1e-3;
+    s.batch_size = 8;
+    s.schedule.warmup_windows = 200;
+    s.schedule.decay_end = 1000;
+    s.schedule.decay_floor = 0.1;
+    let mut lrs = Vec::new();
+    for _ in 0..1000 {
+        if let Some(lr) = s.step(0.0) {
+            lrs.push((s.step, lr));
+        }
+    }
+    let at = |w: usize| lrs.iter().find(|&&(s, _)| s == w).expect("a step there").1;
+    assert!((at(200) - 1e-3).abs() < 1e-9, "warmup end: {}", at(200));
+    let (last, lr) = *lrs.last().expect("steps ran");
+    assert_eq!(last, 1000);
+    assert!((lr - 1e-4).abs() < 1e-9, "final lr {lr}");
+    let after: Vec<f32> = lrs.iter().filter(|&&(s, _)| s >= 200).map(|&(_, l)| l).collect();
+    assert!(after.windows(2).all(|w| w[1] <= w[0]), "decay must not rise");
+}

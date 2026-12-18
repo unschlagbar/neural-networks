@@ -1,0 +1,22 @@
+#:schema ../datamix/mixture.schema.json
+# Throughput test corpus: the whole of the first FineWeb-Edu shard
+# (CC-MAIN-2025-26 000_00000) on the HDD, unfiltered, every document once.
+# Only for timing training before the full download lands.
+#
+#   ./target/release/datamix check mixes/test_fineweb_shard0.toml
+#   ./target/release/datamix build mixes/test_fineweb_shard0.toml
+
+[output]
+kind = "text"
+path = "data/mix/test_fineweb_shard0/shard.txt"
+report = "data/mix/test_fineweb_shard0/report.md"
+seed = 1
+tokens = 0            # 0 = everything, no repeats
+shuffle = true
+
+[source.fineweb]
+kind = "parquet"
+path = "/run/media/erik/fine/FineWeb-edu/2025-26"
+max_files = 1         # 000_00000 only; 000_00001 is still downloading
+weight = 1
+epochs = 1

@@ -27,6 +27,7 @@ pub mod profile;
 pub mod rms_norm;
 pub mod slstm;
 pub mod temp;
+pub mod tiny;
 pub mod train;
 pub mod word_groups;
 

@@ -468,6 +468,10 @@ pub struct LrSchedule {
     /// restarts them at zero, so its first steps are sign-like and need a low rate.
     pub rewarm_origin: usize,
     pub rewarm_windows: usize,
+    /// Cosine decay after the warmup, reaching `decay_floor · lr` at window
+    /// `decay_end` and holding it there; `decay_end == 0` holds `lr` instead.
+    pub decay_end: usize,
+    pub decay_floor: f32,
 }
 
 impl LrSchedule {
@@ -478,6 +482,8 @@ impl LrSchedule {
             warmup_windows: WARMUP_WINDOWS,
             rewarm_origin: 0,
             rewarm_windows: 0,
+            decay_end: 0,
+            decay_floor: 1.0,
         }
     }
 
@@ -497,6 +503,8 @@ impl LrSchedule {
             warmup_windows: crate::config::SFT_WARMUP_WINDOWS,
             rewarm_origin: 0,
             rewarm_windows: 0,
+            decay_end: 0,
+            decay_floor: 1.0,
         }
     }
 }
@@ -660,6 +668,13 @@ impl TrainingState {
             } else {
                 self.lr * (windows / sched.warmup_windows as f32).min(1.0)
             };
+            if sched.decay_end > 0 {
+                let start = sched.origin + sched.warmup_windows;
+                let span = sched.decay_end.saturating_sub(start).max(1) as f32;
+                let p = (self.step.saturating_sub(start) as f32 / span).min(1.0);
+                let cos = 0.5 * (1.0 + (std::f32::consts::PI * p).cos());
+                self.current_lr *= sched.decay_floor + (1.0 - sched.decay_floor) * cos;
+            }
             if sched.rewarm_windows > 0 {
                 let since = self.step.saturating_sub(sched.rewarm_origin) as f32;
                 self.current_lr *= (since / sched.rewarm_windows as f32).min(1.0);

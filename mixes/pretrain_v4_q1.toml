@@ -1,0 +1,141 @@
+#:schema ../datamix/mixture.schema.json
+# Pretraining corpus v4, quarter 1 of 4: 40% English web, 40% German web,
+# 10% math, 10% Rust (v3's 80/10/10 with the web split between languages).
+#
+#   cargo run -p datamix --release -- check mixes/pretrain_v4_q1.toml
+#   cargo run -p datamix --release -- build mixes/pretrain_v4_q1.toml
+#
+# The raw data lives on the HDD (/run/media/erik/fine). Every dataset folder
+# was cut into four equal-byte quarters, q1..q4, which share no files, so the
+# four v4 corpora are disjoint by construction and pretrain_v4_q2..q4 are this
+# file with q1 -> qN and another seed. No `exclude_docs`: the earlier corpora
+# are gone with the old NVMe.
+#
+# Plain FineWeb and plain FineWeb-2 hold no document of their quality subsets:
+# FineWeb 2025-05 lost every id FineWeb-Edu 2025-05 kept, FineWeb-2 German every
+# id FineWeb2-HQ-Plus kept. Edu comes from late 2025, plain FineWeb from early
+# 2025. FineWeb-2 ends in April 2024, so German is the newest there is.
+#
+# Shares (weights are % of output tokens; tokens are bytes here):
+#   English web 40  = FineWeb-Edu 28 + FineWeb 12          (70/30)
+#   German web  40  = HQ-Plus 2019-24 16.5 + 2013-18 6.5 + FineWeb-2 17
+#                     (58/42: q1 has only ~47 GB of HQ-Plus German)
+#   Math        10  = FineMath-4plus + InfiWebMath-4plus   (~1.3 epochs)
+#   Rust        10  = Stack v2 8.7 + Stack-Edu 1.3 + std   (~1.6-2 epochs)
+# Sizing (raw text in q1, before filters): Edu 62.1G, FineWeb 24.5G,
+# HQ-Plus 34.0G + 13.1G, FineWeb-2 56.0G, math 16.2G, Stack v2 11.0G,
+# Stack-Edu 1.4G. FineWeb at epochs = 1 should bind at ~185-205G of output.
+#
+# Intermediates (~2x the output) go to the second HDD via `scratch`, so the
+# SSD sees no writes and no disk reads and writes at once.
+
+[output]
+kind = "text"
+path = "/run/media/erik/fine/mix/pretrain_v4_q1/shard.txt"
+shard_bytes = "512M"
+report = "data/mix/pretrain_v4_q1/report.md"
+scratch = "/run/media/erik/ExFat/datamix-scratch"
+seed = 41
+tokens = 0            # 0 = everything the weights allow within `epochs`
+holdout = 0.0005
+shuffle = true
+
+[filter]
+min_bytes = 200
+max_bytes = "400k"
+max_dup_line_ratio = 0.5
+dedup = "exact"
+
+# ---------------------------------------------------------------- English web
+
+# CC-MAIN-2025-26, 2025-21 and 2025-18 (the folder is read recursively).
+[source.fineweb-edu]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineWeb-edu"
+languages = ["en"]
+min_alpha_ratio = 0.6
+weight = 28
+epochs = 1
+
+# CC-MAIN-2025-05 minus every document FineWeb-Edu kept from that dump.
+[source.fineweb]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineWeb"
+languages = ["en"]
+min_alpha_ratio = 0.6
+weight = 12
+epochs = 1
+
+# ----------------------------------------------------------------- German web
+
+# Top 10% of FineWeb-2 German by a 2026 cross-lingual quality classifier.
+# Only the text and metadata columns were downloaded (no `language` column;
+# every row is German).
+[source.hqplus-de]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineWeb2-HQ-Plus/deu_Latn/2019-2024"
+min_alpha_ratio = 0.6
+weight = 16.5
+epochs = 1
+
+[source.hqplus-de-old]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineWeb2-HQ-Plus/deu_Latn/2013-2018"
+min_alpha_ratio = 0.6
+weight = 6.5
+epochs = 1
+
+# CC-MAIN-2023-06 .. 2024-18 minus every HQ-Plus document.
+[source.fineweb2-de]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineWeb2/deu_Latn"
+languages = ["deu"]
+min_alpha_ratio = 0.6
+weight = 17
+epochs = 1
+
+# ----------------------------------------------------------------------- math
+
+# FineMath-4plus and InfiWebMath-4plus. Symbol-heavy (LaTeX, formulae), so the
+# letter-ratio gate is much looser.
+[source.finemath]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/FineMath"
+min_alpha_ratio = 0.3
+weight = 10
+epochs = 2
+
+# ----------------------------------------------------------------------- Rust
+
+# The Stack v2 (2023 snapshot) Rust, code materialized from Software Heritage.
+[source.stack-v2-rust]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/Stack-v2-Rust"
+text_column = "content"
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+weight = 8.7
+epochs = 2
+
+# Stack-Edu: the educational-classifier subset of Stack v2's Rust. Shares files
+# with the source above; exact dedup keeps one copy.
+[source.stack-edu-rust]
+kind = "parquet"
+path = "/run/media/erik/fine/q1/Stack-Edu-Rust"
+text_column = "text"
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+weight = 1.3
+epochs = 2
+
+# The standard library of the installed stable toolchain: small, but the best
+# Rust on the machine. Its weight is about what it holds.
+[source.rust-std]
+kind = "dir"
+path = "/home/erik/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library"
+ext = ["rs"]
+min_alpha_ratio = 0.4
+max_line_bytes = 2000
+dedup = "near"
+weight = 0.02
+epochs = 2

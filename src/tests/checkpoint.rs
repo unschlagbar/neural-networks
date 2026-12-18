@@ -210,3 +210,49 @@ fn save_line_shows_sft_only_when_present() {
         "pretrain 12.5m chars / 3.4m words | sft 2m chars / 500k words (resp 750k / 200k)"
     );
 }
+
+/// A snapshot written by the background saver is byte for byte what the
+/// synchronous `Writer` produces.
+#[test]
+fn async_snapshot_matches_writer() {
+    let dir = std::env::temp_dir();
+    let sync_path = dir.join("checkpoint_v2_sync");
+    let async_path = dir.join("checkpoint_v2_async");
+    let (sync_path, async_path) = (sync_path.to_str().unwrap(), async_path.to_str().unwrap());
+    let header = Header {
+        cfg: cfg(),
+        layout: Layout::standard(&cfg()),
+        step: 9,
+        seen: Seen::default(),
+        progress: Progress::default(),
+    };
+    let tensors = vec![(vec![2, 2], vec![1.0, -2.0, 3.5, 0.0]), (vec![3], vec![4.0, 5.0, 6.0])];
+    let optim = OptimHeader {
+        t: 5,
+        arenas: vec![ArenaExtent {
+            decay_end: 1,
+            step_end: 2,
+        }],
+    };
+    let moments = vec![1u8, 2, 3, 4];
+
+    let mut w = Writer::create(sync_path, &header, tensors.len()).unwrap();
+    for (dims, data) in &tensors {
+        w.tensor(dims, data).unwrap();
+    }
+    w.optim(&optim).unwrap().write_all(&moments).unwrap();
+    w.finish().unwrap();
+
+    let snap = Snapshot {
+        header,
+        tensors,
+        optim: Some((optim, moments)),
+    };
+    let mut saver = AsyncSaver::default();
+    saver.save(snap, async_path, Vec::new());
+    assert!(saver.wait());
+
+    assert_eq!(std::fs::read(sync_path).unwrap(), std::fs::read(async_path).unwrap());
+    let _ = std::fs::remove_file(sync_path);
+    let _ = std::fs::remove_file(async_path);
+}

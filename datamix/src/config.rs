@@ -278,6 +278,9 @@ pub struct Output {
     /// Earlier `text` corpora (`<|endoftext|>`-separated): a record equal to
     /// one of their documents, up to case and whitespace, is never drawn.
     pub exclude_docs: Vec<String>,
+    /// Where the build stages its intermediate files (filtered sources and
+    /// shuffle buckets, roughly twice the output). Empty = `target/`.
+    pub scratch: String,
     /// `prompts`: sentence length, in whitespace-separated words.
     pub min_sentence_words: usize,
     pub max_sentence_words: usize,
@@ -585,6 +588,7 @@ fn output_from(kv: &Kv, path: &str) -> Result<Output> {
         shard_bytes: kv.num("shard_bytes", 0, path)?,
         exclude: kv.list("exclude", &[], path)?,
         exclude_docs: kv.list("exclude_docs", &[], path)?,
+        scratch: kv.str("scratch", "", path)?,
         min_sentence_words: kv.num("min_sentence_words", 4, path)?,
         max_sentence_words: kv.num("max_sentence_words", 100, path)?,
         long_sentence_words: kv.num("long_sentence_words", 25, path)?,

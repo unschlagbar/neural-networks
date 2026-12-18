@@ -7,25 +7,41 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 
 use crate::batches::ChunkedWordDataSet;
+use crate::checkpoint::AsyncSaver;
 use crate::config::{
     AUDIO_STAGE_LR, BATCH_SIZE, CARRY_WINDOW_STATE, CHUNK_BYTES, EPOCHS, GRAD_CLIP_NORM, LOG_EVERY,
     LR, MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, SFT_BATCH_SIZE, SFT_DATA, SFT_EPOCHS, SFT_LR,
-    SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS, TRAIN_DATA, VAL_DATA, WORDS_PER_SEQ,
+    SFT_MAX_TOKENS, SFT_WARMUP_WINDOWS, TRAIN_DATA, VAL_DATA, WORDS_PER_SEQ, tiny,
 };
 use crate::cpu::optim::AdamCfg;
 use crate::gpu::Gpu;
 use crate::gpu::audio_train::{AudioPretrain, SftAudio};
+use crate::checkpoint::Layout;
 use crate::gpu::hierarchical::{Hierarchical, ModelCfg};
+use crate::gpu::tiny::{Bench, describe_model, full_validation, tiny_model};
 use crate::pretrain_progress::{self, PretrainProgress};
 use crate::sft;
 use crate::sft_progress::{self, SftProgress};
 use crate::tokenizer_utf8::Utf8Tokenizer;
 use crate::training::TrainingState;
 
-/// `audio` is the stage after text pretraining: the same loop, with audio
-/// windows among the text ones (`AudioPretrain`) and the backbone at the
-/// constant `AUDIO_STAGE_LR`, on a copy `<model>_audio` of the model.
-pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
+/// What a GPU pretraining run trains on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// `TRAIN_DATA` (mode `hg`).
+    Text,
+    /// The stage after text pretraining: the same loop, with audio windows
+    /// among the text ones (`AudioPretrain`) and the backbone at the constant
+    /// `AUDIO_STAGE_LR`, on a copy `<model>_audio` of the model (mode `hga`).
+    Audio,
+    /// The TinyStories bench (mode `hgt`, `gpu::tiny`): the `tiny::MODEL`
+    /// trained on `tiny::TRAIN`, fully validated at the end.
+    Tiny,
+}
+
+pub fn train_hierarchical_gpu(model_path: &str, stage: Stage) {
+    let audio = stage == Stage::Audio;
+    let is_tiny = stage == Stage::Tiny;
     let stage_path;
     let model_path = if audio {
         stage_path = format!("{model_path}_audio");
@@ -52,7 +68,17 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
     let vocab = tokenizer.vocab_size();
     let w_token = tokenizer.w_token() as usize;
 
-    let cfg = ModelCfg::configured(vocab, w_token);
+    let (cfg, layout) = if is_tiny {
+        tiny_model(&tiny::MODEL, vocab, w_token)
+    } else {
+        let cfg = ModelCfg::configured(vocab, w_token);
+        (cfg, Layout::standard(&cfg))
+    };
+    let (lr, batch_size, words_per_seq, epochs) = if is_tiny {
+        (tiny::LR, tiny::BATCH_SIZE, tiny::WORDS_PER_SEQ, tiny::EPOCHS)
+    } else {
+        (LR, BATCH_SIZE, WORDS_PER_SEQ, EPOCHS)
+    };
 
     let (mut model, loaded) = match Hierarchical::load(&gpu, model_path, w_token) {
         Ok(m) => {
@@ -66,19 +92,23 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         }
         Err(e) => {
             println!("Could not load '{model_path}' ({e}) — creating new GPU model.");
-            (Hierarchical::new(&gpu, cfg), false)
+            (Hierarchical::with_layout(&gpu, cfg, layout), false)
         }
     };
     if model.cfg != cfg {
         eprintln!(
-            "WARNING: checkpoint architecture {:?} differs from config.rs {:?} — \
+            "WARNING: checkpoint architecture {:?} differs from the configured {:?} — \
              continuing with the checkpoint's.",
             model.cfg, cfg
         );
     }
 
     let cursor = model.progress.get::<PretrainProgress>();
-    let corpus_root = pretrain_progress::choose_corpus(cursor.as_ref(), EPOCHS, TRAIN_DATA);
+    let corpus_root = if is_tiny {
+        tiny::TRAIN.to_string()
+    } else {
+        pretrain_progress::choose_corpus(cursor.as_ref(), epochs, TRAIN_DATA)
+    };
     let corpus = match pretrain_progress::Corpus::open(&corpus_root) {
         Ok(c) => c,
         Err(e) => {
@@ -91,13 +121,30 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         corpus.root,
         corpus.len()
     );
+    let mut bench = if is_tiny {
+        match Bench::open(model_path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Cannot set up the TinyStories validation: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     println!(
-        "Training on GPU: {EPOCHS} epochs, LR={LR}, batch={BATCH_SIZE} windows, \
-         log every {LOG_EVERY} steps"
+        "Training on GPU: {epochs} epochs, LR={lr}, batch={batch_size} windows of \
+         {words_per_seq} words, log every {LOG_EVERY} steps"
     );
+    println!("Model: {}", describe_model(&mut model));
 
     let mut state = TrainingState::from_step(model.step_count);
-    let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY);
+    state.lr = lr;
+    state.batch_size = batch_size;
+    let mut opt = AdamCfg::new(lr, crate::config::BACKBONE_WEIGHT_DECAY);
+    if is_tiny {
+        opt.beta2 = tiny::BETA2;
+    }
     if loaded {
         match resume_moments(&gpu, &mut model, model_path) {
             Some(t) => opt.t = t,
@@ -106,8 +153,13 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
             }
         }
     }
+    if is_tiny {
+        state.schedule.warmup_windows = tiny::WARMUP_WINDOWS;
+        state.schedule.decay_floor = tiny::FINAL_LR_SCALE;
+    }
     state.init_log(model_path, &["word_loss", "grad_norm"]);
     state.set_defer_log_flush(true);
+    let mut saver = AsyncSaver::default();
     let mut capture = crate::gpu::profile::Capture::from_env();
     let mut audio = if audio {
         let a = AudioPretrain::open(&gpu, model_path, model.cfg.hc);
@@ -123,16 +175,16 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
 
     model.set_stateful(CARRY_WINDOW_STATE);
 
-    let start = pretrain_progress::resume_or_fresh(cursor.as_ref(), &corpus, EPOCHS);
+    let start = pretrain_progress::resume_or_fresh(cursor.as_ref(), &corpus, epochs);
     let mut progress = start.progress;
     let start_epoch = progress.epoch;
     let start_file = start.file;
     let start_done = progress.done;
-    if start_epoch > EPOCHS {
+    if start_epoch > epochs {
         return;
     }
 
-    for epoch in start_epoch..=EPOCHS {
+    'run: for epoch in start_epoch..=epochs {
         println!("── Epoch {epoch} ───────────────────────────────────────");
         let epoch_start = Instant::now();
         // Only the resumed epoch resumes mid-corpus; later epochs run whole.
@@ -148,7 +200,7 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
             let mut data = ChunkedWordDataSet::open(
                 tokenizer,
                 &path,
-                WORDS_PER_SEQ,
+                words_per_seq,
                 MIN_WORDS_PER_SEQ,
                 MAX_WINDOW_TOKENS,
                 CHUNK_BYTES,
@@ -181,6 +233,11 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
             progress.file = corpus.name_of(file_index);
             progress.windows = total;
             progress.done = skip;
+            if let Some(b) = bench.as_mut() {
+                b.start_at(epoch, total, skip);
+                // The run's last optimizer step, where the decay reaches its floor.
+                state.schedule.decay_end = b.target() / batch_size * batch_size;
+            }
 
             let mut tokens_since_print = 0;
             let mut time = Instant::now();
@@ -193,6 +250,9 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                 }
                 let mut ran_prev = false;
                 for batch in chunk.iter().skip(skip) {
+                    if is_tiny && tiny::WINDOWS > 0 && state.step >= tiny::WINDOWS {
+                        break 'run;
+                    }
                     progress.done += 1;
 
                     // The dataset speaks u16 / Range; the model takes usize / (start, end).
@@ -228,10 +288,16 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                     if let Some(lr) = state.step(loss) {
                         opt.lr = if audio.is_some() { AUDIO_STAGE_LR } else { lr };
                         opt.t += 1;
-                        let batch = BATCH_SIZE as f32;
+                        let batch = batch_size as f32;
                         model.clip_grad_norm(&gpu, GRAD_CLIP_NORM * batch);
                         state.log_metric("grad_norm", model.grad_norm(&gpu) / batch);
                         model.step(&gpu, &opt);
+                        if let Some(b) = bench.as_mut()
+                            && state.step >= b.last_step + tiny::VAL_EVERY
+                        {
+                            b.validate(&gpu, &mut model, state.step);
+                            ran_prev = false;
+                        }
                     }
                     model.step_count = state.step;
                     if let Some(c) = capture.as_mut() {
@@ -261,20 +327,12 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
                             a.save(&gpu);
                         }
                         model.progress.set(&progress);
-                        match model.save(&gpu, state.save_path()) {
-                            Ok(()) => {
-                                state.flush_log();
-                                println!("saved -> {}", state.save_path());
-                                if let Some((bpb, word)) = state.take_bpb() {
-                                    println!(
-                                        "  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}",
-                                        word.exp()
-                                    );
-                                }
-                                println!("  trained on: {}", model.seen.save_line());
-                            }
-                            Err(e) => eprintln!("save failed: {e}"),
+                        state.flush_log();
+                        let mut report = pretrain_report(&mut state, &model);
+                        if let Some(b) = bench.as_ref() {
+                            report.push(b.progress_line(epoch, progress.done));
                         }
+                        queue_save(&mut saver, &mut model, &gpu, state.save_path(), report);
                     }
                 }
                 skip = 0;
@@ -296,25 +354,48 @@ pub fn train_hierarchical_gpu(model_path: &str, audio: bool) {
         a.save(&gpu);
     }
     model.progress.set(&progress);
-    match model.save(&gpu, state.save_path()) {
-        Ok(()) => {
-            state.flush_log();
-            println!("final save -> {}", state.save_path());
-            if let Some((bpb, word)) = state.take_bpb() {
-                println!(
-                    "  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}",
-                    word.exp()
-                );
-            }
-            println!("  trained on: {}", model.seen.save_line());
-        }
-        Err(e) => eprintln!("final save failed: {e}"),
+    state.flush_log();
+    let report = pretrain_report(&mut state, &model);
+    queue_save(&mut saver, &mut model, &gpu, state.save_path(), report);
+    if !saver.wait() {
+        eprintln!("final save failed");
+    }
+    if let Some(b) = bench.as_ref() {
+        println!("Bench run done at step {}: {}", state.step, b.summary());
+        full_validation(&gpu, &mut model, model_path, state.step);
+        println!("Any saved checkpoint: mode 'hvt' runs this full validation.");
+        return;
     }
     println!(
         "Run complete — the checkpoint records '{}' as finished; point the next run \
          at another corpus.",
         corpus.root
     );
+}
+
+/// Copy the model off the GPU into host memory and hand it to `saver`, which
+/// writes it to `path` on its own thread while training goes on.
+fn queue_save(
+    saver: &mut AsyncSaver,
+    model: &mut Hierarchical,
+    gpu: &Gpu,
+    path: &str,
+    report: Vec<String>,
+) {
+    match model.snapshot(gpu) {
+        Ok(snap) => saver.save(snap, path, report),
+        Err(e) => eprintln!("save failed (copying off the GPU): {e}"),
+    }
+}
+
+/// The lines printed under a pretraining save once it is on disk.
+fn pretrain_report(state: &mut TrainingState, model: &Hierarchical) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some((bpb, word)) = state.take_bpb() {
+        lines.push(format!("  bpb {bpb:.3} | word loss {word:.3} | ppl {:.3}", word.exp()));
+    }
+    lines.push(format!("  trained on: {}", model.seen.save_line()));
+    lines
 }
 
 /// Load the AdamW moments saved with the checkpoint, returning their `t`. `None`
@@ -508,6 +589,7 @@ pub fn train_sft_gpu(model_path: &str) {
     state.batch_size = SFT_BATCH_SIZE;
     state.init_log(&format!("{model_path}_sft"), &["resp_ppl"]);
     state.set_defer_log_flush(true);
+    let mut saver = AsyncSaver::default();
 
     let mut opt = AdamCfg::new(SFT_LR, crate::config::BACKBONE_WEIGHT_DECAY);
     // A pretrained model's moments describe pretraining; only a resumed SFT run reuses them.
@@ -597,14 +679,9 @@ pub fn train_sft_gpu(model_path: &str) {
                     a.save(&gpu);
                 }
                 model.progress.set(&progress);
-                match model.save(&gpu, model_path) {
-                    Ok(()) => {
-                        state.flush_log();
-                        println!("saved -> {model_path}");
-                        println!("  trained on: {}", model.seen.save_line());
-                    }
-                    Err(e) => eprintln!("save failed: {e}"),
-                }
+                state.flush_log();
+                let report = vec![format!("  trained on: {}", model.seen.save_line())];
+                queue_save(&mut saver, &mut model, &gpu, model_path, report);
             }
         }
         println!("SFT epoch {epoch} took {:.1?}", epoch_start.elapsed());
@@ -614,12 +691,9 @@ pub fn train_sft_gpu(model_path: &str) {
         progress.epoch = epoch + 1;
         progress.done = 0;
         model.progress.set(&progress);
-        if let Err(e) = model.save(&gpu, model_path) {
-            eprintln!("epoch save failed: {e}");
-        } else {
-            state.flush_log();
-            println!("  trained on: {}", model.seen.save_line());
-        }
+        state.flush_log();
+        let report = vec![format!("  trained on: {}", model.seen.save_line())];
+        queue_save(&mut saver, &mut model, &gpu, model_path, report);
     }
 
     if let Some(a) = audio.as_mut() {
@@ -627,12 +701,13 @@ pub fn train_sft_gpu(model_path: &str) {
     }
     // Every epoch done: the next run starts a new fine-tune.
     model.progress.clear::<SftProgress>();
-    match model.save(&gpu, model_path) {
-        Ok(()) => {
-            state.flush_log();
-            println!("final SFT save -> {model_path}");
-            println!("  trained on: {}", model.seen.save_line());
-        }
-        Err(e) => eprintln!("final save failed: {e}"),
+    state.flush_log();
+    let report = vec![
+        "  (final SFT save)".to_string(),
+        format!("  trained on: {}", model.seen.save_line()),
+    ];
+    queue_save(&mut saver, &mut model, &gpu, model_path, report);
+    if !saver.wait() {
+        eprintln!("final save failed");
     }
 }

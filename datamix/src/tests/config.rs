@@ -133,8 +133,8 @@ fn an_llm_source_needs_a_prompt_but_no_path() {
 fn the_shipped_mixtures_parse() {
     for (name, text, joined) in [
         (
-            "pretrain.toml",
-            include_str!("../../../mixes/pretrain.toml"),
+            "pretrain_v4_q1.toml",
+            include_str!("../../../mixes/pretrain_v4_q1.toml"),
             true,
         ),
         (

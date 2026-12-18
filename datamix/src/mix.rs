@@ -76,9 +76,14 @@ pub fn unit_name(unit: WeightUnit) -> &'static str {
     }
 }
 
+/// `[output] scratch` of the running build; empty = `target`.
+static SCRATCH: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
 /// Where this build's staging shards live. Deleted when the build finishes.
 fn stage_dir() -> String {
-    format!("target/datamix-stage-{}", std::process::id())
+    let base = SCRATCH.read().unwrap();
+    let base = if base.is_empty() { "target" } else { base.trim_end_matches('/') };
+    format!("{base}/datamix-stage-{}", std::process::id())
 }
 
 /// What a run does beyond computing the mixture: `write` puts the corpus on
@@ -89,6 +94,7 @@ pub struct Options {
 }
 
 pub fn build(mix: &Mix, opts: &Options) -> Result<BuildStats> {
+    *SCRATCH.write().unwrap() = mix.output.scratch.clone();
     let unit = mix.output.weight_by;
     let mut rng = Rng::new(mix.output.seed);
     let mut readers = Vec::new();

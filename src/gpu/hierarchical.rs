@@ -2768,6 +2768,13 @@ impl Hierarchical {
     /// device one tensor at a time, then the AdamW moments as the optimizer trailer
     /// once a step has filled them.
     pub fn save(&mut self, gpu: &Gpu, path: &str) -> io::Result<()> {
+        self.snapshot(gpu)?.write(path)
+    }
+
+    /// Everything [`save`](Self::save) writes, copied off the device into host
+    /// memory. The only part of a save that needs the GPU; hand the result to a
+    /// [`checkpoint::AsyncSaver`] to write it while training continues.
+    pub fn snapshot(&mut self, gpu: &Gpu) -> io::Result<checkpoint::Snapshot> {
         let header = checkpoint::Header {
             cfg: self.cfg,
             layout: self.layout.clone(),
@@ -2775,25 +2782,28 @@ impl Hierarchical {
             seen: self.seen,
             progress: self.progress.clone(),
         };
-        let slots = self.param_slots();
-        let mut w = checkpoint::Writer::create(path, &header, slots.len())?;
-        for slot in &slots {
-            let t = slot.param.to_host(gpu);
-            w.tensor(t.dims(), &t.data)?;
-        }
-        drop(slots);
+        let tensors = self
+            .param_slots()
+            .iter()
+            .map(|slot| {
+                let t = slot.param.to_host(gpu);
+                (t.dims().to_vec(), t.data)
+            })
+            .collect();
+        let mut optim = None;
         if let Some(arenas) = self.arenas.as_ref().filter(|_| self.adam_t > 0) {
             let stages = arenas.stages();
             let header = checkpoint::OptimHeader {
                 t: self.adam_t,
                 arenas: stages.iter().map(|(_, a)| a.extent()).collect(),
             };
-            let out = w.optim(&header)?;
+            let mut bytes = Vec::new();
             for (_, a) in stages {
-                a.write_moments(gpu, out)?;
+                a.write_moments(gpu, &mut bytes)?;
             }
+            optim = Some((header, bytes));
         }
-        w.finish()
+        Ok(checkpoint::Snapshot { header, tensors, optim })
     }
 
     /// Bit-exact hash of every parameter and optimizer moment, for checking that two

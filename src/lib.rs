@@ -33,8 +33,14 @@ use std::{
 };
 
 pub fn run() {
-    if !Path::new("models/").exists() {
-        fs::create_dir("models/").unwrap();
+    let model_dir = Path::new(config::MODEL_DIR);
+    let mount = model_dir.parent().expect("MODEL_DIR has a parent");
+    if !mount.is_dir() {
+        eprintln!("{} is not mounted — checkpoints go to {}.", mount.display(), config::MODEL_DIR);
+        std::process::exit(1);
+    }
+    if !model_dir.exists() {
+        fs::create_dir(model_dir).unwrap();
     }
 
     let mut line = String::new();
@@ -44,9 +50,13 @@ pub fn run() {
     match cmd {
         "h" => training::train_hierarchical(&read_model_path()),
         #[cfg(feature = "cuda")]
-        "hg" => gpu::train::train_hierarchical_gpu(&read_model_path(), false),
+        "hg" => gpu::train::train_hierarchical_gpu(&read_model_path(), gpu::train::Stage::Text),
         #[cfg(feature = "cuda")]
-        "hga" => gpu::train::train_hierarchical_gpu(&read_model_path(), true),
+        "hga" => gpu::train::train_hierarchical_gpu(&read_model_path(), gpu::train::Stage::Audio),
+        #[cfg(feature = "cuda")]
+        "hgt" => gpu::train::train_hierarchical_gpu(&read_model_path(), gpu::train::Stage::Tiny),
+        #[cfg(feature = "cuda")]
+        "hvt" => gpu::tiny::validate_checkpoint(&read_model_path()),
         #[cfg(feature = "cuda")]
         "hqg" => gpu::train::train_sft_gpu(&read_model_path()),
         "hq" => training::train_sft(&read_model_path()),
@@ -74,7 +84,7 @@ pub fn run() {
             eprintln!(
                 "Unknown mode {other:?}. Modes: 'h' train_hierarchical | \
                  'hv' validate_hierarchical | 'hvg' validate_hierarchical on GPU | 'hl' LAMBADA on GPU | 'hm' PIQA/ARC/WinoGrande/HellaSwag on GPU | \
-                 'hg' train_hierarchical on GPU | \
+                 'hg' train_hierarchical on GPU | 'hgt' TinyStories bench on GPU | 'hvt' its full validation | \
                  'hq' SFT (Q-A) fine-tune on CPU | 'hqg' SFT fine-tune on GPU | \
                  'hs' sample_hierarchical | 'hqs' chat/Q-A sampling | \
                  'i' inspect model | 'ae2' audio encoder against a frozen text model | 'ae2a' its count-constrained alignment vs MFA | 'ae2s' speak to the text model",
@@ -85,7 +95,8 @@ pub fn run() {
 }
 
 /// Prompts for a model name at runtime. Empty input keeps `default`. A bare name
-/// (no `/`) is resolved under `models/`, so typing `seq` selects `models/seq`.
+/// (no `/`) is resolved under [`config::MODEL_DIR`], so typing `seq` selects
+/// `<MODEL_DIR>/seq`.
 fn read_model_path() -> String {
     print!("Model name: ");
     stdout().flush().ok();
@@ -97,6 +108,6 @@ fn read_model_path() -> String {
     } else if name.contains('/') {
         name.to_string()
     } else {
-        format!("models/{name}")
+        format!("{}/{name}", config::MODEL_DIR)
     }
 }

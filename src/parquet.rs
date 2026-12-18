@@ -376,6 +376,7 @@ impl<'a> RleDecoder<'a> {
 
 const CODEC_UNCOMPRESSED: i64 = 0;
 const CODEC_SNAPPY: i64 = 1;
+const CODEC_ZSTD: i64 = 6;
 
 const PAGE_DICTIONARY: i64 = 2;
 const PAGE_DATA_V1: i64 = 0;
@@ -1126,8 +1127,23 @@ fn decompress(codec: i64, page: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
             }
             Ok(out)
         }
+        // What pyarrow writes when asked for zstd, and what some Hugging Face
+        // datasets ship in. The page header gives the exact output size.
+        CODEC_ZSTD => {
+            let mut out = Vec::with_capacity(uncompressed);
+            ruzstd::decoding::FrameDecoder::new()
+                .decode_all_to_vec(page, &mut out)
+                .map_err(|e| format!("zstd: {e}"))?;
+            if out.len() != uncompressed {
+                return Err(format!(
+                    "zstd: got {} bytes, page header said {uncompressed}",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
         other => Err(format!(
-            "compression codec {other} is not supported (only UNCOMPRESSED and SNAPPY)"
+            "compression codec {other} is not supported (only UNCOMPRESSED, SNAPPY and ZSTD)"
         )),
     }
 }

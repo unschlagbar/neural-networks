@@ -539,6 +539,97 @@ impl Writer {
     }
 }
 
+/// A whole checkpoint in host memory: what [`Writer`] would be fed, gathered
+/// first so the slow disk write can run off the training thread
+/// ([`AsyncSaver`]).
+pub struct Snapshot {
+    pub header: Header,
+    /// Every parameter tensor, in the order the reader expects: dims and data.
+    pub tensors: Vec<(Vec<usize>, Vec<f32>)>,
+    /// The optimizer trailer: its header and the raw moment bytes that follow it.
+    pub optim: Option<(OptimHeader, Vec<u8>)>,
+}
+
+impl Snapshot {
+    /// Write to `<path>.tmp`, sync, and rename over `path`.
+    pub fn write(&self, path: &str) -> io::Result<()> {
+        let mut w = Writer::create(path, &self.header, self.tensors.len())?;
+        for (dims, data) in &self.tensors {
+            w.tensor(dims, data)?;
+        }
+        if let Some((header, bytes)) = &self.optim {
+            w.optim(header)?.write_all(bytes)?;
+        }
+        w.finish()
+    }
+
+    /// Host memory the snapshot holds.
+    pub fn bytes(&self) -> usize {
+        let params: usize = self.tensors.iter().map(|(_, d)| d.len() * 4).sum();
+        params + self.optim.as_ref().map_or(0, |(_, b)| b.len())
+    }
+}
+
+/// Writes [`Snapshot`]s on a background thread, so training goes on while the
+/// file reaches the disk. One write at a time: [`save`](Self::save) first waits
+/// for the previous one, which bounds host memory to one snapshot and keeps two
+/// writes from sharing a `.tmp` file. Dropping the saver waits for the last write.
+#[derive(Default)]
+pub struct AsyncSaver {
+    pending: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl AsyncSaver {
+    /// Start writing `snap` to `path`. On success the thread prints
+    /// `saved -> path` and then each line of `report`; on failure, the error.
+    pub fn save(&mut self, snap: Snapshot, path: &str, report: Vec<String>) {
+        let waited = std::time::Instant::now();
+        if !self.wait() {
+            eprintln!("(the previous checkpoint write failed; writing this one anyway)");
+        }
+        let waited = waited.elapsed();
+        if waited.as_millis() >= 100 {
+            println!("  waited {waited:.1?} for the previous checkpoint write");
+        }
+        let path = path.to_string();
+        let handle = std::thread::Builder::new()
+            .name("checkpoint-writer".into())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                let mb = snap.bytes() as f64 / 1e6;
+                match snap.write(&path) {
+                    Ok(()) => {
+                        println!("saved -> {path} ({mb:.0} MB in {:.1?})", start.elapsed());
+                        for line in report {
+                            println!("{line}");
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("save to {path} failed: {e}");
+                        false
+                    }
+                }
+            })
+            .expect("spawn checkpoint writer");
+        self.pending = Some(handle);
+    }
+
+    /// Block until the write in flight, if any, is on disk. False if it failed.
+    pub fn wait(&mut self) -> bool {
+        match self.pending.take() {
+            Some(h) => h.join().unwrap_or(false),
+            None => true,
+        }
+    }
+}
+
+impl Drop for AsyncSaver {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
 pub struct Reader {
     r: BufReader<File>,
     pub header: Header,

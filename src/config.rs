@@ -24,20 +24,20 @@ pub const LR: f32 = 8e-5;
 // WSD schedule: warmup, then `LR` held until a cooldown is branched off a
 // checkpoint. Warmup counts *windows* (data seen), not optimizer steps, so
 // BATCH_SIZE does not reshape the curve over the corpus.
-pub const WARMUP_WINDOWS: usize = 1_200;
+pub const WARMUP_WINDOWS: usize = 1000;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
 pub const BATCH_SIZE: usize = 8;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
-pub const RESUME_WARMUP_WINDOWS: usize = 960;
+pub const RESUME_WARMUP_WINDOWS: usize = 1000;
 // Global L2 norm the GPU pretrainer clips each step's mean (per-window) gradient to.
 // `f32::INFINITY` only measures it; the `grad_norm` log column is the unclipped norm.
 // The typical norm is ~1-1.5, so this only catches outliers.
 pub const GRAD_CLIP_NORM: f32 = 5.0;
 pub const EPOCHS: usize = 1;
 
-pub const SAVE_EVERY: usize = 1000;
+pub const SAVE_EVERY: usize = 3000;
 pub const LOG_EVERY: usize = 100;
 
 // Per-stack decoupled weight decay (λ): `0.0` is plain Adam, positive is AdamW
@@ -126,12 +126,21 @@ pub const PARQUET_LANGUAGE_COLUMN: &str = "language";
 /// Corpus path: `.parquet` selects the parquet reader (column `text`, override
 /// with `PARQUET_TEXT_COLUMN`), anything else is text with `<|endoftext|>`
 /// separators. A directory is walked shard by shard.
+/// Where checkpoints live: a bare model name `x` is `MODEL_DIR/x`. On the HDD
+/// mounted at `/run/media/erik/fine`, off the NVMe. The folder is created on
+/// start; the mount point is not, so an unmounted disk stops the run instead of
+/// writing into the empty mount directory.
+pub const MODEL_DIR: &str = "/run/media/erik/fine/model";
+
 pub const TRAIN_DATA: &str = "data/mix/pretrain_v2";
 pub const VAL_DATA: &str = "data/mix/val_fineweb/val.txt";
 /// LAMBADA, the OpenAI test split (`EleutherAI/lambada_openai`): one `{"text": …}` per line.
 pub const LAMBADA_DATA: &str = "../../training_data/lambada/lambada_test_en.jsonl";
 /// Multiple-choice task files (`<task>.jsonl`) from `scripts/fetch_mc_evals.py`.
 pub const MC_EVAL_DIR: &str = "../../training_data/mc_evals";
+
+/// TinyStories bench settings (mode `hgt`).
+pub mod tiny;
 
 // Post-training (SFT / instruction tuning)
 

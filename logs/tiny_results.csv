@@ -1,0 +1,3 @@
+model,step,params,arch,bpb,char_loss,word_loss
+tiny2,513315,52377674,384/640 sm|mmmmmmmm|sm,0.37976527,0.21244621,1.101126
+tiny3,513315,52377674,384/640 sm|mmmmmmmm|sm,0.37912863,0.21209008,1.09928

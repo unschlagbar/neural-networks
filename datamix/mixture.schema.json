@@ -82,6 +82,10 @@
           "items": { "type": "string" },
           "description": "prompts: files (JSONL or text) whose sentences may never become a prompt. A directory reads every file in it; one * in a file name matches any run of characters (shard.*.txt)."
         },
+        "scratch": {
+          "type": "string",
+          "description": "Directory for the build's intermediate files (filtered sources and shuffle buckets, about twice the output size), deleted when the build finishes. Empty = target/. Put it on a different disk than the inputs and the output."
+        },
         "exclude_docs": {
           "type": "array",
           "items": { "type": "string" },

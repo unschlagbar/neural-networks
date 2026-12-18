@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Interactive mode: reads a model name from stdin, looks it up (as given, then
-/// under `models/`) and prints its structure: a v2 hierarchical checkpoint, or a
+/// under `config::MODEL_DIR`) and prints its structure: a v2 hierarchical checkpoint, or a
 /// flat `Sequential` file.
 pub fn inspect_model() {
     println!("Model name:");
@@ -25,7 +25,7 @@ pub fn inspect_model() {
     let name = line.trim();
 
     let Some(path) = resolve(name) else {
-        eprintln!("No model named {name:?} found (tried {name:?} and \"models/{name}\")");
+        eprintln!("No model named {name:?} found (tried {name:?} and \"{}/{name}\")", crate::config::MODEL_DIR);
         std::process::exit(2);
     };
     let path = path.to_string_lossy();
@@ -108,7 +108,7 @@ fn resolve(name: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct.to_path_buf());
     }
-    let in_models = Path::new("models").join(name);
+    let in_models = Path::new(crate::config::MODEL_DIR).join(name);
     in_models.is_file().then_some(in_models)
 }
 

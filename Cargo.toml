@@ -43,3 +43,4 @@ cudarc = { version = "0.19.8", default-features = false, features = [
     "f16",
     "dynamic-loading",
 ], optional = true }
+ruzstd = "0.9.1"
