@@ -97,6 +97,7 @@ fn print_v2(path: &str) -> std::io::Result<()> {
                 BlockKind::MLstm { heads, dqk } => {
                     println!("  [{i:>2}] mLSTM  heads={heads} dqk={dqk}")
                 }
+                BlockKind::KronLstm { heads } => println!("  [{i:>2}] KronLSTM  heads={heads}"),
             }
         }
     }

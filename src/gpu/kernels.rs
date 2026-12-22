@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaFunction};
+use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg, sys};
 use cudarc::nvrtc::{CompileOptions, compile_ptx, compile_ptx_with_opts};
 
 /// The whole device source, as one translation unit.
@@ -18,6 +18,7 @@ const SRC: &str = concat!(
     include_str!("cuda/block.cu"),
     include_str!("cuda/mlstm_ops.cu"),
     include_str!("cuda/mlstm_fused.cu"),
+    include_str!("cuda/kron.cu"),
 );
 
 /// Names of every kernel in [`SRC`], loaded into [`Kernels`].
@@ -103,16 +104,34 @@ const NAMES: &[&str] = &[
     "unpack_rows",
     "masked_softmax_ce",
     "masked_softmax_ce_block",
+    "kron_prep_fwd",
+    "kron_pack",
+    "kron_vd_dul",
+    "kron_scan_fwd",
+    "kron_scan_bwd",
+    "kron_out_fwd",
+    "kron_out_bwd",
 ];
 
 /// Kernels compiled with `MMA_TF32` against the real device arch — the ones that
 /// issue `mma.sync`, which does not exist at NVRTC's default target.
+/// [`MMA_NAMES`] kernels launched as programmatic dependents ([`super::pdl`]), whose
+/// driver handles [`Kernels::handle`] gives.
+const PDL_NAMES: &[&str] = &["kron_chunk_out", "kron_bwd_post"];
+
 const MMA_NAMES: &[&str] = &[
+    "kron_pack_mats",
+    "kron_chunk_out",
+    "kron_bwd_post",
     "mlstm_fw_dC_scan",
     "mlstm_fw_parallel",
     "mlstm_bw_dC_scan",
     "mlstm_bw_parallel",
 ];
+
+/// Kernels of the arch module that need thread-block clusters (sm_90 on); absent
+/// below, where callers take a single-block path.
+const CLUSTER_NAMES: &[&str] = &["kron_scan_fwd_cl", "kron_scan_bwd_cl"];
 
 /// Cooperative-launch kernels; need `<cooperative_groups.h>`, so they share the
 /// bf16 module's include-path requirement.
@@ -187,8 +206,66 @@ fn extra_include_dirs(main: &str) -> Vec<String> {
 
 /// All compiled kernels, held by name. Cloneable (each `CudaFunction` is an
 /// `Arc`-backed handle) and cheap to look up.
+/// A driver function handle, as cudarc's [`CudaFunction`] holds it.
+#[derive(Clone, Copy)]
+struct Handle(sys::CUfunction);
+
+// SAFETY: a CUfunction is an immutable driver object, valid from any thread of the
+// context, as cudarc's own `CudaFunction` is.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+/// The driver handle behind `f`, which cudarc keeps to itself: read off the node a
+/// launch of `f` leaves in a throwaway capture, which never runs.
+fn driver_handle(ctx: &Arc<CudaContext>, f: &CudaFunction) -> Result<sys::CUfunction, String> {
+    let fail = |what: &str, r: sys::CUresult| format!("finding a kernel handle: {what}: {r:?}");
+    let stream = ctx.new_stream().map_err(|e| format!("finding a kernel handle: stream: {e:?}"))?;
+    // More zero arguments than any kernel takes; a launch reads as many as it has.
+    let zero = 0u64;
+    let mut lb = stream.launch_builder(f);
+    for _ in 0..64 {
+        lb.arg(&zero);
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // SAFETY: the launch is only recorded into a graph that is destroyed unrun.
+    unsafe {
+        let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+        let r = sys::cuStreamBeginCapture_v2(stream.cu_stream(), mode);
+        if r != sys::CUresult::CUDA_SUCCESS {
+            return Err(fail("begin capture", r));
+        }
+        let launched = lb.launch(cfg);
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = sys::cuStreamEndCapture(stream.cu_stream(), &mut graph);
+        if r != sys::CUresult::CUDA_SUCCESS {
+            return Err(fail("end capture", r));
+        }
+        let mut node: sys::CUgraphNode = std::ptr::null_mut();
+        let mut n = 1usize;
+        let r = sys::cuGraphGetNodes(graph, &mut node, &mut n);
+        let mut params: sys::CUDA_KERNEL_NODE_PARAMS = std::mem::zeroed();
+        let r2 = if r == sys::CUresult::CUDA_SUCCESS && n == 1 {
+            sys::cuGraphKernelNodeGetParams_v2(node, &mut params)
+        } else {
+            r
+        };
+        sys::cuGraphDestroy(graph);
+        launched.map_err(|e| format!("finding a kernel handle: launch: {e:?}"))?;
+        if r2 != sys::CUresult::CUDA_SUCCESS || n != 1 || params.func.is_null() {
+            return Err(fail("kernel node", r2));
+        }
+        Ok(params.func)
+    }
+}
+
 pub struct Kernels {
     funcs: std::collections::HashMap<&'static str, CudaFunction>,
+    /// The driver handles of the [`PDL_NAMES`] that loaded.
+    handles: HashMap<&'static str, Handle>,
     /// Whether [`COOP_NAMES`] were compiled (same include-path requirement as bf16).
     pub has_coop: bool,
     /// Whether [`BF16_NAMES`] were compiled, i.e. whether `<cuda_bf16.h>` was found.
@@ -280,6 +357,7 @@ impl Kernels {
             .map_err(|e| format!("load_module failed: {e:?}"))?;
 
         let mut funcs = HashMap::new();
+        let mut handles = HashMap::new();
         for &name in NAMES {
             let f = base
                 .load_function(name)
@@ -312,6 +390,17 @@ impl Kernels {
                     .load_function(name)
                     .map_err(|e| format!("load_function {name} failed: {e:?}"))?;
                 funcs.insert(name, f);
+            }
+            for &name in PDL_NAMES {
+                handles.insert(name, Handle(driver_handle(ctx, &funcs[name])?));
+            }
+            if major >= 9 {
+                for &name in CLUSTER_NAMES {
+                    let f = module
+                        .load_function(name)
+                        .map_err(|e| format!("load_function {name} failed: {e:?}"))?;
+                    funcs.insert(name, f);
+                }
             }
         }
 
@@ -376,6 +465,7 @@ impl Kernels {
 
         Ok(Self {
             funcs,
+            handles,
             has_bf16,
             slab_bf16,
             has_coop,
@@ -494,6 +584,18 @@ impl Kernels {
         };
         cache.insert(key, f.clone());
         f
+    }
+
+    /// A kernel that may be absent on this device, such as [`CLUSTER_NAMES`].
+    pub fn try_get(&self, name: &str) -> Option<CudaFunction> {
+        self.funcs.get(name).cloned()
+    }
+
+    /// The driver handle of one of the [`PDL_NAMES`], for [`super::pdl::launch`]. It
+    /// is the handle behind [`get`](Self::get)'s function, so attributes set on that
+    /// apply.
+    pub fn handle(&self, name: &str) -> Option<sys::CUfunction> {
+        self.handles.get(name).map(|h| h.0)
     }
 
     /// Look up a kernel by name (panics if it was not in [`NAMES`]).

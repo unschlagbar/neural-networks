@@ -7,8 +7,11 @@ use cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr, ValidAsZeroBits};
 
 use super::{GTensor, Gpu};
 
-/// How many slots the cache holds.
-pub const SLOTS: usize = 10;
+/// How many slots the cache holds. The deepest nesting is a recomputing KronLSTM
+/// backward's scan (`KronLstm::backward_saved`): the rebuilt `xh`, pair matrices and
+/// inverses, `g`, `dxh`, `dytil`, `dg`, `vd`, `pack` and `epk`, under the two its
+/// block holds.
+pub const SLOTS: usize = 12;
 
 /// How many **small** slots the cache holds.
 pub const SMALL_SLOTS: usize = 4;
@@ -46,6 +49,15 @@ pub fn with_bf16_mirror(n: usize) -> usize {
 /// Where the bf16 copy of `n` `f32` states starts, in `f32` elements.
 pub fn bf16_mirror_at(n: usize) -> usize {
     n.next_multiple_of(4)
+}
+
+/// The widest per-chunk temporary of a KronLSTM stage of `rows` split into sequences
+/// of `t` steps, in elements: the pair matrices `[3, B·H, chunks, Lc, Lc]`
+/// (`KronShape::mats_len`), which outgrow the row-wide temporaries at narrow heads.
+pub fn widest_kron(rows: usize, t: usize, heads: usize) -> usize {
+    let t = t.max(1);
+    let lc = super::kron::KRON_CHUNK.min(t);
+    3 * (rows / t).max(1) * heads * t.div_ceil(lc) * lc * lc
 }
 
 /// The widest temporary a stage of `rows` × `hidden` asks for, in elements.

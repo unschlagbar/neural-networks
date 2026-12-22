@@ -28,6 +28,9 @@ fn main() {
 
     let gpu = Gpu::new().expect("gpu");
     let tok = Utf8Tokenizer::new();
+    // PROF_KRON: an all-KronLSTM backbone, 16 heads so a head stays within KRON_MAX_DH.
+    let kron = std::env::var_os("PROF_KRON").is_some();
+    let heads = if kron { 16 } else { 8 };
     let cfg = ModelCfg {
         vocab: tok.vocab_size(),
         hc: CHAR_HIDDEN,
@@ -35,8 +38,8 @@ fn main() {
         enc_blocks: 4,
         bb_blocks: WORD_BLOCKS,
         dec_blocks: 4,
-        heads: 8,
-        dqk: WORD_HIDDEN / 8,
+        heads,
+        dqk: WORD_HIDDEN / heads,
         w_token: neural_networks::tokenizer_utf8::W_TOKEN as usize,
         cap: 30.0,
     };
@@ -66,7 +69,11 @@ fn main() {
     }
     println!("window: {} words, {} tokens", spans.len(), tokens.len());
 
-    let mut model = Hierarchical::new(&gpu, cfg);
+    let mut layout = neural_networks::checkpoint::Layout::standard(&cfg);
+    if kron {
+        layout.backbone = vec![neural_networks::checkpoint::BlockKind::KronLstm { heads }; cfg.bb_blocks];
+    }
+    let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
     let mut opt = AdamCfg::new(3e-4, 0.01);
 
     for _ in 0..warmup {

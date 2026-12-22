@@ -17,12 +17,13 @@ const RESULTS: &str = "logs/tiny_results.csv";
 
 /// The model and block layout an `Arch` of `config::tiny` describes.
 pub fn tiny_model(arch: &tiny::Arch, vocab: usize, w_token: usize) -> (ModelCfg, Layout) {
-    let stage = |spec: &str, m: BlockKind| -> Vec<BlockKind> {
+    let stage = |spec: &str, m: BlockKind, heads: usize| -> Vec<BlockKind> {
         spec.chars()
             .map(|c| match c {
                 's' => BlockKind::SLstm,
                 'm' => m,
-                _ => panic!("config::tiny: block '{c}' in \"{spec}\", use 's' or 'm'"),
+                'k' => BlockKind::KronLstm { heads },
+                _ => panic!("config::tiny: block '{c}' in \"{spec}\", use 's', 'm' or 'k'"),
             })
             .collect()
     };
@@ -35,9 +36,9 @@ pub fn tiny_model(arch: &tiny::Arch, vocab: usize, w_token: usize) -> (ModelCfg,
         dqk: arch.word_hidden / arch.word_heads,
     };
     let layout = Layout {
-        encoder: stage(arch.encoder, char_m),
-        backbone: stage(arch.backbone, word_m),
-        decoder: stage(arch.decoder, char_m),
+        encoder: stage(arch.encoder, char_m, CHAR_HEADS),
+        backbone: stage(arch.backbone, word_m, arch.word_heads),
+        decoder: stage(arch.decoder, char_m, CHAR_HEADS),
     };
     let cfg = ModelCfg {
         hc: arch.char_hidden,
@@ -54,7 +55,11 @@ pub fn tiny_model(arch: &tiny::Arch, vocab: usize, w_token: usize) -> (ModelCfg,
 
 fn blocks(b: &[BlockKind]) -> String {
     b.iter()
-        .map(|k| if matches!(k, BlockKind::SLstm) { 's' } else { 'm' })
+        .map(|k| match k {
+            BlockKind::SLstm => 's',
+            BlockKind::MLstm { .. } => 'm',
+            BlockKind::KronLstm { .. } => 'k',
+        })
         .collect()
 }
 

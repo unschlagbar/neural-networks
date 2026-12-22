@@ -27,6 +27,9 @@ impl AnyBlock {
             BlockKind::MLstm { heads, dqk } => {
                 AnyBlock::M(MLstmBlock::new_mlstm(h, up_of(h), heads, dqk))
             }
+            BlockKind::KronLstm { .. } => {
+                panic!("the CPU trainer has no KronLSTM; train it on the GPU, sample it with `hs`")
+            }
         }
     }
 

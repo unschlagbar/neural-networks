@@ -103,6 +103,11 @@ pub fn train_hierarchical_gpu(model_path: &str, stage: Stage) {
         );
     }
 
+    // A TinyStories model's frames fit on the device many times over; offloading them
+    // only costs PCIe time.
+    if is_tiny {
+        model.set_offload(&gpu, false);
+    }
     let cursor = model.progress.get::<PretrainProgress>();
     let corpus_root = if is_tiny {
         tiny::TRAIN.to_string()

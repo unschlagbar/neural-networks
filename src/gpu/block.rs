@@ -42,10 +42,12 @@ pub mod phase {
         SlstmCopyBwd = 9,
         SlstmGemmBwd = 10,
         SlstmLoopBwd = 11,
+        KronCellFwd = 12,
+        KronCellBwd = 13,
     }
 
     impl Bucket {
-        pub const COUNT: usize = 12;
+        pub const COUNT: usize = 14;
         pub const ALL: [(Bucket, &'static str); Self::COUNT] = [
             (Bucket::SlstmCellFwd, "sLSTM cell"),
             (Bucket::SlstmCellBwd, "sLSTM cell"),
@@ -59,6 +61,8 @@ pub mod phase {
             (Bucket::SlstmCopyBwd, "sLSTM copies"),
             (Bucket::SlstmGemmBwd, "sLSTM gemm"),
             (Bucket::SlstmLoopBwd, "sLSTM T-loop"),
+            (Bucket::KronCellFwd, "KronLSTM cell"),
+            (Bucket::KronCellBwd, "KronLSTM cell"),
         ];
     }
 
@@ -128,6 +132,7 @@ pub enum CarriedState {
     None,
     Mlstm(Option<ops::MlstmState>),
     Slstm([GTensor<f32>; 4]),
+    Kron(Option<GTensor<f32>>),
 }
 
 pub trait Cell {
@@ -656,7 +661,7 @@ impl<C: Cell> Block<C> {
     /// Whether this block's calls can run inside a backbone sweep graph.
     pub fn graphable(&self) -> bool {
         self.cell.graphable()
-            && matches!(self.frames, FrameStack::Offload(_))
+            && matches!(self.frames, FrameStack::Offload(_) | FrameStack::Resident(_))
             && !self.forward_only
             && !phase::enabled()
     }
@@ -665,6 +670,7 @@ impl<C: Cell> Block<C> {
     /// block's flags and its cell's (see [`Cell::graph_parts`]).
     pub fn sweep_parts(&self, gpu: &Gpu, backward: bool, out: &mut Vec<u64>) {
         out.extend([u64::from(self.recompute_ffn), u64::from(self.recompute_mixed), u64::from(self.narrow)]);
+        self.frames.graph_parts(gpu, out);
         self.cell.graph_parts(gpu, backward, out);
     }
 

@@ -135,9 +135,27 @@ struct MLstm {
     gamma: Vec<f32>,
 }
 
+/// KronLSTM (arXiv 2610.26834), the step-by-step twin of `gpu::kron`.
+pub(crate) struct KronLstm {
+    heads: usize,
+    dh: usize,
+    /// `→ q ‖ k ‖ v ‖ o`
+    qkvo: Linear,
+    /// `→ β ‖ c` logits, one per head
+    bc: Linear,
+    /// The decay's low-rank pair, `f2(f1(x))`.
+    f1: Linear,
+    f2: Linear,
+    out: Linear,
+    gamma: Vec<f32>,
+    /// `[heads]`
+    a_log: Vec<f32>,
+}
+
 enum Cell {
     S(SLstm),
     M(MLstm),
+    K(KronLstm),
 }
 
 /// One block's recurrent state for `rows` independent sequences.
@@ -153,6 +171,8 @@ enum State {
         n: Vec<f32>,
         m: Vec<f32>,
     },
+    /// `[rows, heads, dh, dh]`, rows of each matrix along the key.
+    K { s: Vec<f32> },
 }
 
 impl SLstm {
@@ -255,6 +275,106 @@ impl MLstm {
     }
 }
 
+impl KronLstm {
+    /// Read from its tensors in `param_slots` order, `next(dims)` giving each one.
+    pub(crate) fn read(
+        h: usize,
+        heads: usize,
+        next: &mut impl FnMut(&[usize]) -> io::Result<Vec<f32>>,
+    ) -> io::Result<Self> {
+        let dh = h / heads;
+        let mut linear = |inp: usize, out: usize| -> io::Result<Linear> {
+            Ok(Linear {
+                inp,
+                out,
+                w: next(&[inp, out])?,
+                b: next(&[out])?,
+            })
+        };
+        let (qkvo, bc, f1, f2, out) = (
+            linear(h, 4 * h)?,
+            linear(h, 2 * heads)?,
+            linear(h, dh)?,
+            linear(dh, h)?,
+            linear(h, h)?,
+        );
+        Ok(Self {
+            heads,
+            dh,
+            qkvo,
+            bc,
+            f1,
+            f2,
+            out,
+            gamma: next(&[h])?,
+            a_log: next(&[heads])?,
+        })
+    }
+
+    pub(crate) fn state_len(&self) -> usize {
+        self.heads * self.dh * self.dh
+    }
+
+    /// One step of `rows` independent sequences; `s` holds `rows · state_len()`.
+    pub(crate) fn step(&self, x: &[f32], rows: usize, s: &mut [f32], y: &mut [f32]) {
+        let (heads, dh) = (self.heads, self.dh);
+        let d = heads * dh;
+        let mut proj = vec![0.0; rows * 4 * d];
+        self.qkvo.forward(x, rows, &mut proj);
+        let mut bc = vec![0.0; rows * 2 * heads];
+        self.bc.forward(x, rows, &mut bc);
+        let mut low = vec![0.0; rows * dh];
+        self.f1.forward(x, rows, &mut low);
+        let mut fpre = vec![0.0; rows * d];
+        self.f2.forward(&low, rows, &mut fpre);
+
+        let unit = |v: &[f32]| -> Vec<f32> {
+            let inv = 1.0 / (sum_sq(v) + 1e-6).sqrt();
+            v.iter().map(|x| x * inv).collect()
+        };
+        let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+        let mut hcat = vec![0.0; rows * d];
+        for r in 0..rows {
+            let p = &proj[r * 4 * d..(r + 1) * 4 * d];
+            for hh in 0..heads {
+                let at = |part: usize| &p[part * d + hh * dh..part * d + (hh + 1) * dh];
+                let (q, k, v) = (unit(at(0)), unit(at(1)), unit(at(2)));
+                let beta = sigmoid(bc[r * 2 * heads + hh]);
+                let c = sigmoid(bc[r * 2 * heads + heads + hh]);
+                let a = self.a_log[hh].exp();
+                let f = &fpre[r * d + hh * dh..r * d + (hh + 1) * dh];
+                let sm = &mut s[(r * heads + hh) * dh * dh..(r * heads + hh + 1) * dh * dh];
+                let mut read = 0.0;
+                for (i, row) in sm.chunks_mut(dh).enumerate() {
+                    let decay = (-a * softplus(f[i])).exp();
+                    let mut rv = 0.0;
+                    for (e, &vj) in row.iter_mut().zip(&v) {
+                        *e *= decay;
+                        rv = e.algebraic_mul(vj).algebraic_add(rv);
+                    }
+                    read += k[i] * rv;
+                }
+                let u = c - beta * read;
+                let out = &mut hcat[r * d + hh * dh..r * d + (hh + 1) * dh];
+                out.fill(0.0);
+                for (i, row) in sm.chunks_mut(dh).enumerate() {
+                    let (uk, qi) = (u * k[i], q[i]);
+                    for ((e, &vj), o) in row.iter_mut().zip(&v).zip(out.iter_mut()) {
+                        *e = uk.mul_add(vj, *e);
+                        *o = qi.algebraic_mul(*e).algebraic_add(*o);
+                    }
+                }
+            }
+            let hr = &mut hcat[r * d..(r + 1) * d];
+            rms_norm(hr, &self.gamma, dh);
+            for (hv, &ov) in hr.iter_mut().zip(&p[3 * d..]) {
+                *hv *= sigmoid(ov);
+            }
+        }
+        self.out.forward(&hcat, rows, y);
+    }
+}
+
 /// Pre-norm residual block: `z = x + cell(norm1(x))`, `y = z + SwiGLU(norm2(z))`.
 /// The sLSTM's post-cell norm is part of its [`SLstm::step`].
 struct Block {
@@ -285,6 +405,7 @@ impl Block {
                 n: z(c.heads * c.dqk),
                 m: z(c.heads),
             },
+            Cell::K(k) => State::K { s: z(k.state_len()) },
         }
     }
 
@@ -297,6 +418,10 @@ impl Block {
         match &self.cell {
             Cell::S(s) => s.step(&xn, rows, st, &mut cell),
             Cell::M(m) => m.step(&xn, rows, st, &mut cell),
+            Cell::K(k) => {
+                let State::K { s } = st else { unreachable!() };
+                k.step(&xn, rows, s, &mut cell)
+            }
         }
         for (z, c) in x.iter_mut().zip(&cell) {
             *z += c;
@@ -368,6 +493,7 @@ impl Load {
                 out: self.linear(h, h)?,
                 gamma: self.next(&[h])?,
             }),
+            BlockKind::KronLstm { heads } => Cell::K(KronLstm::read(h, heads, &mut |d| self.next(d))?),
         };
         Ok(Block {
             norm1,

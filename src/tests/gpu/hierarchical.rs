@@ -320,6 +320,16 @@ fn state_distillation_pulls_the_backbone_context_towards_the_teacher() {
 /// decoder's slot 0, the [W]-step readout, masked CE and AdamW across stages.
 #[test]
 fn hierarchical_memorizes_and_checkpoints() {
+    memorizes_and_checkpoints(false);
+}
+
+/// The same with a KronLSTM in the backbone and as the decoder's block.
+#[test]
+fn hierarchical_memorizes_and_checkpoints_kron() {
+    memorizes_and_checkpoints(true);
+}
+
+fn memorizes_and_checkpoints(kron: bool) {
     let Some(gpu) = super::super::test_gpu() else {
         return;
     };
@@ -338,6 +348,10 @@ fn hierarchical_memorizes_and_checkpoints() {
     // A mixed backbone, so the checkpoint has to carry more than the config.
     let mut layout = Layout::standard(&cfg);
     layout.backbone[0] = BlockKind::SLstm;
+    if kron {
+        layout.backbone[1] = BlockKind::KronLstm { heads: cfg.heads };
+        layout.decoder[0] = BlockKind::KronLstm { heads: crate::checkpoint::CHAR_HEADS };
+    }
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
 
     let tokens = vec![1usize, 2, 3, 4, 5, 6, 7, 1, 2, 3];
@@ -361,7 +375,7 @@ fn hierarchical_memorizes_and_checkpoints() {
         "decode loss did not fall: {first} -> {last}"
     );
 
-    let path = std::env::temp_dir().join("gpu_hier_test.ckpt");
+    let path = std::env::temp_dir().join(format!("gpu_hier_test_{kron}.ckpt"));
     let path = path.to_str().unwrap();
     model.seen.add_pretrain(tokens.len(), words.len());
     model.seen.add_sft(10, 4, 6, 2);
@@ -635,7 +649,7 @@ fn chunked_vs_unchunked(nwords: usize, chunk: usize) {
 /// exactly as one long window decodes its tail.
 #[test]
 fn carried_window_decodes_like_one_long_window() {
-    carry_vs_long_window(usize::MAX);
+    carry_vs_long_window(usize::MAX, false);
 }
 
 /// The same with a backbone chunked *inside* each window, which is the shape the
@@ -643,7 +657,14 @@ fn carried_window_decodes_like_one_long_window() {
 /// are already carrying across chunk borders of their own.
 #[test]
 fn carried_window_decodes_like_one_long_window_chunked() {
-    carry_vs_long_window(8);
+    carry_vs_long_window(8, false);
+}
+
+/// The carried window with KronLSTM blocks in every stage, chunked so a call
+/// starts inside a carried sweep.
+#[test]
+fn carried_window_decodes_like_one_long_window_kron() {
+    carry_vs_long_window(8, true);
 }
 
 /// Rows handed in that are exactly what the text encoder makes decode the
@@ -763,7 +784,7 @@ fn a_stashed_window_in_between_leaves_the_carry_alone() {
     );
 }
 
-fn carry_vs_long_window(chunk: usize) {
+fn carry_vs_long_window(chunk: usize, kron: bool) {
     let Some(gpu) = super::super::test_gpu() else {
         return;
     };
@@ -797,9 +818,9 @@ fn carry_vs_long_window(chunk: usize) {
         })
         .collect();
 
-    let seed = std::env::temp_dir().join(format!("gpu_window_carry_seed_{chunk}.hier"));
+    let seed = std::env::temp_dir().join(format!("gpu_window_carry_seed_{chunk}_{kron}.hier"));
     let seed = seed.to_str().unwrap();
-    Hierarchical::new(&gpu, cfg)
+    Hierarchical::with_layout(&gpu, cfg, layout_of(&cfg, kron))
         .save(&gpu, seed)
         .expect("save seed");
     let fresh = || {
@@ -839,7 +860,7 @@ fn carry_vs_long_window(chunk: usize) {
 /// holding that document alone does.
 #[test]
 fn packed_document_decodes_like_its_own_window() {
-    packed_vs_own_window(usize::MAX);
+    packed_vs_own_window(usize::MAX, false);
 }
 
 /// The same with the backbone chunked, the shape the real config runs: the border
@@ -847,10 +868,36 @@ fn packed_document_decodes_like_its_own_window() {
 /// the chunks are short enough that the sLSTM takes its per-step loop.
 #[test]
 fn packed_document_decodes_like_its_own_window_chunked() {
-    packed_vs_own_window(8);
+    packed_vs_own_window(8, false);
 }
 
-fn packed_vs_own_window(chunk: usize) {
+/// A packed document restarts KronLSTM blocks too, unchunked and chunked.
+#[test]
+fn packed_document_decodes_like_its_own_window_kron() {
+    packed_vs_own_window(usize::MAX, true);
+    packed_vs_own_window(8, true);
+}
+
+/// The standard layout, or with `kron` every mLSTM swapped for a KronLSTM of the
+/// same heads.
+fn layout_of(cfg: &ModelCfg, kron: bool) -> Layout {
+    let mut layout = Layout::standard(cfg);
+    if kron {
+        for b in layout
+            .encoder
+            .iter_mut()
+            .chain(&mut layout.backbone)
+            .chain(&mut layout.decoder)
+        {
+            if let BlockKind::MLstm { heads, .. } = *b {
+                *b = BlockKind::KronLstm { heads };
+            }
+        }
+    }
+    layout
+}
+
+fn packed_vs_own_window(chunk: usize, kron: bool) {
     let Some(gpu) = super::super::test_gpu() else {
         return;
     };
@@ -884,9 +931,9 @@ fn packed_vs_own_window(chunk: usize) {
         })
         .collect();
 
-    let seed = std::env::temp_dir().join(format!("gpu_packed_docs_seed_{chunk}.hier"));
+    let seed = std::env::temp_dir().join(format!("gpu_packed_docs_seed_{chunk}_{kron}.hier"));
     let seed = seed.to_str().unwrap();
-    Hierarchical::new(&gpu, cfg)
+    Hierarchical::with_layout(&gpu, cfg, layout_of(&cfg, kron))
         .save(&gpu, seed)
         .expect("save seed");
     let fresh = || {

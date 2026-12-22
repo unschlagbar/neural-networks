@@ -20,7 +20,8 @@ use super::word_groups::{
     DecGroup, DecoderGroups, EncoderGroups, GroupIds, max_group_rows, rectangles,
 };
 use super::{
-    Buf, GTensor, Gpu, linear::Linear, mlstm::MLstm, ops, rms_norm::RmsNorm, slstm::SLstm,
+    Buf, GTensor, Gpu, kron::KronLstm, linear::Linear, mlstm::MLstm, ops, rms_norm::RmsNorm,
+    slstm::SLstm,
 };
 use crate::checkpoint::{self, BlockKind, Layout, Seen};
 use crate::config::{
@@ -91,8 +92,8 @@ pub struct WordEncoder {
 }
 
 /// A residual block of `kind` at `width`, randomly initialized. `resid` scales the
-/// mLSTM's output projection and the block's down projection (the backbone's
-/// depth-scaled init); the sLSTM cell has no such scale.
+/// mLSTM's and KronLSTM's output projection and the block's down projection (the
+/// backbone's depth-scaled init); the sLSTM cell has no such scale.
 fn new_block(gpu: &Gpu, kind: BlockKind, width: usize, resid: Option<f32>) -> Box<dyn BlockLike> {
     let up = up_of(width);
     match (kind, resid) {
@@ -108,6 +109,16 @@ fn new_block(gpu: &Gpu, kind: BlockKind, width: usize, resid: Option<f32>) -> Bo
             up,
             MLstm::new_rand(gpu, width, width, heads, dqk),
         )),
+        (BlockKind::KronLstm { heads }, resid) => {
+            let scale = resid.unwrap_or(1.0);
+            Box::new(Block::from_cell_scaled(
+                gpu,
+                width,
+                up,
+                KronLstm::new_rand(gpu, width, width, heads, scale),
+                scale,
+            ))
+        }
         (BlockKind::MLstm { heads, dqk }, Some(scale)) => {
             let mut cell = crate::cpu::MLstm::new(width, width, heads, dqk);
             cell.w_out.data.iter_mut().for_each(|w| *w *= scale);
@@ -1505,6 +1516,31 @@ impl Hierarchical {
                 enc_dqk,
                 self.cfg.vocab,
             ))
+            .max(self.kron_temp_elems(enc_rows, bb_rows))
+    }
+
+    /// The widest KronLSTM per-chunk temporary of any stage ([`temp::widest_kron`]):
+    /// the backbone runs one sequence of up to `bb_rows` words, the char stages
+    /// groups of `enc_rows` rows of up to `MAX_WORD_BYTES + 1` steps.
+    fn kron_temp_elems(&self, enc_rows: usize, bb_rows: usize) -> usize {
+        let heads = |blocks: &[BlockKind]| {
+            blocks
+                .iter()
+                .filter_map(|k| match k {
+                    BlockKind::KronLstm { heads } => Some(*heads),
+                    _ => None,
+                })
+                .max()
+        };
+        let bb = heads(&self.layout.backbone).map_or(0, |h| temp::widest_kron(bb_rows, bb_rows, h));
+        let char_heads = heads(&self.layout.encoder).max(heads(&self.layout.decoder));
+        let chars = char_heads.map_or(0, |h| {
+            (1..=crate::config::MAX_WORD_BYTES + 1)
+                .map(|t| temp::widest_kron(enc_rows, t, h))
+                .max()
+                .unwrap_or(0)
+        });
+        bb.max(chars)
     }
 
     /// `f32` elements per **chunk-state** temp slot. See [`temp::widest_chunk`].
@@ -1901,9 +1937,7 @@ impl Hierarchical {
         if !backward && lens.iter().sum::<usize>() > self.sweep_shape.iter().sum::<usize>() {
             self.sweep_shape.clone_from(&lens);
         }
-        if self.offload.is_none()
-            || lens != self.sweep_shape
-            || !self.bb_blocks.iter().all(|b| b.graphable())
+        if lens != self.sweep_shape || !self.bb_blocks.iter().all(|b| b.graphable())
         {
             return graph::Plan::Eager;
         }
@@ -1927,11 +1961,9 @@ impl Hierarchical {
         parts.extend(spans.iter().flat_map(|s| [s.c0 as u64, s.len as u64]));
         parts.push(self.reset_mask.as_ref().map_or(0, |m| m.1));
         parts.extend(cache.temps.signature());
-        self.offload
-            .as_ref()
-            .expect("checked above")
-            .borrow()
-            .graph_parts(&mut parts);
+        if let Some(off) = &self.offload {
+            off.borrow().graph_parts(&mut parts);
+        }
         for b in &self.bb_blocks {
             b.sweep_parts(gpu, backward, &mut parts);
         }
@@ -1945,7 +1977,12 @@ impl Hierarchical {
         if matches!(plan, graph::Plan::Eager) {
             return body(self);
         }
-        let off = self.offload.clone().expect("sweep graphs need the offload");
+        let Some(off) = self.offload.clone() else {
+            let mut graphs = mem::take(&mut self.sweep_graphs);
+            graphs.run(gpu, plan, || body(self));
+            self.sweep_graphs = graphs;
+            return;
+        };
         off.borrow_mut().sweep_begin(gpu);
         off.borrow_mut()
             .set_dry(matches!(plan, graph::Plan::Replay(_)));

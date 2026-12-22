@@ -108,6 +108,8 @@ pub const CHAR_HEADS: usize = 16;
 pub enum BlockKind {
     SLstm,
     MLstm { heads: usize, dqk: usize },
+    /// KronLSTM (arXiv 2610.26834), head width `hidden / heads`.
+    KronLstm { heads: usize },
 }
 
 impl BlockKind {
@@ -115,6 +117,7 @@ impl BlockKind {
         let (tag, args): (u8, &[usize]) = match self {
             BlockKind::SLstm => (0, &[]),
             BlockKind::MLstm { heads, dqk } => (1, &[heads, dqk]),
+            BlockKind::KronLstm { heads } => (2, &[heads]),
         };
         w.write_all(&[tag, args.len() as u8])?;
         for &a in args {
@@ -131,6 +134,7 @@ impl BlockKind {
         match (tag, args.as_slice()) {
             (0, []) => Ok(BlockKind::SLstm),
             (1, &[heads, dqk]) => Ok(BlockKind::MLstm { heads, dqk }),
+            (2, &[heads]) => Ok(BlockKind::KronLstm { heads }),
             _ => Err(invalid(format!("unknown block kind {tag} with {n} arguments"))),
         }
     }
@@ -168,7 +172,8 @@ impl Layout {
     }
 
     /// Whether the model can run this layout under `cfg`: the block counts agree,
-    /// and every mLSTM has the heads and `dqk` its stage's scratch is sized for.
+    /// and every mLSTM (heads and `dqk`) and KronLSTM (heads) matches what its stage's
+    /// scratch is sized for.
     pub fn check(&self, cfg: &ModelCfg) -> Result<(), String> {
         let char_m = (CHAR_HEADS, cfg.hc / CHAR_HEADS);
         for (name, blocks, n, m) in [
@@ -186,6 +191,14 @@ impl Layout {
                     return Err(format!(
                         "{name} block {i}: mLSTM with {heads} heads x {dqk}, the stage runs {} x {}",
                         m.0, m.1
+                    ));
+                }
+                if let BlockKind::KronLstm { heads } = *b
+                    && heads != m.0
+                {
+                    return Err(format!(
+                        "{name} block {i}: KronLSTM with {heads} heads, the stage runs {}",
+                        m.0
                     ));
                 }
             }

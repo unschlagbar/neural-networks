@@ -18,11 +18,13 @@ pub mod graph;
 pub mod gtensor;
 pub mod hierarchical;
 pub mod kernels;
+pub mod kron;
 pub mod linear;
 pub mod lm;
 pub mod mlstm;
 pub mod offload;
 pub mod ops;
+pub mod pdl;
 pub mod profile;
 pub mod rms_norm;
 pub mod slstm;
@@ -77,6 +79,10 @@ pub struct Gpu {
     /// per tile folds the bands. All-zero between launches; shared by clones, which
     /// is sound because they share `stream` too.
     pub col_sum_tickets: Arc<cudarc::driver::CudaSlice<u32>>,
+    /// Per-chunk ready counts a producer kernel raises for the programmatic
+    /// dependent running beside it (see [`pdl`]). Zeroed before each producer, and
+    /// one pair runs at a time, so every pair shares them.
+    pub chunk_tickets: Arc<cudarc::driver::CudaSlice<u32>>,
     /// cuBLAS's workspace, set once. Without one cuBLAS allocates its own on use,
     /// which puts allocation nodes into captured graphs.
     pub blas_workspace: Arc<cudarc::driver::CudaSlice<u8>>,
@@ -148,6 +154,9 @@ impl Gpu {
         let col_sum_tickets = stream
             .alloc_zeros::<u32>(ops::COL_SUM_TICKETS)
             .map_err(|e| format!("allocating col_sum tickets failed: {e:?}"))?;
+        let chunk_tickets = stream
+            .alloc_zeros::<u32>(pdl::CHUNK_TICKETS)
+            .map_err(|e| format!("allocating chunk tickets failed: {e:?}"))?;
         let blas_workspace = unsafe { stream.alloc::<u8>(BLAS_WORKSPACE) }
             .map_err(|e| format!("allocating the cuBLAS workspace failed: {e:?}"))?;
         set_blas_workspace(&blas, &blas_workspace, &stream)?;
@@ -162,6 +171,7 @@ impl Gpu {
             sm_count,
             regs_per_sm,
             col_sum_tickets: Arc::new(col_sum_tickets),
+            chunk_tickets: Arc::new(chunk_tickets),
         })
     }
 }

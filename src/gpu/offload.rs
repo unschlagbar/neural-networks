@@ -126,6 +126,16 @@ impl FrameStack {
         }
     }
 
+    /// The device buffers of a resident stack, which a captured sweep addresses. An
+    /// offloaded stack's are the [`Offload`]'s.
+    pub fn graph_parts(&self, gpu: &Gpu, out: &mut Vec<u64>) {
+        use cudarc::driver::DevicePtr;
+        if let FrameStack::Resident(r) = self {
+            out.push(r.depth as u64);
+            out.extend(r.bufs.iter().flat_map(|b| [b.device_ptr(&gpu.stream).0, b.len() as u64]));
+        }
+    }
+
     /// The forward that filled the last pushed frame has been issued.
     pub fn pushed(&mut self, gpu: &Gpu) {
         if let FrameStack::Offload(o) = self {
@@ -240,8 +250,10 @@ impl ResidentFrames {
     }
 }
 
-/// Device slots in the offload ring.
-pub const RING_SLOTS: usize = 3;
+/// Device slots in the offload ring. At the 1B backbone a frame's D2H (~1.7 ms at the
+/// ~32 GB/s the link gives under load) outlasts a block's forward (~1.5 ms): six slots
+/// let the forward run ahead of the copies, and the last six frames never leave.
+pub const RING_SLOTS: usize = 6;
 
 /// One device slot of the ring.
 struct Slot {
