@@ -1,7 +1,7 @@
 //! Batched head-wise RMSNorm: RMS normalization applied independently to each
 //! head-slice of a `[B, d]` row.
 
-use crate::cpu::ops;
+use crate::cpu::ops::GroupRms;
 use crate::tensor::Tensor;
 
 const EPS: f32 = 1e-6;
@@ -48,7 +48,11 @@ impl HeadwiseRmsNorm {
             "HeadwiseRmsNorm::forward — width mismatch"
         );
         // Head-wise RMSNorm is the grouped case with one group per head.
-        let fwd = ops::rms_norm_forward(x, &self.gamma, self.dhv, EPS);
+        let fwd = GroupRms {
+            gamma: &self.gamma,
+            group: self.dhv,
+        }
+        .forward(x, EPS);
         self.x_hat = fwd.x_hat;
         self.inv_rms = fwd.inv_rms;
         fwd.out
@@ -61,14 +65,11 @@ impl HeadwiseRmsNorm {
             self.d(),
             "HeadwiseRmsNorm::backward — width mismatch"
         );
-        ops::rms_norm_backward(
-            dy,
-            &self.x_hat,
-            &self.inv_rms,
-            &self.gamma,
-            &mut self.dgamma,
-            self.dhv,
-        )
+        GroupRms {
+            gamma: &self.gamma,
+            group: self.dhv,
+        }
+        .backward(dy, &self.x_hat, &self.inv_rms, &mut self.dgamma)
     }
 
     pub fn zero_grad(&mut self) {

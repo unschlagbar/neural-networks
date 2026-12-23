@@ -23,14 +23,14 @@ fn main() {
 fn main() {
     use std::time::{Duration, Instant};
 
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::{
         BACKBONE_CHUNK, BATCH_SIZE, CARRY_WINDOW_STATE, GRAD_CLIP_NORM, LR, MAX_WINDOW_TOKENS,
         MIN_WORDS_PER_SEQ, WORDS_PER_SEQ,
     };
     use neural_networks::cpu::optim::AdamCfg;
     use neural_networks::gpu::Gpu;
-    use neural_networks::gpu::arena::hash_words;
+    use neural_networks::gpu::arena::FoldWords;
     use neural_networks::gpu::hierarchical::{Hierarchical, ModelCfg};
     use neural_networks::tokenizer_utf8::Utf8Tokenizer;
 
@@ -85,7 +85,7 @@ fn main() {
         Ok(p) => p,
         Err(_) => {
             let mut key = 0;
-            hash_words(&mut key, format!("{cfg:?}").bytes().map(u64::from));
+            key.fold_words(format!("{cfg:?}").bytes().map(u64::from));
             let p = tmp.join(format!("gpu_bench_init_{key:016x}")).display().to_string();
             if !std::path::Path::new(&p).exists() {
                 Hierarchical::new(&gpu, cfg).save(&gpu, &p).expect("save initial weights");
@@ -105,7 +105,7 @@ fn main() {
         "{start}|{corpus}|{}|{BATCH_SIZE}|{LR}|{GRAD_CLIP_NORM}|{CARRY_WINDOW_STATE}|{BACKBONE_CHUNK}",
         windows.len()
     );
-    hash_words(&mut key, what.bytes().map(u64::from));
+    key.fold_words(what.bytes().map(u64::from));
     let ref_path = tmp.join(format!("gpu_bench_ref_{key:016x}.txt"));
     let reference: Vec<u64> = match std::fs::read_to_string(&ref_path) {
         Ok(s) if !record => s.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect(),
@@ -146,14 +146,14 @@ fn main() {
             self.ran_prev = true;
             let loss = model.forward_backward(gpu, tokens, words);
             self.last_loss = loss;
-            hash_words(&mut self.chain, [loss.to_bits() as u64, model.last_word_loss().to_bits() as u64].into_iter());
+            self.chain.fold_words([loss.to_bits() as u64, model.last_word_loss().to_bits() as u64].into_iter());
             self.window_count += 1;
             if self.at_step() {
                 self.opt.t += 1;
                 let batch = BATCH_SIZE as f32;
                 model.clip_grad_norm(gpu, GRAD_CLIP_NORM * batch);
                 let norm = model.grad_norm(gpu);
-                hash_words(&mut self.chain, std::iter::once(norm.to_bits() as u64));
+                self.chain.fold_words(std::iter::once(norm.to_bits() as u64));
                 model.step(gpu, &self.opt);
             }
             self.cursor += 1;
@@ -164,7 +164,7 @@ fn main() {
                 self.passes += 1;
                 let t = Instant::now();
                 let state = model.state_hash(gpu);
-                hash_words(&mut self.chain, std::iter::once(state));
+                self.chain.fold_words(std::iter::once(state));
                 paused = t.elapsed();
                 println!("  pass {} done: state hash {state:016x}, chain {:016x}", self.passes, self.chain);
             }

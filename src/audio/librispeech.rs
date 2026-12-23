@@ -130,8 +130,8 @@ impl LibriSpeech {
         let align_root = root.join("alignments").join(split);
         let written = Self::written(&root.join("pc").join(format!("{split}.json")));
         let mut utterances = Vec::new();
-        for speaker in sorted_dirs(&audio_root)? {
-            for chapter in sorted_dirs(&speaker)? {
+        for speaker in audio_root.sorted_dirs()? {
+            for chapter in speaker.sorted_dirs()? {
                 let mut flacs: Vec<PathBuf> = fs::read_dir(&chapter)?
                     .filter_map(|e| e.ok().map(|e| e.path()))
                     .filter(|p| p.extension().is_some_and(|e| e == "flac"))
@@ -167,9 +167,9 @@ impl LibriSpeech {
         };
         text.lines()
             .filter_map(|line| {
-                let path = crate::sft::json_string_field(line, "audio_filepath")?;
+                let path = crate::post::json::Json(line).string("audio_filepath")?;
                 let id = Path::new(&path).file_stem()?.to_string_lossy().into_owned();
-                Some((id, crate::sft::json_string_field(line, "text")?))
+                Some((id, crate::post::json::Json(line).string("text")?))
             })
             .collect()
     }
@@ -182,13 +182,20 @@ impl LibriSpeech {
     }
 }
 
-fn sorted_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut out: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    out.sort();
-    Ok(out)
+trait SubDirs {
+    /// The directories directly inside, in name order.
+    fn sorted_dirs(&self) -> io::Result<Vec<PathBuf>>;
+}
+
+impl SubDirs for Path {
+    fn sorted_dirs(&self) -> io::Result<Vec<PathBuf>> {
+        let mut out: Vec<PathBuf> = fs::read_dir(self)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        out.sort();
+        Ok(out)
+    }
 }
 
 /// The slice of Praat's long TextGrid format that MFA writes.

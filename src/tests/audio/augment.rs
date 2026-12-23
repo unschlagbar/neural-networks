@@ -1,4 +1,5 @@
 use super::*;
+use crate::tensor::FloatSlice;
 
 #[test]
 fn a_room_keeps_the_direct_sound_first_and_the_length() {
@@ -37,7 +38,7 @@ fn noise_lands_at_the_drawn_snr() {
     let mut noisy = speech.clone();
     aug.apply(&mut noisy);
     let noise: Vec<f32> = noisy.iter().zip(&speech).map(|(a, b)| a - b).collect();
-    let snr = 20.0 * (rms(&speech) / rms(&noise)).log10();
+    let snr = 20.0 * (speech.rms() / noise.rms()).log10();
     assert!((snr - 10.0).abs() < 0.1, "SNR {snr}");
 }
 
@@ -64,7 +65,7 @@ fn the_noise_floor_stays_below_quiet_speech() {
     let mut heard = speech.clone();
     aug.apply(&mut heard);
     let floor: Vec<f32> = heard.iter().zip(&speech).map(|(a, b)| a - b).collect();
-    let below = 20.0 * (rms(&speech) / rms(&floor)).log10();
+    let below = 20.0 * (speech.rms() / floor.rms()).log10();
     assert!(
         (below - 15.0).abs() < 0.3,
         "floor {below} dB below the speech"

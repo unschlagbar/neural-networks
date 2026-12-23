@@ -1,4 +1,5 @@
 use super::*;
+use super::file::CHUNK;
 
 fn cfg() -> ModelCfg {
     ModelCfg {
@@ -49,7 +50,7 @@ fn round_trip_is_bit_exact() {
     w.tensor(&[1, 3], &b).unwrap();
     w.finish().unwrap();
 
-    assert!(is_v2(path).unwrap());
+    assert!(ModelPath(path).is_v2().unwrap());
     let mut r = Reader::open(path).unwrap();
     assert_eq!(r.header, header);
     assert_eq!(r.remaining(), 2);
@@ -117,12 +118,12 @@ fn optim_trailer_is_optional_and_strippable() {
     r.raw().read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, [7, 8, 9]);
 
-    assert!(strip_optim(path).unwrap() > 0);
+    assert!(ModelPath(path).strip_optim().unwrap() > 0);
     assert_eq!(std::fs::metadata(path).unwrap().len(), plain_len);
     let mut r = Reader::open(path).unwrap();
     r.skip_rest().unwrap();
     assert_eq!(r.optim().unwrap(), None);
-    assert_eq!(strip_optim(path).unwrap(), 0);
+    assert_eq!(ModelPath(path).strip_optim().unwrap(), 0);
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{path}.plain"));
 }
@@ -183,18 +184,18 @@ fn shape_mismatch_and_short_files_are_errors() {
 /// Compact magnitudes stay three digits wide and never keep a dead `.0`.
 #[test]
 fn compact_magnitudes() {
-    assert_eq!(compact(0), "0");
-    assert_eq!(compact(999), "999");
-    assert_eq!(compact(1_000), "1k");
-    assert_eq!(compact(12_500), "12.5k");
+    assert_eq!(Compact(0).to_string(), "0");
+    assert_eq!(Compact(999).to_string(), "999");
+    assert_eq!(Compact(1_000).to_string(), "1k");
+    assert_eq!(Compact(12_500).to_string(), "12.5k");
     // Rounding at a unit boundary steps up rather than printing "1000k".
-    assert_eq!(compact(999_999), "1m");
-    assert_eq!(compact(999_499), "999k");
-    assert_eq!(compact(1_000_000), "1m");
-    assert_eq!(compact(12_500_000), "12.5m");
-    assert_eq!(compact(125_000_000), "125m");
-    assert_eq!(compact(1_250_000_000), "1.25b");
-    assert_eq!(compact(3_000_000_000_000), "3t");
+    assert_eq!(Compact(999_999).to_string(), "1m");
+    assert_eq!(Compact(999_499).to_string(), "999k");
+    assert_eq!(Compact(1_000_000).to_string(), "1m");
+    assert_eq!(Compact(12_500_000).to_string(), "12.5m");
+    assert_eq!(Compact(125_000_000).to_string(), "125m");
+    assert_eq!(Compact(1_250_000_000).to_string(), "1.25b");
+    assert_eq!(Compact(3_000_000_000_000).to_string(), "3t");
 }
 
 /// The save line names both phases only once the model has SFT data.

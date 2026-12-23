@@ -1,6 +1,6 @@
 //! Batched RMSNorm — pure normalization (no residual, no inner layer).
 
-use crate::cpu::ops;
+use crate::cpu::ops::GroupRms;
 use crate::cpu::optim::{AdamCfg, AdamState};
 use crate::tensor::Tensor;
 
@@ -42,7 +42,11 @@ impl RmsNorm {
     pub fn forward(&mut self, x: &Tensor) -> Tensor {
         assert_eq!(x.cols(), self.size, "RmsNorm::forward — width mismatch");
         // Plain RMSNorm is the single-group case (group == full width).
-        let fwd = ops::rms_norm_forward(x, &self.gamma, self.size, EPS);
+        let fwd = GroupRms {
+            gamma: &self.gamma,
+            group: self.size,
+        }
+        .forward(x, EPS);
         self.x_hat = fwd.x_hat;
         self.inv_rms = fwd.inv_rms;
         fwd.out
@@ -51,14 +55,11 @@ impl RmsNorm {
     /// Given `dY` `[B, F]`, accumulate `dγ` and return `dX` `[B, F]`.
     pub fn backward(&mut self, dy: &Tensor) -> Tensor {
         assert_eq!(dy.cols(), self.size, "RmsNorm::backward — width mismatch");
-        ops::rms_norm_backward(
-            dy,
-            &self.x_hat,
-            &self.inv_rms,
-            &self.gamma,
-            &mut self.dgamma,
-            self.size,
-        )
+        GroupRms {
+            gamma: &self.gamma,
+            group: self.size,
+        }
+        .backward(dy, &self.x_hat, &self.inv_rms, &mut self.dgamma)
     }
 
     pub fn grads_mut(&mut self) -> Vec<&mut Tensor> {

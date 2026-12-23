@@ -93,13 +93,13 @@ fn offload_roundtrip_survives_contention() {
         for (i, &len) in lens.iter().enumerate() {
             let mut f = stack.push(&gpu, len * 4, true);
             let mut v = f.f32(&gpu, &[len]);
-            super::super::ops::matmul_nn_into(&gpu, &busy, &busy, &mut sink, 0.0);
+            gpu.matmul().nn_into(&busy, &busy, &mut sink, 0.0);
             let tag = GTensor::from_host(&gpu, &Tensor::new(&[len], vec![i as f32; len]));
             v.copy_from(&gpu, &tag);
             stack.pushed(&gpu);
         }
         for (i, &len) in lens.iter().enumerate().rev() {
-            super::super::ops::matmul_nn_into(&gpu, &busy, &busy, &mut sink, 0.0);
+            gpu.matmul().nn_into(&busy, &busy, &mut sink, 0.0);
             let mut f = stack.pop(&gpu);
             let got = f.f32(&gpu, &[len]).to_host(&gpu);
             assert!(
@@ -136,7 +136,7 @@ fn planned_tail_stays_in_the_ring() {
         return;
     };
     let lens = [256, 128, 256, 64, 256, 200, 256, 32];
-    let total: usize = lens.iter().map(|&l| align_up(l * 4)).sum();
+    let total: usize = lens.iter().map(|&l| Frame::align_up(l * 4)).sum();
     let off = Offload::shared(&gpu, 256 * 4);
     let mut stack = FrameStack::Offload(off.clone());
     for _ in 0..2 {
@@ -154,7 +154,7 @@ fn reserved_sweep_does_not_grow() {
         return;
     };
     let lens = [100, 300, 200, 300];
-    let total: usize = lens.iter().map(|&l| align_up(l * 4)).sum();
+    let total: usize = lens.iter().map(|&l| Frame::align_up(l * 4)).sum();
     let off = Offload::shared(&gpu, 16);
     off.borrow_mut().reserve(&gpu, 0, total, 300 * 4);
     let (host, dev) = (off.borrow().host_bytes(), off.borrow().device_bytes());

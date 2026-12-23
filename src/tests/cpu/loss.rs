@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn softmax_rows_sum_to_one() {
     let logits = Tensor::new(&[2, 3], vec![1.0, 2.0, 3.0, -1.0, 0.0, 1.0]);
-    let p = softmax_rows(&logits);
+    let p = logits.softmax_rows();
     for row in p.data.chunks(3) {
         let s: f32 = row.iter().sum();
         assert!((s - 1.0).abs() < 1e-6, "row sums to {s}");
@@ -18,9 +18,9 @@ fn ce_grad_matches_finite_difference() {
     let mut logits = Tensor::random(&[b, c], 1.0);
     let targets = [0usize, 2, 1];
 
-    let (_loss, grad) = softmax_cross_entropy(&logits, &targets);
+    let (_loss, grad) = logits.softmax_cross_entropy(&targets);
 
-    let only_loss = |lg: &Tensor| softmax_cross_entropy(lg, &targets).0;
+    let only_loss = |lg: &Tensor| lg.softmax_cross_entropy(&targets).0;
     let eps = 1e-3;
     for i in 0..logits.data.len() {
         let orig = logits.data[i];

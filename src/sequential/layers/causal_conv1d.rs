@@ -4,22 +4,13 @@ use std::{any::Any, io};
 
 use iron_oxide::collections::Matrix;
 
-use super::add_vec_in_place;
+use super::SliceOps;
 use crate::{
+    data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::{GradMatrix, GradVec},
-    bytes,
 };
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
+use crate::tensor::activation::Activation;
 
 pub struct CausalConv1dCache {
     /// Snapshot of the K inputs used this timestep: slot 0 = x[t], slot k = x[t-k].
@@ -141,7 +132,7 @@ impl CausalConv1dLayer {
             }
         }
         for (y, &z) in cache.output.iter_mut().zip(pre.iter()) {
-            *y = z * sigmoid(z);
+            *y = z * z.sigmoid();
         }
 
         self.ring_pos = (pos + 1) % k;
@@ -154,12 +145,12 @@ impl CausalConv1dLayer {
 
         // Swish gradient: d/dz [z·σ(z)] = σ(z)·(1 + z·(1 − σ(z)))
         for ((dp, &d), &z) in d_pre.iter_mut().zip(delta.iter()).zip(cache.pre_swish.iter()) {
-            let s = sigmoid(z);
+            let s = z.sigmoid();
             *dp = d * s * (1.0 + z * (1.0 - s));
         }
 
         // db += d_pre;  dw[k] += d_pre ⊙ x[t-k].
-        add_vec_in_place(self.db.vec(), d_pre);
+        self.db.vec().add_in_place(d_pre);
         let dw = self.dw.matrix().as_slice_mut();
         for (dw_k, x_k) in dw.chunks_exact_mut(c).zip(cache.inputs.chunks_exact(c)) {
             for ((g, &dp), &xv) in dw_k.iter_mut().zip(d_pre.iter()).zip(x_k) {
@@ -220,9 +211,9 @@ impl NnLayer for CausalConv1dLayer {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        bytes::write_u32(w, self.kernel_size as u32)?;
-        bytes::write_matrix(w, &self.weights.transpose())?;
-        bytes::write_f32_slice(w, &self.bias)
+        w.write_u32(self.kernel_size as u32)?;
+        w.write_matrix(&self.weights.transpose())?;
+        w.write_f32_slice(&self.bias)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {

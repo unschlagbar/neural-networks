@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use neural_networks::sft::Turn;
+use neural_networks::post::sft::Turn;
 
 /// Every ```rust block in the record, concatenated in order. Empty when the
 /// record carries no Rust — such a record has nothing to verify and passes.

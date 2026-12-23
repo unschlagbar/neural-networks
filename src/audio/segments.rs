@@ -2,6 +2,7 @@
 //! which encoder frames form a word segment, and the boundary head's targets.
 
 use crate::config::{AUDIO_HOP, AUDIO_SR, AUDIO_STRIDE};
+use crate::tensor::activation::Activation;
 
 /// Seconds per encoder frame.
 pub const ENC_FRAME_S: f32 = (AUDIO_HOP * AUDIO_STRIDE) as f32 / AUDIO_SR as f32;
@@ -259,8 +260,8 @@ impl Bce {
                 continue;
             }
             // log σ(z) = −softplus(−z), log(1 − σ(z)) = −softplus(z).
-            loss += w * (pw * y * softplus(-z) + (1.0 - y) * softplus(z));
-            grad[i] = w * (sigmoid(z) * (pw * y + 1.0 - y) - pw * y) / total;
+            loss += w * (pw * y * (-z).softplus() + (1.0 - y) * z.softplus());
+            grad[i] = w * (z.sigmoid() * (pw * y + 1.0 - y) - pw * y) / total;
         }
         (loss / total, grad)
     }
@@ -298,11 +299,11 @@ impl CountLoss {
         grad: &mut [f32],
     ) -> f32 {
         let target = words as f32 * self.per_word();
-        let mass: f32 = (0..n_frames).map(|t| sigmoid(logits[t * cols])).sum();
+        let mass: f32 = (0..n_frames).map(|t| logits[t * cols].sigmoid()).sum();
         let rel = (mass - target) / target;
         let g = self.weight * scale * 2.0 * rel / target;
         for t in 0..n_frames {
-            let p = sigmoid(logits[t * cols]);
+            let p = logits[t * cols].sigmoid();
             grad[t * cols] += g * p * (1.0 - p);
         }
         rel
@@ -526,19 +527,6 @@ impl CountAligner {
             end = back[k * t + end] as usize;
         }
         Some(ends)
-    }
-}
-
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { x.exp().ln_1p() }
-}
-
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
     }
 }
 

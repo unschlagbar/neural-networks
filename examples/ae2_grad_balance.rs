@@ -14,7 +14,10 @@ use neural_networks::config::{
 };
 use neural_networks::gpu::arena::TrainingCache;
 use neural_networks::gpu::audio::AudioEncoder;
-use neural_networks::gpu::{GTensor, Gpu, hierarchical::Hierarchical};
+use neural_networks::gpu::{
+    GTensor, Gpu,
+    hierarchical::{Given, Hierarchical, Window},
+};
 use neural_networks::segment::word_ends;
 use neural_networks::tensor::Tensor;
 use neural_networks::tokenizer_utf8::Utf8Tokenizer;
@@ -75,7 +78,10 @@ fn main() {
             if k == 1 {
                 let given = GTensor::from_host(&gpu, &Tensor::new(&[n - 1, hc], embeds[..(n - 1) * hc].to_vec()));
                 let mut d = GTensor::zeros(&gpu, &[n - 1, hc]);
-                model.forward_backward_embeds(&gpu, &given, &tokens, &words, None, &mut d);
+                model.train_window(
+                    &gpu,
+                    Window::new(&tokens, &words).given(Given::All(&given, Some(&mut d))),
+                );
                 d_e[..(n - 1) * hc].copy_from_slice(&d.to_host(&gpu).data);
             }
             let d_logits = if k == 0 { d_logits } else { vec![0.0; logits.len()] };

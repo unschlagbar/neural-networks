@@ -8,13 +8,12 @@ fn main() {
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use neural_networks::config::{BACKBONE_CHUNK, WORD_HIDDEN};
+    use neural_networks::config::{BACKBONE_CHUNK, WORD_HIDDEN, up_of};
     use neural_networks::gpu::arena::TrainingCache;
     use neural_networks::gpu::block::{Block, BlockLike};
-    use neural_networks::gpu::hierarchical::up_of;
     use neural_networks::gpu::mlstm::MLstm;
     use neural_networks::gpu::slstm::SLstm;
-    use neural_networks::gpu::{GTensor, Gpu, ops, temp};
+    use neural_networks::gpu::{GTensor, Gpu, TempCache};
     use neural_networks::tensor::Tensor;
 
     let reps: usize = std::env::args()
@@ -32,12 +31,12 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(neural_networks::config::MLSTM_CHUNK)
-        .min(ops::FUSED_MAX_L);
+        .min(neural_networks::gpu::mlstm::FUSED_MAX_L);
     let cache = TrainingCache::new(
         &gpu,
-        temp::widest(t, h, heads, dqk, 0),
-        temp::widest_small(t, heads),
-        temp::widest_chunk(t, t, heads, dqk, h / heads, l),
+        TempCache::widest(t, h, heads, dqk, 0),
+        TempCache::widest_small(t, heads),
+        TempCache::widest_chunk(t, t, heads, dqk, h / heads, l),
     );
 
     let mut blocks: Vec<Box<dyn BlockLike>> = vec![

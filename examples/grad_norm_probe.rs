@@ -24,7 +24,7 @@ fn main() {
 fn main() {
     use std::range::Range;
 
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::*;
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;

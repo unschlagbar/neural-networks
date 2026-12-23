@@ -10,6 +10,7 @@ use rand::random_range;
 
 use super::fft::Fft;
 use super::io::Clip;
+use crate::tensor::FloatSlice;
 
 /// How hard to augment, and how often.
 #[derive(Clone, Debug)]
@@ -45,6 +46,11 @@ pub struct AugmentCfg {
 }
 
 impl AugmentCfg {
+    /// `frames` of audio as long as they get at the slowest augmentation speed.
+    pub fn slowed(&self, frames: usize) -> usize {
+        (frames as f32 / self.speed.0).ceil() as usize + 1
+    }
+
     /// A person talking to a microphone in a living room.
     pub fn speech(sample_rate: usize) -> Self {
         Self {
@@ -83,7 +89,7 @@ impl Room {
         // Amplitude decays by 60 dB (factor 1000) over rt60.
         let tau_low = rt60 / (3.0 * LN_10);
         let tau_high = tau_low * random_range(0.4..0.8);
-        let split = one_pole(1500.0, sample_rate);
+        let split = 1500.0.one_pole(sample_rate);
 
         let mut ir = vec![0.0; len];
         let mut low = 0.0;
@@ -152,8 +158,8 @@ pub struct MicColor {
 impl MicColor {
     pub fn random(sample_rate: usize) -> Self {
         Self {
-            highpass: one_pole(random_range(40.0..200.0), sample_rate),
-            split: one_pole(1000.0, sample_rate),
+            highpass: random_range(40.0..200.0).one_pole(sample_rate),
+            split: 1000.0.one_pole(sample_rate),
             half_tilt: 10f32.powf(random_range(-6.0..6.0) / 40.0),
         }
     }
@@ -229,40 +235,40 @@ impl NoiseBank {
     /// or (a quarter of the time, and always without recordings) colored noise.
     pub fn draw(&self, len: usize) -> Vec<f32> {
         if self.clips.is_empty() || random_range(0..4) == 0 {
-            return colored(len, random_range(0..3));
+            return Self::colored(len, random_range(0..3));
         }
         let clip = &self.clips[random_range(0..self.clips.len())];
         let start = random_range(0..clip.len());
         clip.iter().cycle().skip(start).take(len).copied().collect()
     }
-}
 
-/// White (0), pink (1) or brown (2) noise at unit RMS.
-fn colored(len: usize, kind: u32) -> Vec<f32> {
-    let mut out = Vec::with_capacity(len);
-    // Pink: Paul Kellet's economy filter. Brown: a leaky integrator.
-    let (mut b0, mut b1, mut b2, mut brown) = (0.0, 0.0, 0.0, 0.0);
-    for _ in 0..len {
-        let w: f32 = random_range(-1.0..1.0);
-        out.push(match kind {
-            0 => w,
-            1 => {
-                b0 = 0.99765 * b0 + w * 0.099_046;
-                b1 = 0.96300 * b1 + w * 0.296_516_4;
-                b2 = 0.57000 * b2 + w * 1.052_691_3;
-                b0 + b1 + b2 + w * 0.1848
-            }
-            _ => {
-                brown = 0.998 * brown + w * 0.05;
-                brown
-            }
-        });
+    /// White (0), pink (1) or brown (2) noise at unit RMS.
+    fn colored(len: usize, kind: u32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        // Pink: Paul Kellet's economy filter. Brown: a leaky integrator.
+        let (mut b0, mut b1, mut b2, mut brown) = (0.0, 0.0, 0.0, 0.0);
+        for _ in 0..len {
+            let w: f32 = random_range(-1.0..1.0);
+            out.push(match kind {
+                0 => w,
+                1 => {
+                    b0 = 0.99765 * b0 + w * 0.099_046;
+                    b1 = 0.96300 * b1 + w * 0.296_516_4;
+                    b2 = 0.57000 * b2 + w * 1.052_691_3;
+                    b0 + b1 + b2 + w * 0.1848
+                }
+                _ => {
+                    brown = 0.998 * brown + w * 0.05;
+                    brown
+                }
+            });
+        }
+        let rms = out.rms();
+        if rms > 0.0 {
+            out.iter_mut().for_each(|s| *s /= rms);
+        }
+        out
     }
-    let rms = rms(&out);
-    if rms > 0.0 {
-        out.iter_mut().for_each(|s| *s /= rms);
-    }
-    out
 }
 
 /// Draws and applies a random condition to each clip.
@@ -294,7 +300,7 @@ impl Augment {
     /// then the distance, then the microphone's own noise floor.
     pub fn apply(&self, audio: &mut Vec<f32>) {
         let c = &self.cfg;
-        let speech = rms(audio);
+        let speech = audio.rms();
         if speech <= 0.0 {
             return;
         }
@@ -309,7 +315,7 @@ impl Augment {
         if random_range(0.0..1.0) < c.p_noise {
             let noise = self.noise.draw(audio.len());
             let snr_db = random_range(c.snr_db.0..c.snr_db.1);
-            let gain = speech / (rms(&noise).max(1e-9) * 10f32.powf(snr_db / 20.0));
+            let gain = speech / (noise.rms().max(1e-9) * 10f32.powf(snr_db / 20.0));
             for (s, n) in audio.iter_mut().zip(&noise) {
                 *s += n * gain;
             }
@@ -319,7 +325,7 @@ impl Augment {
             let start = random_range(0..clip.len());
             let other: Vec<f32> = clip.iter().cycle().skip(start).take(audio.len()).copied().collect();
             let snr_db = random_range(c.babble_snr_db.0..c.babble_snr_db.1);
-            let gain = speech / (rms(&other).max(1e-9) * 10f32.powf(snr_db / 20.0));
+            let gain = speech / (other.rms().max(1e-9) * 10f32.powf(snr_db / 20.0));
             for (s, n) in audio.iter_mut().zip(&other) {
                 *s += n * gain;
             }
@@ -331,7 +337,7 @@ impl Augment {
         for s in audio.iter_mut() {
             *s = (*s * gain).clamp(-1.0, 1.0);
         }
-        let below = 20.0 * rms(audio).max(1e-9).log10() - c.floor_below_db;
+        let below = 20.0 * audio.rms().max(1e-9).log10() - c.floor_below_db;
         let floor_db = random_range(c.floor_dbfs.0..c.floor_dbfs.1).min(below);
         // Uniform on ±a has an RMS of a/√3.
         let a = 10f32.powf(floor_db / 20.0) * 3f32.sqrt();
@@ -341,16 +347,16 @@ impl Augment {
     }
 }
 
-pub fn rms(audio: &[f32]) -> f32 {
-    if audio.is_empty() {
-        return 0.0;
-    }
-    (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt()
+/// A cutoff frequency in Hz.
+trait Cutoff {
+    /// Smoothing coefficient of a one-pole low-pass at this cutoff.
+    fn one_pole(self, sample_rate: usize) -> f32;
 }
 
-/// Smoothing coefficient of a one-pole low-pass at `hz`.
-fn one_pole(hz: f32, sample_rate: usize) -> f32 {
-    1.0 - (-2.0 * PI * hz / sample_rate as f32).exp()
+impl Cutoff for f32 {
+    fn one_pole(self, sample_rate: usize) -> f32 {
+        1.0 - (-2.0 * PI * self / sample_rate as f32).exp()
+    }
 }
 
 #[cfg(test)]

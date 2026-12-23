@@ -6,10 +6,10 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 
 use cudarc::driver::CudaSlice;
 
-use super::arena::{self, ParamKind, ParamSlot, TrainingCache};
+use super::arena::{ParamKind, ParamSlot, TrainingCache};
 use super::block::{Block, BlockLike, Resets};
 use super::{
-    GTensor, Gpu, linear::Linear, mlstm::MLstm, ops, rms_norm::RmsNorm, slstm::SLstm, temp,
+    GTensor, Gpu, TempCache, linear::Linear, mlstm::MLstm, rms_norm::RmsNorm, slstm::SLstm,
 };
 use crate::audio::ctc::CtcAlphabet;
 use crate::audio::frontend::FeatureStats;
@@ -18,9 +18,10 @@ use crate::config::{
     AUDIO_BLOCKS, AUDIO_DQK, AUDIO_FEATS, AUDIO_HEADS, AUDIO_HIDDEN, AUDIO_SEG_MAX_FRAMES, AUDIO_SEG_MAX_ROWS,
     AUDIO_SEG_STACK, AUDIO_STACK, AUDIO_STRIDE, BOUNDARY_DELAY, CTC_PER_FRAME, up_of,
 };
-use crate::bytes::{read_f32_vec, read_u32, read_u64, write_f32_slice, write_u32, write_u64};
+use crate::data::bytes::{ReadLe, WriteLe};
 use crate::cpu::optim::AdamCfg;
 use crate::tensor::Tensor;
+use crate::gpu::mlstm::FUSED_MAX_L;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioCfg {
@@ -259,8 +260,8 @@ impl AudioEncoder {
                 .collect(),
             word: GTensor::from_host(gpu, &Tensor::random(&[h], 1.0)),
             d_word: GTensor::zeros(gpu, &[h]),
-            word_m: arena::unbacked(gpu),
-            word_v: arena::unbacked(gpu),
+            word_m: GTensor::unbacked(gpu),
+            word_v: GTensor::unbacked(gpu),
             seg_out: Linear::new_rand(gpu, h, cfg.out),
             seg_timing: Linear::new_rand(gpu, 2, cfg.out),
             ctc,
@@ -285,7 +286,7 @@ impl AudioEncoder {
         words: usize,
     ) -> TrainingCache {
         let c = self.cfg;
-        let l = crate::config::MLSTM_CHUNK.min(ops::FUSED_MAX_L);
+        let l = crate::config::MLSTM_CHUNK.min(FUSED_MAX_L);
         let dhv = c.hidden / c.heads;
         let (seg_rows, steps) = SegmentRows::bound(words, t_out, c.seg_max, c.seg_word);
         let seg_rows = seg_rows.min(AUDIO_SEG_MAX_ROWS.max(steps));
@@ -293,17 +294,17 @@ impl AudioEncoder {
         let fewest = c.frames_per_word(words).min(t_out) + c.seg_word as usize;
         TrainingCache::new(
             gpu,
-            temp::widest(
+            TempCache::widest(
                 frame_rows.max(seg_rows),
                 c.hidden,
                 c.heads,
                 c.dqk,
                 c.stack * c.feats,
             ),
-            temp::widest_small(frame_rows.max(seg_rows), c.heads),
-            temp::widest_chunk(frame_rows, t_out, c.heads, c.dqk, dhv, l)
-                .max(temp::widest_chunk(seg_rows, steps, c.heads, c.dqk, dhv, l))
-                .max(temp::widest_chunk(words * fewest, fewest, c.heads, c.dqk, dhv, l)),
+            TempCache::widest_small(frame_rows.max(seg_rows), c.heads),
+            TempCache::widest_chunk(frame_rows, t_out, c.heads, c.dqk, dhv, l)
+                .max(TempCache::widest_chunk(seg_rows, steps, c.heads, c.dqk, dhv, l))
+                .max(TempCache::widest_chunk(words * fewest, fewest, c.heads, c.dqk, dhv, l)),
         )
     }
 
@@ -353,9 +354,9 @@ impl AudioEncoder {
         table.resize((batch * t_in + 1) * c.feats, 0.0);
         let table = GTensor::from_host(gpu, &Tensor::new(&[batch * t_in + 1, c.feats], table));
         let ids = c.stem().ids(batch, t_in, (batch * t_in) as u32);
-        let dids = ops::upload_ids_u32(gpu, &ids);
+        let dids = gpu.embedding().upload_ids_u32(&ids);
         let mut stacked =
-            ops::embedding_gather_u32(gpu, &table, &dids.slice(..), ids.len(), c.feats);
+            gpu.embedding().gather_u32(&table, &dids.slice(..), ids.len(), c.feats);
         stacked.reshape_to(&[n, c.stack * c.feats]);
 
         let mut x = GTensor::uninit(gpu, &[n, c.hidden]);
@@ -426,8 +427,8 @@ impl AudioEncoder {
         } else {
             pad.zero_(gpu);
         }
-        let ids = ops::upload_ids_u32(gpu, &rows.ids);
-        let mut x = ops::embedding_gather_u32(gpu, &table, &ids.slice(..), r, c.hidden);
+        let ids = gpu.embedding().upload_ids_u32(&rows.ids);
+        let mut x = gpu.embedding().gather_u32(&table, &ids.slice(..), r, c.hidden);
         x.reshape_to(&[n_seg, steps, c.hidden]);
 
         let whole = Resets::default();
@@ -441,15 +442,15 @@ impl AudioEncoder {
         }
         x.reshape_to(&[r, c.hidden]);
 
-        let last = ops::upload_ids_u32(gpu, &rows.last);
-        let ends = ops::embedding_gather_u32(gpu, &x, &last.slice(..), n_seg, c.hidden);
+        let last = gpu.embedding().upload_ids_u32(&rows.last);
+        let ends = gpu.embedding().gather_u32(&x, &last.slice(..), n_seg, c.hidden);
         let mut e = GTensor::uninit(gpu, &[n_seg, c.out]);
         self.seg_out.forward(gpu, &ends, &mut e);
         let timing: Vec<f32> = segments.iter().flat_map(WordSegments::timing).collect();
         let timing = GTensor::from_host(gpu, &Tensor::new(&[n_seg, 2], timing));
         let mut te = GTensor::uninit(gpu, &[n_seg, c.out]);
         self.seg_timing.forward(gpu, &timing, &mut te);
-        ops::add_assign(gpu, &mut e, &te);
+        gpu.elem().add_assign(&mut e, &te);
         let mut y = GTensor::uninit(gpu, &[n_seg, c.out]);
         self.out_norm.forward(gpu, &e, &mut y);
 
@@ -491,16 +492,15 @@ impl AudioEncoder {
             let mut d_frames = GTensor::uninit(gpu, &[n, c.hidden]);
             self.ctc.backward(gpu, d, &mut d_frames, cache);
             if share != 0.0 {
-                ops::scale_(gpu, &mut d_frames, share);
-                ops::add_assign(gpu, &mut dx, &d_frames);
+                gpu.elem().scale_(&mut d_frames, share);
+                gpu.elem().add_assign(&mut dx, &d_frames);
             }
         }
         match (seg, d_embeddings) {
             (Some(s), Some(de)) => {
                 let d_rows = self.segments_backward(gpu, &s, de, cache);
                 let mut d_table = GTensor::zeros(gpu, &[n + 1, c.hidden]);
-                ops::embedding_scatter_add_u32(
-                    gpu,
+                gpu.embedding().scatter_add_u32(
                     &mut d_table,
                     &s.ids.slice(..),
                     s.rows,
@@ -508,10 +508,10 @@ impl AudioEncoder {
                     c.hidden,
                     &mut super::Buf::new(),
                 );
-                ops::add_assign(gpu, &mut dx, &GTensor::view(gpu, &d_table.buf, 0, &[n, c.hidden]));
+                gpu.elem().add_assign(&mut dx, &GTensor::view(gpu, &d_table.buf, 0, &[n, c.hidden]));
                 if c.seg_word {
                     let d_word = GTensor::view(gpu, &d_table.buf, n * c.hidden, &[c.hidden]);
-                    ops::add_assign(gpu, &mut self.d_word, &d_word);
+                    gpu.elem().add_assign(&mut self.d_word, &d_word);
                 }
             }
             (Some(_), None) => {
@@ -551,7 +551,7 @@ impl AudioEncoder {
         self.seg_out.backward(gpu, &d_raw, &mut d_ends, cache);
 
         let mut dx = GTensor::zeros(gpu, &[s.rows, c.hidden]);
-        ops::embedding_scatter_add_u32(gpu, &mut dx, &s.last.slice(..), s.n_seg, &d_ends, c.hidden, &mut super::Buf::new());
+        gpu.embedding().scatter_add_u32(&mut dx, &s.last.slice(..), s.n_seg, &d_ends, c.hidden, &mut super::Buf::new());
         dx.reshape_to(&[s.n_seg, s.steps, c.hidden]);
         let whole = Resets::default();
         for blk in self.seg_blocks.iter_mut().rev() {
@@ -625,7 +625,7 @@ impl AudioEncoder {
 
     /// AdamW over this encoder on its own, then clear its gradients.
     pub fn step(&mut self, gpu: &Gpu, cfg: &AdamCfg) {
-        arena::step_slots(gpu, &mut self.param_slots(), cfg);
+        ParamSlot::step_all(gpu, &mut self.param_slots(), cfg);
     }
 
     /// Writes the weights in [`param_slots`](Self::param_slots) order, through a
@@ -635,18 +635,18 @@ impl AudioEncoder {
         let tmp = format!("{path}.tmp");
         {
             let mut w = BufWriter::new(File::create(&tmp)?);
-            write_u32(&mut w, MAGIC)?;
+            w.write_u32(MAGIC)?;
             for f in self.cfg.fields() {
-                write_u32(&mut w, f as u32)?;
+                w.write_u32(f as u32)?;
             }
-            write_u64(&mut w, ck.step)?;
-            write_u64(&mut w, ck.seconds.to_bits())?;
-            write_f32_slice(&mut w, &ck.stats.mean)?;
-            write_f32_slice(&mut w, &ck.stats.std)?;
+            w.write_u64(ck.step)?;
+            w.write_u64(ck.seconds.to_bits())?;
+            w.write_f32_slice(&ck.stats.mean)?;
+            w.write_f32_slice(&ck.stats.std)?;
             let slots = self.param_slots();
-            write_u32(&mut w, slots.len() as u32)?;
+            w.write_u32(slots.len() as u32)?;
             for slot in slots {
-                write_f32_slice(&mut w, &slot.param.to_host(gpu).data)?;
+                w.write_f32_slice(&slot.param.to_host(gpu).data)?;
             }
             w.flush()?;
         }
@@ -657,7 +657,7 @@ impl AudioEncoder {
         let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{path}: {m}"));
         let mut r = BufReader::new(File::open(path)?);
         let r: &mut dyn Read = &mut r;
-        let magic = read_u32(r)?;
+        let magic = r.read_u32()?;
         if ![MAGIC, MAGIC_NO_SEG_FIELDS, MAGIC_WITH_CTC, MAGIC_NO_CTC].contains(&magic) {
             return Err(bad("not an audio encoder checkpoint".into()));
         }
@@ -669,7 +669,7 @@ impl AudioEncoder {
             _ => 11,
         };
         for f in fields.iter_mut().take(stored) {
-            *f = read_u32(r)? as usize;
+            *f = r.read_u32()? as usize;
         }
         if magic != MAGIC {
             fields[11] = (0..fields[7]).filter(|i| i % 4 == 3).map(|i| 1 << i).sum();
@@ -677,11 +677,11 @@ impl AudioEncoder {
             fields[13] = usize::MAX;
         }
         let cfg = AudioCfg::from_fields(fields);
-        let step = read_u64(r)?;
-        let seconds = f64::from_bits(read_u64(r)?);
+        let step = r.read_u64()?;
+        let seconds = f64::from_bits(r.read_u64()?);
         let stats = FeatureStats {
-            mean: read_f32_vec(r)?.into_vec(),
-            std: read_f32_vec(r)?.into_vec(),
+            mean: r.read_f32_vec()?.into_vec(),
+            std: r.read_f32_vec()?.into_vec(),
         };
         let mut enc = Self::new(gpu, cfg);
         // What each format lacks of the tail of `param_slots`.
@@ -692,7 +692,7 @@ impl AudioEncoder {
             _ => tail,
         };
         let mut slots = enc.param_slots();
-        let n = read_u32(r)? as usize;
+        let n = r.read_u32()? as usize;
         let expected = slots.len() - missing.iter().map(|m| m.1).sum::<usize>();
         if n != expected {
             return Err(bad(format!(
@@ -701,7 +701,7 @@ impl AudioEncoder {
             )));
         }
         for (i, slot) in slots.iter_mut().take(n).enumerate() {
-            let data = read_f32_vec(r)?.into_vec();
+            let data = r.read_f32_vec()?.into_vec();
             if data.len() != slot.param.len() {
                 return Err(bad(format!(
                     "tensor {i}: {} values, expected {}",

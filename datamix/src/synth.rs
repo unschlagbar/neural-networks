@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use neural_networks::sft::{Role, Turn};
+use neural_networks::post::sft::{Role, Turn};
 
 use crate::config::Result;
 use crate::record::Record;

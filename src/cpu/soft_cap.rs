@@ -1,6 +1,5 @@
 //! Batched logit soft-cap: `y = cap · tanh(x / cap)`, applied element-wise.
 
-use crate::cpu::ops;
 use crate::tensor::Tensor;
 
 pub struct SoftCap {
@@ -19,14 +18,14 @@ impl SoftCap {
     }
 
     pub fn forward(&mut self, x: &Tensor) -> Tensor {
-        let y = ops::softcap_forward(x, self.cap);
+        let y = x.softcap(self.cap);
         self.out = y.clone();
         y
     }
 
     /// `dX = dY · (1 − (y/cap)²)`.
     pub fn backward(&self, dy: &Tensor) -> Tensor {
-        ops::softcap_backward(dy, &self.out, self.cap)
+        dy.softcap_backward(&self.out, self.cap)
     }
 }
 

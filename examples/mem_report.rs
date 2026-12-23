@@ -10,7 +10,7 @@ fn main() {
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::{
         BACKBONE_WEIGHT_DECAY, BATCH_SIZE, CARRY_WINDOW_STATE, LR, MAX_WINDOW_TOKENS,
         MIN_WORDS_PER_SEQ, WORDS_PER_SEQ,
@@ -83,7 +83,7 @@ fn main() {
     println!();
     println!(
         "pool used {:.0} MiB, driver {:.0} of {:.0} MiB",
-        neural_networks::gpu::pool_used_mb().unwrap_or(f64::NAN),
+        gpu.pool_used_mb().unwrap_or(f64::NAN),
         mb(total - free),
         mb(total)
     );

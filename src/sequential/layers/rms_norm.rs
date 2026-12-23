@@ -5,8 +5,8 @@ use std::{any::Any, io};
 use crate::{
     sequential::layer::{DynCache, NnLayer},
     sequential::optim::GradVec,
-    bytes::write_f32_slice,
-    tensor::sum_sq,
+    data::bytes::WriteLe,
+    tensor::FloatSlice,
 };
 
 // Larger than f32::EPSILON to avoid denormal blow-up on near-zero vectors at init.
@@ -68,7 +68,7 @@ impl RMSNorm {
         inv_rms: &mut f32,
         n: usize,
     ) {
-        let ss = sum_sq(input);
+        let ss = input.sum_sq();
         let rms = (ss / n as f32 + EPS).sqrt();
         *inv_rms = 1.0 / rms;
         for i in 0..n {
@@ -182,7 +182,7 @@ impl NnLayer for RMSNorm {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        write_f32_slice(w, &self.gamma)
+        w.write_f32_slice(&self.gamma)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {

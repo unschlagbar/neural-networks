@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use neural_networks::parquet::ParquetColumnReader;
-use neural_networks::sft::{Role, Turn};
+use neural_networks::data::parquet::ParquetColumnReader;
+use neural_networks::post::sft::{Role, Turn};
 
 use crate::config::{OutKind, Result, RowCond, Source, SourceKind};
 use crate::json;
@@ -76,7 +76,7 @@ fn generate(
                 Some(syn) => syn
                     .expand(src.seeds, &mut rng, &src.category)
                     .iter()
-                    .filter_map(|r| crate::mix::render(r, OutKind::Sft))
+                    .filter_map(|r| crate::write::render(r, OutKind::Sft))
                     .collect::<Vec<_>>()
                     .concat(),
                 None => String::new(),
@@ -146,7 +146,7 @@ fn generate(
             };
             for line in reply.lines() {
                 let line = line.trim().trim_start_matches("```json").trim_matches('`');
-                let rec = if let Some(turns) = neural_networks::sft::parse_messages(line) {
+                let rec = if let Some(turns) = neural_networks::post::sft::Turn::parse_messages(line) {
                     Record::Chat {
                         turns,
                         category: json::field(line, "category")
@@ -475,7 +475,7 @@ fn read_jsonl(src: &Source, dolly: bool, sink: &mut impl FnMut(Record) -> bool) 
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(turns) = neural_networks::sft::parse_messages(&line) {
+        if let Some(turns) = neural_networks::post::sft::Turn::parse_messages(&line) {
             let rec = Record::Chat {
                 turns,
                 category: json::field(&line, "category").unwrap_or_else(|| src.category.clone()),

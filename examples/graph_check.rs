@@ -12,7 +12,6 @@ fn main() {
     use neural_networks::cpu::optim::AdamCfg;
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;
-    use neural_networks::gpu::tiny::tiny_model;
     use neural_networks::tokenizer_utf8::Utf8Tokenizer;
     use std::io::Read;
 
@@ -29,7 +28,7 @@ fn main() {
     };
     let gpu = Gpu::new().expect("gpu");
     let tok = Utf8Tokenizer::new();
-    let (cfg, layout) = tiny_model(&arch, tok.vocab_size(), tok.w_token() as usize);
+    let (cfg, layout) = arch.model(tok.vocab_size(), tok.w_token() as usize);
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
     // Shared initial weights: written by the first run, loaded by the others.
     if let Ok(path) = std::env::var("GC_INIT") {

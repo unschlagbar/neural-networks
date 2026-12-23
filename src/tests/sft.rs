@@ -5,7 +5,11 @@ use crate::tokenizer_utf8::TOOL_OPEN_TOKEN;
 fn parses_escapes_and_unicode() {
     let line =
         r#"{"instruction": "a’b", "context": "", "response": "line1\nline2", "category": "x"}"#;
-    let (instr, ctx, resp) = parse_record(line).unwrap();
+    let QaRecord {
+        instruction: instr,
+        context: ctx,
+        response: resp,
+    } = QaRecord::parse(line).unwrap();
     assert_eq!(instr, "a\u{2019}b");
     assert_eq!(ctx, "");
     assert_eq!(resp, "line1\nline2");
@@ -15,7 +19,11 @@ fn parses_escapes_and_unicode() {
 fn parses_surrogate_pair() {
     // U+1F600 encodes as the surrogate pair D83D DE00.
     let line = r#"{"instruction": "hi 😀", "response": "ok"}"#;
-    let (instr, _, resp) = parse_record(line).unwrap();
+    let QaRecord {
+        instruction: instr,
+        response: resp,
+        ..
+    } = QaRecord::parse(line).unwrap();
     assert_eq!(instr, "hi \u{1F600}");
     assert_eq!(resp, "ok");
 }
@@ -25,7 +33,7 @@ fn parses_surrogate_pair() {
 #[test]
 fn mask_covers_only_the_response() {
     let tok = Utf8Tokenizer::new();
-    let ex = build_example(&tok, "what is 2+2?", "", "four").unwrap();
+    let ex = QaRecord::new("what is 2+2?", "", "four").example(&tok).unwrap();
 
     // Reconstruct where the response begins.
     let sep_pos = ex
@@ -48,7 +56,7 @@ fn mask_covers_only_the_response() {
 #[test]
 fn response_extent_counts_only_loss_words() {
     let tok = Utf8Tokenizer::new();
-    let ex = build_example(&tok, "what is 2+2?", "", "four").unwrap();
+    let ex = QaRecord::new("what is 2+2?", "", "four").example(&tok).unwrap();
     let (chars, words) = ex.response_extent();
 
     let expect_words = ex.loss.iter().skip(1).filter(|&&b| b).count();
@@ -73,7 +81,7 @@ fn response_extent_counts_only_loss_words() {
 #[test]
 fn context_section_is_prompt_side() {
     let tok = Utf8Tokenizer::new();
-    let ex = build_example(&tok, "summarize", "a long passage here", "short").unwrap();
+    let ex = QaRecord::new("summarize", "a long passage here", "short").example(&tok).unwrap();
     assert!(ex.tokens.contains(&CONTEXT_TOKEN));
     assert!(ex.tokens.contains(&SEP_TOKEN));
     // Everything up to and including <SEP> is prompt (no loss).
@@ -88,8 +96,8 @@ fn context_section_is_prompt_side() {
 #[test]
 fn empty_response_is_skipped() {
     let tok = Utf8Tokenizer::new();
-    assert!(build_example(&tok, "hello", "", "   ").is_none());
-    assert!(build_example(&tok, "", "", "hi").is_none());
+    assert!(QaRecord::new("hello", "", "   ").example(&tok).is_none());
+    assert!(QaRecord::new("", "", "hi").example(&tok).is_none());
 }
 
 #[test]
@@ -97,13 +105,13 @@ fn parses_a_messages_array() {
     let line = r#"{"messages": [{"role": "user", "content": "turn on the {kitchen} light"},
             {"role": "assistant", "content": "<tool>lamp.set(room=\"kitchen\")</tool>"}],
             "category": "smart_home"}"#;
-    let turns = parse_messages(line).unwrap();
+    let turns = Turn::parse_messages(line).unwrap();
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].role, Role::User);
     // Braces and escaped quotes inside a message must not end the object.
     assert_eq!(turns[0].content, "turn on the {kitchen} light");
     assert_eq!(turns[1].content, "<tool>lamp.set(room=\"kitchen\")</tool>");
-    assert!(parse_messages(r#"{"instruction": "x", "response": "y"}"#).is_none());
+    assert!(Turn::parse_messages(r#"{"instruction": "x", "response": "y"}"#).is_none());
 }
 
 /// A `no_loss` range inside an assistant turn splits it: the masked text is
@@ -117,7 +125,7 @@ fn a_masked_range_splits_one_answer() {
         Turn::new(Role::User, "what is 2+2?"),
         Turn::new(Role::Assistant, answer).with_mask(vec![(0, cut)]),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
 
     // The answer is present in full — masking removes gradient, not text.
     assert!(tok.to_text_markup(&ex.tokens).contains(answer));
@@ -146,7 +154,7 @@ fn a_fully_masked_answer_trains_nothing() {
         Turn::new(Role::User, "q"),
         Turn::new(Role::Assistant, answer).with_mask(vec![(0, answer.len())]),
     ];
-    assert!(build_example_turns(&tok, &masked).is_none());
+    assert!(Chat::new(&masked).example(&tok).is_none());
 
     // ... and it is still written: the same tokens as the context role.
     let ctx = vec![
@@ -158,8 +166,8 @@ fn a_fully_masked_answer_trains_nothing() {
     let mut with_mask = ctx.clone();
     with_mask[1].role = Role::Assistant;
     with_mask[1].no_loss = vec![(0, answer.len())];
-    let a = build_example_turns(&tok, &ctx).unwrap();
-    let b = build_example_turns(&tok, &with_mask).unwrap();
+    let a = Chat::new(&ctx).example(&tok).unwrap();
+    let b = Chat::new(&with_mask).example(&tok).unwrap();
     assert_eq!(a.tokens, b.tokens);
     assert_eq!(a.loss, b.loss);
 }
@@ -170,7 +178,8 @@ fn a_fully_masked_answer_trains_nothing() {
 #[test]
 fn ranges_are_normalized() {
     let text = "  äöü one two three  ";
-    let pieces = mask_pieces(text, &[(9, 12), (5, 10), (100, 200)]);
+    let turn = Turn::new(Role::Assistant, text).with_mask(vec![(9, 12), (5, 10), (100, 200)]);
+    let pieces = turn.pieces();
     let joined: String = pieces.iter().map(|&(p, _)| p).collect();
     assert_eq!(joined, text.trim());
     assert!(pieces.iter().all(|&(p, _)| !p.is_empty()));
@@ -186,11 +195,11 @@ fn ranges_are_normalized() {
 fn parses_a_no_loss_mask() {
     let line = r#"{"messages": [{"role": "assistant", "content": "a b",
             "no_loss": [[0, 2], [5, 9]]}]}"#;
-    let turns = parse_messages(line).unwrap();
+    let turns = Turn::parse_messages(line).unwrap();
     assert_eq!(turns[0].no_loss, vec![(0, 2), (5, 9)]);
     // A turn without the key is trained whole.
     let plain = r#"{"messages": [{"role": "user", "content": "a"}]}"#;
-    assert!(parse_messages(plain).unwrap()[0].no_loss.is_empty());
+    assert!(Turn::parse_messages(plain).unwrap()[0].no_loss.is_empty());
 }
 
 /// Every assistant turn carries loss, every user turn does not — the whole
@@ -204,7 +213,7 @@ fn each_assistant_turn_is_masked_in() {
         Turn::new(Role::User, "second question"),
         Turn::new(Role::Assistant, "second answer"),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
 
     // Two <END>s, two <SEP>s: two complete exchanges in one window.
     assert_eq!(ex.tokens.iter().filter(|&&t| t == END_TOKEN).count(), 2);
@@ -236,7 +245,7 @@ fn a_tool_result_is_prompt_side() {
         Turn::new(Role::Tool, "already_on"),
         Turn::new(Role::Assistant, "It's already on."),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
     let text = tok.to_text_markup(&ex.tokens);
     assert!(text.contains("<result>already_on</result>"), "{text:?}");
     // The wrappers are one token each, not their spelling in bytes.
@@ -286,7 +295,7 @@ fn a_context_assistant_turn_carries_no_loss() {
         Turn::new(Role::Tool, "already_off"),
         Turn::new(Role::Assistant, "<tool>lamp.set(on=true)</tool>"),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
     let text = tok.to_text(&ex.tokens);
 
     // The mistake is present, and laid out like any assistant turn.
@@ -316,7 +325,7 @@ fn a_conversation_of_only_context_turns_is_rejected() {
         Turn::new(Role::User, "hello"),
         Turn::new(Role::AssistantContext, "wrong"),
     ];
-    assert!(build_example_turns(&tok, &turns).is_none());
+    assert!(Chat::new(&turns).example(&tok).is_none());
 }
 
 /// A result with no call in front of it is not something the model can read.
@@ -328,7 +337,7 @@ fn a_tool_result_without_a_call_is_dropped() {
         Turn::new(Role::Tool, "ok"),
         Turn::new(Role::Assistant, "hi"),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
     assert!(!tok.to_text_markup(&ex.tokens).contains("<result>"));
 }
 
@@ -340,7 +349,7 @@ fn a_system_message_takes_the_context_slot_and_carries_no_loss() {
         Turn::new(Role::User, "hi"),
         Turn::new(Role::Assistant, "hello"),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
     assert_eq!(ex.tokens.iter().filter(|&&t| t == CONTEXT_TOKEN).count(), 1);
     let text = tok.to_text(&ex.tokens);
     assert!(text.contains("you are terse"), "{text}");
@@ -359,7 +368,7 @@ fn a_dangling_user_turn_is_dropped() {
         Turn::new(Role::Assistant, "yes"),
         Turn::new(Role::User, "unanswered"),
     ];
-    let ex = build_example_turns(&tok, &turns).unwrap();
+    let ex = Chat::new(&turns).example(&tok).unwrap();
     let text = tok.to_text(&ex.tokens);
     assert!(!text.contains("unanswered"), "{text}");
     assert!(text.ends_with(&tok.to_text(&[END_TOKEN])) || ex.tokens.last() == Some(&END_TOKEN));
@@ -369,5 +378,5 @@ fn a_dangling_user_turn_is_dropped() {
 fn an_assistant_only_conversation_is_rejected() {
     let tok = Utf8Tokenizer::new();
     let turns = vec![Turn::new(Role::Assistant, "unprompted")];
-    assert!(build_example_turns(&tok, &turns).is_none());
+    assert!(Chat::new(&turns).example(&tok).is_none());
 }

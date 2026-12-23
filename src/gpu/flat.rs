@@ -1,6 +1,6 @@
 //! A small fully GPU-resident training stack, checking that the ported ops compose.
 
-use super::ops::{self, GpuRmsForward};
+use super::ops::GpuRmsForward;
 use super::{GTensor, Gpu, linear::Linear};
 use crate::cpu::optim::AdamCfg;
 use crate::tensor::Tensor;
@@ -84,11 +84,11 @@ impl Flat {
 
     /// Forward to capped logits `[B, vocab]`. Caches everything backward needs.
     pub fn forward(&mut self, gpu: &Gpu, ids: &[usize]) -> GTensor<f32> {
-        let e = ops::embedding_gather(gpu, &self.table, ids, self.dim);
+        let e = gpu.embedding().gather(&self.table, ids, self.dim);
         let h = self.lin1.forward_alloc(gpu, &e);
-        let (rms_out, rms) = ops::rms_norm_forward(gpu, &h, &self.gamma, self.hidden, EPS);
+        let (rms_out, rms) = gpu.rms().forward(&h, &self.gamma, self.hidden, EPS);
         let pre = self.head.forward_alloc(gpu, &rms_out);
-        let logits = ops::softcap_forward(gpu, &pre, self.cap);
+        let logits = gpu.elem().softcap(&pre, self.cap);
         self.ids = ids.to_vec();
         self.rms = Some(rms);
         self.logits = Some(logits.dup(gpu));
@@ -103,10 +103,9 @@ impl Flat {
         let cache = self.cache.get_or_insert_with(|| {
             crate::gpu::arena::TrainingCache::for_shape(gpu, dlogits.rows(), self.hidden)
         });
-        let d_pre = ops::softcap_backward(gpu, dlogits, logits, self.cap);
+        let d_pre = gpu.elem().softcap_bwd(dlogits, logits, self.cap);
         let d_rmsout = self.head.backward_alloc(gpu, &d_pre, cache);
-        let d_h = ops::rms_norm_backward(
-            gpu,
+        let d_h = gpu.rms().backward(
             &d_rmsout,
             rms,
             self.head.saved_x(),
@@ -116,14 +115,14 @@ impl Flat {
             &cache.temps,
         );
         let d_e = self.lin1.backward_alloc(gpu, &d_h, cache);
-        ops::embedding_scatter_add(gpu, &mut self.dtable, &self.ids, &d_e, self.dim);
+        gpu.embedding()
+            .scatter_add(&mut self.dtable, &self.ids, &d_e, self.dim);
     }
 
     /// AdamW step for every parameter (embedding/scale/head undecayed, interior
     /// Linear decayed), then clear the accumulators.
     pub fn step(&mut self, gpu: &Gpu, cfg: &AdamCfg) {
-        ops::adamw(
-            gpu,
+        gpu.adamw().step(
             &mut self.table,
             &self.dtable,
             &mut self.m_tbl,
@@ -133,8 +132,7 @@ impl Flat {
         );
         self.dtable.zero_(gpu);
         self.lin1.step(gpu, cfg);
-        ops::adamw(
-            gpu,
+        gpu.adamw().step(
             &mut self.gamma,
             &self.dgamma,
             &mut self.m_g,
@@ -155,7 +153,7 @@ impl Flat {
         cfg: &AdamCfg,
     ) -> f32 {
         let logits = self.forward(gpu, ids);
-        let (loss, dlogits) = ops::softmax_cross_entropy(gpu, &logits, targets);
+        let (loss, dlogits) = gpu.ce().softmax_ce(&logits, targets);
         self.backward(gpu, &dlogits);
         self.step(gpu, cfg);
         loss

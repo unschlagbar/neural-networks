@@ -130,21 +130,21 @@ fn main() {
         let mut dh = GTensor::zeros(&gpu, &[1, h]);
         let iters = 2047;
         let t = gpu_time(&gpu, 10, iters, || {
-            ops::matmul_nn_into(&gpu, &hs, &whr, &mut gh, 0.0)
+            gpu.matmul().nn_into(&hs, &whr, &mut gh, 0.0)
         });
         println!(
             "fwd gemm  [1,{h}]x[{h},{h4}]        {:>8.1?} for {iters}",
             std::time::Duration::from_secs_f64(t)
         );
         let t = gpu_time(&gpu, 10, iters, || {
-            ops::matmul_nn_into(&gpu, &gh, &whr_t, &mut dh, 0.0)
+            gpu.matmul().nn_into(&gh, &whr_t, &mut dh, 0.0)
         });
         println!(
             "bwd gemm  [1,{h4}]x[{h4},{h}]  (nn) {:>8.1?} for {iters}",
             std::time::Duration::from_secs_f64(t)
         );
         let t = gpu_time(&gpu, 10, iters, || {
-            ops::matmul_nt_into(&gpu, &gh, &whr, &mut dh, 0.0)
+            gpu.matmul().nt_into(&gh, &whr, &mut dh, 0.0)
         });
         println!(
             "bwd gemm  [1,{h4}]x[{h},{h4}]T (nt) {:>8.1?} for {iters}",
@@ -154,7 +154,8 @@ fn main() {
 
     // Isolate the two per-timestep kernels (B=1, H=512, T=2047).
     {
-        use neural_networks::gpu::ops::{SlabBuf, SlstmSlabs};
+        use neural_networks::gpu::ops::SlabBuf;
+        use neural_networks::gpu::slstm::SlstmSlabs;
         let (b, t, h) = (1usize, 2047usize, 512usize);
         let h4 = 4 * h;
         let act = || SlabBuf::new(&gpu, &[b, t, h]);
@@ -188,8 +189,7 @@ fn main() {
         let dy = GTensor::zeros(&gpu, &[b, t, h]);
         let mut step = 0usize;
         let tf = gpu_time(&gpu, 10, t, || {
-            ops::slstm_step_fused(
-                &gpu,
+            gpu.slstm().step_fused(
                 &mut g,
                 &gh,
                 &bcat,
@@ -207,8 +207,7 @@ fn main() {
         });
         let mut step = 0usize;
         let tb = gpu_time(&gpu, 10, t, || {
-            ops::slstm_step_fused_bwd(
-                &gpu,
+            gpu.slstm().step_fused_bwd(
                 &dy,
                 &mut g,
                 &mut dgh,

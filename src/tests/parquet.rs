@@ -1,4 +1,7 @@
-use super::*;
+use super::chunk::ByteArrays;
+use super::meta::{Leaf, SchemaElement};
+use super::rle::RleDecoder;
+use super::snappy::Snappy;
 
 /// Snappy round-trip against literals and back-references, including the
 /// overlapping-copy case that encodes runs.
@@ -12,7 +15,7 @@ fn snappy_decodes_literals_and_copies() {
     // copy1: len 6 -> (6-4)=2 in bits 2..5, offset 3
     src.push(0x01 | (2 << 2) | ((3 >> 8) << 5) as u8);
     src.push(3);
-    assert_eq!(snappy_decompress(&src).unwrap(), b"abcabcabc");
+    assert_eq!(Snappy::decompress(&src).unwrap(), b"abcabcabc");
 }
 
 /// Bit-packed RLE runs must unpack LSB-first across byte boundaries.
@@ -70,7 +73,7 @@ fn schema_leaves_computes_paths_and_levels() {
         el("content", Some(6), 1, 0),
         el("source", Some(6), 1, 0),
     ];
-    let leaves = schema_leaves(&schema);
+    let leaves = Leaf::collect(&schema);
     let paths: Vec<&str> = leaves.iter().map(|l| l.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -90,11 +93,11 @@ fn schema_leaves_computes_paths_and_levels() {
 
 #[test]
 fn level_width_is_the_bits_the_max_level_needs() {
-    assert_eq!(level_width(0), 0);
-    assert_eq!(level_width(1), 1);
-    assert_eq!(level_width(2), 2);
-    assert_eq!(level_width(3), 2);
-    assert_eq!(level_width(4), 3);
+    assert_eq!(RleDecoder::level_width(0), 0);
+    assert_eq!(RleDecoder::level_width(1), 1);
+    assert_eq!(RleDecoder::level_width(2), 2);
+    assert_eq!(RleDecoder::level_width(3), 2);
+    assert_eq!(RleDecoder::level_width(4), 3);
 }
 
 #[test]
@@ -108,8 +111,10 @@ fn plain_page_limit_is_relative_to_what_is_already_decoded() {
         d
     };
     let mut out = Vec::new();
-    plain_byte_arrays(&page(&["a", "b"]), 2, &mut out).unwrap();
-    plain_byte_arrays(&page(&["c", "d", "e"]), 3, &mut out).unwrap();
+    ByteArrays(&mut out).plain(&page(&["a", "b"]), 2).unwrap();
+    ByteArrays(&mut out)
+        .plain(&page(&["c", "d", "e"]), 3)
+        .unwrap();
     assert_eq!(
         out,
         vec![
@@ -131,7 +136,7 @@ fn plain_byte_arrays_round_trip() {
         data.extend_from_slice(s.as_bytes());
     }
     let mut out = Vec::new();
-    plain_byte_arrays(&data, 3, &mut out).unwrap();
+    ByteArrays(&mut out).plain(&data, 3).unwrap();
     assert_eq!(
         out,
         vec![b"hello".to_vec(), b"".to_vec(), b"world!".to_vec()]

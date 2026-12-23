@@ -10,7 +10,10 @@ use neural_networks::audio::librispeech::LibriSpeech;
 use neural_networks::audio::segments::WordSegments;
 use neural_networks::config::{AUDIO_DATA, AUDIO_FEATS, AUDIO_SR};
 use neural_networks::gpu::audio::AudioEncoder;
-use neural_networks::gpu::{GTensor, Gpu, hierarchical::Hierarchical as GpuHier};
+use neural_networks::gpu::{
+    GTensor, Gpu,
+    hierarchical::{Given, Hierarchical as GpuHier, Window},
+};
 use neural_networks::infer::Hierarchical;
 use neural_networks::segment::word_ends;
 use neural_networks::tensor::Tensor;
@@ -47,7 +50,10 @@ fn main() {
     let embeds = encode(&slices(&words[..words.len() - 1], &raw));
     let hc = embeds.len() / (words.len() - 1);
     let given = GTensor::from_host(&gpu, &Tensor::new(&[words.len() - 1, hc], embeds));
-    g.eval_loss_embeds(&gpu, &given, &tokens, &words, None);
+    g.eval_window(
+        &gpu,
+        Window::new(&tokens, &words).given(Given::All(&given, None)),
+    );
     println!("GPU reading text: {teacher:.4}   GPU reading the CPU encoder's e_w: {:.4}", g.last_word_loss());
 
     let corpus = LibriSpeech::load(AUDIO_DATA, "dev-clean").unwrap();
@@ -93,7 +99,10 @@ fn main() {
         g.eval_loss(&gpu, &tokens, &words);
         let teacher = g.last_word_loss();
         let given = GTensor::from_host(&gpu, &Tensor::new(&[n - 1, hc], audio[..(n - 1) * hc].to_vec()));
-        g.eval_loss_embeds(&gpu, &given, &tokens, &words, None);
+        g.eval_window(
+            &gpu,
+            Window::new(&tokens, &words).given(Given::All(&given, None)),
+        );
         println!("  GPU loss: text {teacher:.3}, audio {:.3}", g.last_word_loss());
     }
 }

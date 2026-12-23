@@ -7,7 +7,6 @@ fn main() {
     use neural_networks::cpu::optim::AdamCfg;
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;
-    use neural_networks::gpu::tiny::tiny_model;
     use neural_networks::tokenizer_utf8::Utf8Tokenizer;
 
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -22,7 +21,7 @@ fn main() {
     };
     let gpu = Gpu::new().expect("gpu");
     let tok = Utf8Tokenizer::new();
-    let (cfg, layout) = tiny_model(&arch, tok.vocab_size(), tok.w_token() as usize);
+    let (cfg, layout) = arch.model(tok.vocab_size(), tok.w_token() as usize);
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
     if std::env::var_os("NO_OFFLOAD").is_some() {
         model.set_offload(&gpu, false);

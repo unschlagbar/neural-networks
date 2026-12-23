@@ -75,9 +75,9 @@ pub struct Arch {
 
 // Training
 
-pub const LR: f32 = 7e-4;
+pub const LR: f32 = 8e-4;
 /// Windows accumulated per optimizer step.
-pub const BATCH_SIZE: usize = 16;
+pub const BATCH_SIZE: usize = 64;
 /// Windows over which the rate ramps up to `LR`; from there it follows a
 /// cosine down to `FINAL_LR_SCALE · LR` at the run's last step.
 pub const WARMUP_WINDOWS: usize = 200;

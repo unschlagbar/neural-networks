@@ -5,7 +5,7 @@
 //!
 //! A graph holds raw device addresses, so it is valid exactly as long as nothing it
 //! addresses has been freed. Every device free on the training path is counted
-//! ([`freed`]), and a [`Graphs`] drops all its graphs whenever the count moved. A
+//! ([`Graphs::freed`]), and a [`Graphs`] drops all its graphs whenever the count moved. A
 //! warm training window frees nothing, so graphs replay from the second window on.
 //! The bf16 weight caches a replay reads are restaged by the caller whenever a
 //! weight changed.
@@ -30,6 +30,17 @@ pub enum Sweep {
     Dry,
 }
 
+impl Sweep {
+    /// The calling thread's sweep state.
+    pub fn current() -> Self {
+        SWEEP.with(|s| s.get())
+    }
+
+    fn set(self) {
+        SWEEP.with(|c| c.set(self));
+    }
+}
+
 static FREES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -38,39 +49,6 @@ thread_local! {
     static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The open capture allocated: its graph would allocate on every launch.
     static DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// With `NN_NO_GRAPHS` set every pass runs eagerly. A graphed run must match it bit
-/// for bit; a difference means a replay read a stale address or argument.
-pub fn disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("NN_NO_GRAPHS").is_some())
-}
-
-/// Count a device free: every stored graph may address the freed memory.
-pub fn freed() {
-    FREES.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Device frees since the start.
-pub fn frees() -> u64 {
-    FREES.load(Ordering::Relaxed)
-}
-
-/// Call before every device allocation.
-pub fn before_alloc() {
-    assert!(sweep() != Sweep::Dry, "graph: allocation in a replayed call");
-    if CAPTURING.with(|c| c.get()) {
-        DIRTY.with(|d| d.set(true));
-    }
-}
-
-pub fn sweep() -> Sweep {
-    SWEEP.with(|s| s.get())
-}
-
-fn set_sweep(s: Sweep) {
-    SWEEP.with(|c| c.set(s));
 }
 
 /// What one pass does.
@@ -107,13 +85,38 @@ struct Slot {
 #[derive(Default)]
 pub struct Graphs {
     slots: HashMap<u64, Slot>,
-    /// [`frees`] when the stored graphs were captured.
+    /// [`frees`](Self::frees) when the stored graphs were captured.
     epoch: u64,
     window: u64,
     stats: Stats,
 }
 
 impl Graphs {
+    /// With `NN_NO_GRAPHS` set every pass runs eagerly. A graphed run must match it bit
+    /// for bit; a difference means a replay read a stale address or argument.
+    pub fn disabled() -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OFF.get_or_init(|| std::env::var_os("NN_NO_GRAPHS").is_some())
+    }
+
+    /// Count a device free: every stored graph may address the freed memory.
+    pub fn freed() {
+        FREES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Device frees since the start.
+    pub fn frees() -> u64 {
+        FREES.load(Ordering::Relaxed)
+    }
+
+    /// Call before every device allocation.
+    pub fn before_alloc() {
+        assert!(Sweep::current() != Sweep::Dry, "graph: allocation in a replayed call");
+        if CAPTURING.with(|c| c.get()) {
+            DIRTY.with(|d| d.set(true));
+        }
+    }
+
     /// Start a window: drop the least recently used keys past [`MAX_SLOTS`].
     pub fn window_start(&mut self) {
         self.window += 1;
@@ -126,16 +129,16 @@ impl Graphs {
     /// The plan for a pass whose launches are fixed by `parts`. A key's first pass
     /// runs eagerly: it may still create the buffers later passes reuse.
     pub fn plan(&mut self, parts: &[u64]) -> Plan {
-        if disabled() {
+        if Self::disabled() {
             self.stats.eager += 1;
             return Plan::Eager;
         }
-        if frees() != self.epoch {
+        if Self::frees() != self.epoch {
             if !self.slots.is_empty() {
                 self.stats.dropped += 1;
             }
             self.slots.clear();
-            self.epoch = frees();
+            self.epoch = Self::frees();
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         parts.hash(&mut h);
@@ -161,13 +164,13 @@ impl Graphs {
         match plan {
             Plan::Eager => body(),
             Plan::Capture(key) => {
-                let epoch = frees();
-                begin_capture(gpu);
+                let epoch = Self::frees();
+                Exec::begin_capture(gpu);
                 body();
-                let exec = end_capture(gpu);
+                let exec = Exec::end_capture(gpu);
                 exec.launch(gpu);
                 // A free inside the pass may already have moved something it addressed.
-                if DIRTY.with(|d| d.replace(false)) || frees() != epoch {
+                if DIRTY.with(|d| d.replace(false)) || Self::frees() != epoch {
                     self.stats.dirty += 1;
                 } else if let Some(slot) = self.slots.get_mut(&key) {
                     slot.exec = Some(exec);
@@ -176,9 +179,9 @@ impl Graphs {
             Plan::Replay(key) => {
                 let slot = self.slots.get(&key).expect("graph: replay of an unknown key");
                 slot.exec.as_ref().expect("graph: replay without a capture").launch(gpu);
-                set_sweep(Sweep::Dry);
+                Sweep::Dry.set();
                 body();
-                set_sweep(Sweep::Off);
+                Sweep::Off.set();
             }
         }
     }
@@ -186,24 +189,6 @@ impl Graphs {
     pub fn stats(&self) -> Stats {
         self.stats
     }
-}
-
-/// Run `f`; if it runs out of device memory, hand the pool's cached free memory back
-/// to the driver and run it once more. A graph's instantiation and first launch take
-/// memory outside the stream-ordered pool, and the pool keeps what it once held
-/// (`keep_pool_cached`), so late in a run that memory may all be the pool's.
-fn retry_oom(gpu: &Gpu, mut f: impl FnMut() -> sys::CUresult) -> sys::CUresult {
-    let r = f();
-    if r != sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
-        return r;
-    }
-    eprintln!("graph: out of memory outside the pool; trimming the pool and retrying");
-    super::trim_pool(gpu);
-    f()
-}
-
-fn check(r: sys::CUresult, what: &str) {
-    assert_eq!(r, sys::CUresult::CUDA_SUCCESS, "graph: {what}: {r:?}");
 }
 
 /// An instantiated graph.
@@ -218,33 +203,58 @@ impl Drop for Exec {
 
 impl Exec {
     fn launch(&self, gpu: &Gpu) {
-        let r = retry_oom(gpu, || unsafe { sys::cuGraphLaunch(self.0, gpu.stream.cu_stream()) });
-        check(r, "launch");
+        let launch = || unsafe { sys::cuGraphLaunch(self.0, gpu.stream.cu_stream()) };
+        let r = Self::retry_oom(gpu, launch);
+        Self::check(r, "launch");
     }
-}
 
-fn begin_capture(gpu: &Gpu) {
-    let r = unsafe {
-        sys::cuStreamBeginCapture_v2(
-            gpu.stream.cu_stream(),
-            sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
-        )
-    };
-    check(r, "begin capture");
-    CAPTURING.with(|c| c.set(true));
-    DIRTY.with(|d| d.set(false));
-}
+    /// Run `f`; if it runs out of device memory, hand the pool's cached free memory
+    /// back to the driver and run it once more. A graph's instantiation and first
+    /// launch take memory outside the stream-ordered pool, and the pool keeps what it
+    /// once held (`MemPool::keep_cached`), so late in a run that memory may all be the
+    /// pool's.
+    fn retry_oom(gpu: &Gpu, mut f: impl FnMut() -> sys::CUresult) -> sys::CUresult {
+        let r = f();
+        if r != sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+            return r;
+        }
+        eprintln!("graph: out of memory outside the pool; trimming the pool and retrying");
+        gpu.trim_pool();
+        f()
+    }
 
-/// End the capture begun by [`begin_capture`] and instantiate it.
-fn end_capture(gpu: &Gpu) -> Exec {
-    CAPTURING.with(|c| c.set(false));
-    let mut graph: sys::CUgraph = std::ptr::null_mut();
-    check(unsafe { sys::cuStreamEndCapture(gpu.stream.cu_stream(), &mut graph) }, "end capture");
-    assert!(!graph.is_null(), "graph: capture produced no graph");
-    let mut exec: sys::CUgraphExec = std::ptr::null_mut();
-    let r = retry_oom(gpu, || unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) });
-    // SAFETY: the instantiated graph keeps no reference to its template.
-    unsafe { sys::cuGraphDestroy(graph) };
-    check(r, "instantiate");
-    Exec(exec)
+    fn check(r: sys::CUresult, what: &str) {
+        assert_eq!(r, sys::CUresult::CUDA_SUCCESS, "graph: {what}: {r:?}");
+    }
+
+    /// Open a capture on the stream; the launches until
+    /// [`end_capture`](Self::end_capture) become the graph.
+    fn begin_capture(gpu: &Gpu) {
+        let r = unsafe {
+            sys::cuStreamBeginCapture_v2(
+                gpu.stream.cu_stream(),
+                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+            )
+        };
+        Self::check(r, "begin capture");
+        CAPTURING.with(|c| c.set(true));
+        DIRTY.with(|d| d.set(false));
+    }
+
+    /// End the capture begun by [`begin_capture`](Self::begin_capture) and
+    /// instantiate it.
+    fn end_capture(gpu: &Gpu) -> Self {
+        CAPTURING.with(|c| c.set(false));
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(gpu.stream.cu_stream(), &mut graph) };
+        Self::check(r, "end capture");
+        assert!(!graph.is_null(), "graph: capture produced no graph");
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        let instantiate = || unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        let r = Self::retry_oom(gpu, instantiate);
+        // SAFETY: the instantiated graph keeps no reference to its template.
+        unsafe { sys::cuGraphDestroy(graph) };
+        Self::check(r, "instantiate");
+        Exec(exec)
+    }
 }

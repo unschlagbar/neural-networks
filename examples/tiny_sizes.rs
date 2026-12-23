@@ -14,8 +14,7 @@ fn main() {
     use neural_networks::config::tiny::{self, Arch};
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;
-    use neural_networks::gpu::tiny::{describe_model, tiny_model};
-    use neural_networks::tokenizer_utf8::Utf8Tokenizer;
+        use neural_networks::tokenizer_utf8::Utf8Tokenizer;
 
     let gpu = Gpu::new().expect("gpu");
     let tok = Utf8Tokenizer::new();
@@ -46,10 +45,10 @@ fn main() {
         vec![("args", &custom)]
     };
     for (name, arch) in presets {
-        let (cfg, layout) = tiny_model(arch, tok.vocab_size(), tok.w_token() as usize);
+        let (cfg, layout) = arch.model(tok.vocab_size(), tok.w_token() as usize);
         let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
         let (enc, bb, dec, other) = model.param_counts();
-        println!("{name:>5}: {}", describe_model(&mut model));
+        println!("{name:>5}: {}", model.describe());
         println!(
             "       {} total: encoder {:.2}M, backbone {:.2}M, decoder {:.2}M, other {:.2}M",
             enc + bb + dec + other,

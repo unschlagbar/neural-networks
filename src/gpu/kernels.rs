@@ -157,51 +157,67 @@ const COOP_CANARY: &[(&str, usize)] = &[
 /// build the cooperative kernels can still store activations in bf16.
 const BF16_NAMES: &[&str] = &["cast_f32_to_bf16", "cast_bf16_to_f32", "quantize_bf16_inplace"];
 
-/// Directory holding `cuda_bf16.h`, or `None` if it cannot be found.
-fn cuda_include_dir() -> Option<String> {
-    if let Ok(d) = std::env::var("CUDA_INCLUDE_DIR")
-        && std::path::Path::new(&d).join("cuda_bf16.h").is_file()
-    {
-        return Some(d);
-    }
-    let mut roots: Vec<String> = Vec::new();
-    if let Ok(home) = std::env::var("CUDA_HOME") {
-        roots.push(format!("{home}/include"));
-    }
-    if let Ok(path) = std::env::var("CUDA_PATH") {
-        roots.push(format!("{path}/include"));
-    }
-    roots.extend(
-        [
-            "/opt/cuda/include",
-            "/usr/local/cuda/include",
-            "/usr/include",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    roots
-        .into_iter()
-        .find(|d| std::path::Path::new(d).join("cuda_bf16.h").is_file())
+/// The CUDA headers NVRTC needs for bf16 and the cooperative kernels.
+struct CudaIncludes {
+    main: String,
 }
 
-/// Extra `-I` directories needed alongside [`cuda_include_dir`].
-fn extra_include_dirs(main: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for cand in [
-        format!("{main}/cccl"),
-        "/usr/include/cccl".to_string(),
-        "/usr/local/cuda/include/cccl".to_string(),
-    ] {
-        if std::path::Path::new(&cand)
-            .join("cuda/std/type_traits")
-            .is_file()
+impl CudaIncludes {
+    /// The directory holding `cuda_bf16.h`, or `None` if it cannot be found.
+    fn find() -> Option<Self> {
+        if let Ok(d) = std::env::var("CUDA_INCLUDE_DIR")
+            && std::path::Path::new(&d).join("cuda_bf16.h").is_file()
         {
-            out.push(cand);
-            break;
+            return Some(Self { main: d });
         }
+        let mut roots: Vec<String> = Vec::new();
+        if let Ok(home) = std::env::var("CUDA_HOME") {
+            roots.push(format!("{home}/include"));
+        }
+        if let Ok(path) = std::env::var("CUDA_PATH") {
+            roots.push(format!("{path}/include"));
+        }
+        roots.extend(
+            [
+                "/opt/cuda/include",
+                "/usr/local/cuda/include",
+                "/usr/include",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        roots
+            .into_iter()
+            .find(|d| std::path::Path::new(d).join("cuda_bf16.h").is_file())
+            .map(|main| Self { main })
     }
-    out
+
+    /// Extra directories needed alongside `main`.
+    fn extra(&self) -> Vec<String> {
+        let main = &self.main;
+        let mut out = Vec::new();
+        for cand in [
+            format!("{main}/cccl"),
+            "/usr/include/cccl".to_string(),
+            "/usr/local/cuda/include/cccl".to_string(),
+        ] {
+            if std::path::Path::new(&cand)
+                .join("cuda/std/type_traits")
+                .is_file()
+            {
+                out.push(cand);
+                break;
+            }
+        }
+        out
+    }
+
+    /// `-I` options for `main` and then every extra directory.
+    fn flags(&self) -> Vec<String> {
+        std::iter::once(format!("-I{}", self.main))
+            .chain(self.extra().iter().map(|d| format!("-I{d}")))
+            .collect()
+    }
 }
 
 /// All compiled kernels, held by name. Cloneable (each `CudaFunction` is an
@@ -215,52 +231,57 @@ struct Handle(sys::CUfunction);
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
-/// The driver handle behind `f`, which cudarc keeps to itself: read off the node a
-/// launch of `f` leaves in a throwaway capture, which never runs.
-fn driver_handle(ctx: &Arc<CudaContext>, f: &CudaFunction) -> Result<sys::CUfunction, String> {
-    let fail = |what: &str, r: sys::CUresult| format!("finding a kernel handle: {what}: {r:?}");
-    let stream = ctx.new_stream().map_err(|e| format!("finding a kernel handle: stream: {e:?}"))?;
-    // More zero arguments than any kernel takes; a launch reads as many as it has.
-    let zero = 0u64;
-    let mut lb = stream.launch_builder(f);
-    for _ in 0..64 {
-        lb.arg(&zero);
-    }
-    let cfg = LaunchConfig {
-        grid_dim: (1, 1, 1),
-        block_dim: (32, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    // SAFETY: the launch is only recorded into a graph that is destroyed unrun.
-    unsafe {
-        let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
-        let r = sys::cuStreamBeginCapture_v2(stream.cu_stream(), mode);
-        if r != sys::CUresult::CUDA_SUCCESS {
-            return Err(fail("begin capture", r));
+impl Handle {
+    /// The driver handle behind `f`, which cudarc keeps to itself: read off the node a
+    /// launch of `f` leaves in a throwaway capture, which never runs.
+    fn of(ctx: &Arc<CudaContext>, f: &CudaFunction) -> Result<Self, String> {
+        let fail = |what: &str, r: sys::CUresult| format!("finding a kernel handle: {what}: {r:?}");
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| format!("finding a kernel handle: stream: {e:?}"))?;
+        // More zero arguments than any kernel takes; a launch reads as many as it has.
+        let zero = 0u64;
+        let mut lb = stream.launch_builder(f);
+        for _ in 0..64 {
+            lb.arg(&zero);
         }
-        let launched = lb.launch(cfg);
-        let mut graph: sys::CUgraph = std::ptr::null_mut();
-        let r = sys::cuStreamEndCapture(stream.cu_stream(), &mut graph);
-        if r != sys::CUresult::CUDA_SUCCESS {
-            return Err(fail("end capture", r));
-        }
-        let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        let mut n = 1usize;
-        let r = sys::cuGraphGetNodes(graph, &mut node, &mut n);
-        let mut params: sys::CUDA_KERNEL_NODE_PARAMS = std::mem::zeroed();
-        let r2 = if r == sys::CUresult::CUDA_SUCCESS && n == 1 {
-            sys::cuGraphKernelNodeGetParams_v2(node, &mut params)
-        } else {
-            r
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
         };
-        sys::cuGraphDestroy(graph);
-        launched.map_err(|e| format!("finding a kernel handle: launch: {e:?}"))?;
-        if r2 != sys::CUresult::CUDA_SUCCESS || n != 1 || params.func.is_null() {
-            return Err(fail("kernel node", r2));
+        // SAFETY: the launch is only recorded into a graph that is destroyed unrun.
+        unsafe {
+            let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+            let r = sys::cuStreamBeginCapture_v2(stream.cu_stream(), mode);
+            if r != sys::CUresult::CUDA_SUCCESS {
+                return Err(fail("begin capture", r));
+            }
+            let launched = lb.launch(cfg);
+            let mut graph: sys::CUgraph = std::ptr::null_mut();
+            let r = sys::cuStreamEndCapture(stream.cu_stream(), &mut graph);
+            if r != sys::CUresult::CUDA_SUCCESS {
+                return Err(fail("end capture", r));
+            }
+            let mut node: sys::CUgraphNode = std::ptr::null_mut();
+            let mut n = 1usize;
+            let r = sys::cuGraphGetNodes(graph, &mut node, &mut n);
+            let mut params: sys::CUDA_KERNEL_NODE_PARAMS = std::mem::zeroed();
+            let r2 = if r == sys::CUresult::CUDA_SUCCESS && n == 1 {
+                sys::cuGraphKernelNodeGetParams_v2(node, &mut params)
+            } else {
+                r
+            };
+            sys::cuGraphDestroy(graph);
+            launched.map_err(|e| format!("finding a kernel handle: launch: {e:?}"))?;
+            if r2 != sys::CUresult::CUDA_SUCCESS || n != 1 || params.func.is_null() {
+                return Err(fail("kernel node", r2));
+            }
+            Ok(Self(params.func))
         }
-        Ok(params.func)
     }
 }
+
 
 pub struct Kernels {
     funcs: std::collections::HashMap<&'static str, CudaFunction>,
@@ -322,15 +343,14 @@ impl Kernels {
             ));
         }
 
-        let inc = cuda_include_dir();
+        let inc = CudaIncludes::find();
         let want_bf16 = inc.is_some();
         let base_opts = |bf16: bool| -> CompileOptions {
             let mut options = Vec::new();
             if bf16 {
-                let inc = inc.as_deref().expect("checked is_some");
+                let inc = inc.as_ref().expect("checked is_some");
                 options.push("-DSLAB_BF16=1".to_string());
-                options.push(format!("-I{inc}"));
-                options.extend(extra_include_dirs(inc).iter().map(|d| format!("-I{d}")));
+                options.extend(inc.flags());
             }
             CompileOptions {
                 options,
@@ -371,10 +391,9 @@ impl Kernels {
                 "-DMMA_TF32=1".to_string(),
             ];
             if slab_bf16 {
-                let inc = inc.as_deref().expect("slab_bf16 implies an include dir");
+                let inc = inc.as_ref().expect("slab_bf16 implies an include dir");
                 options.push("-DSLAB_BF16=1".to_string());
-                options.push(format!("-I{inc}"));
-                options.extend(extra_include_dirs(inc).iter().map(|d| format!("-I{d}")));
+                options.extend(inc.flags());
             }
             let opts = CompileOptions {
                 options,
@@ -392,7 +411,7 @@ impl Kernels {
                 funcs.insert(name, f);
             }
             for &name in PDL_NAMES {
-                handles.insert(name, Handle(driver_handle(ctx, &funcs[name])?));
+                handles.insert(name, Handle::of(ctx, &funcs[name])?);
             }
             if major >= 9 {
                 for &name in CLUSTER_NAMES {
@@ -407,13 +426,9 @@ impl Kernels {
         let mut has_coop = false;
         let mut has_bf16 = false;
         let mut coop_includes: Option<Vec<String>> = None;
-        if let Some(inc) = cuda_include_dir() {
-            let extra = extra_include_dirs(&inc);
-            coop_includes = Some(
-                std::iter::once(format!("-I{inc}"))
-                    .chain(extra.iter().map(|d| format!("-I{d}")))
-                    .collect(),
-            );
+        if let Some(inc) = CudaIncludes::find() {
+            coop_includes = Some(inc.flags());
+            let extra = inc.extra();
             let mut compile_module = |define: &str,
                                       shape: &[(&str, usize)],
                                       names: &[&'static str],
@@ -422,7 +437,7 @@ impl Kernels {
                 let mut options = vec![
                     format!("--gpu-architecture=compute_{major}{minor}"),
                     format!("-D{define}=1"),
-                    format!("-I{inc}"),
+                    format!("-I{}", inc.main),
                 ];
                 options.extend(shape.iter().map(|(k, v)| format!("-D{k}={v}")));
                 if slab_bf16 {
@@ -519,9 +534,8 @@ impl Kernels {
         // Same slab width as every other module — see `load`.
         if self.slab_bf16 {
             options.push("-DSLAB_BF16=1".to_string());
-            if let Some(inc) = cuda_include_dir() {
-                options.push(format!("-I{inc}"));
-                options.extend(extra_include_dirs(&inc).iter().map(|d| format!("-I{d}")));
+            if let Some(inc) = CudaIncludes::find() {
+                options.extend(inc.flags());
             }
         }
         let built = compile_ptx_with_opts(
@@ -591,9 +605,9 @@ impl Kernels {
         self.funcs.get(name).cloned()
     }
 
-    /// The driver handle of one of the [`PDL_NAMES`], for [`super::pdl::launch`]. It
-    /// is the handle behind [`get`](Self::get)'s function, so attributes set on that
-    /// apply.
+    /// The driver handle of one of the [`PDL_NAMES`], for
+    /// [`Gpu::launch_pdl`](super::Gpu::launch_pdl). It is the handle behind
+    /// [`get`](Self::get)'s function, so attributes set on that apply.
     pub fn handle(&self, name: &str) -> Option<sys::CUfunction> {
         self.handles.get(name).map(|h| h.0)
     }

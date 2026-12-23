@@ -8,7 +8,6 @@ use cudarc::driver::{CudaContext, CudaStream};
 
 pub mod arena;
 pub mod audio;
-pub mod audio_sample;
 pub mod audio_train;
 pub mod bf16;
 pub mod block;
@@ -25,12 +24,11 @@ pub mod mlstm;
 pub mod offload;
 pub mod ops;
 pub mod pdl;
+pub mod pool;
 pub mod profile;
 pub mod rms_norm;
 pub mod slstm;
 pub mod temp;
-pub mod tiny;
-pub mod train;
 pub mod word_groups;
 
 pub use arena::{ParamArena, ParamKind, ParamSlot};
@@ -39,14 +37,8 @@ pub use buf::{Buf, SlabSlot};
 pub use gtensor::{GBuf, GTensor};
 use kernels::Kernels;
 pub use offload::{Frame, FrameStack, SharedFrames};
+use pool::MemPool;
 pub use temp::{Temp, TempCache};
-
-/// Flags for an event the host will wait on with `synchronize`. The context's
-/// scheduling policy does not reach `cuEventSynchronize` — an event spins unless it
-/// was *created* with `CU_EVENT_BLOCKING_SYNC` — so host-waited events need this.
-pub fn host_wait_event_flags() -> Option<cudarc::driver::sys::CUevent_flags> {
-    Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)
-}
 
 /// A live CUDA device: the context, its default stream, a cuBLAS handle, and the
 /// NVRTC-compiled kernel set. Cheap to clone (every field is an `Arc`). Created
@@ -57,7 +49,7 @@ pub struct Gpu {
     pub stream: Arc<CudaStream>,
     pub blas: Arc<CudaBlas>,
     /// cuBLASLt handle, for GEMMs that fold the bias into the epilogue instead of
-    /// seeding it with `broadcast_row` (see `Linear::forward_raw`). Shares `stream`
+    /// seeding it with `Reduce::broadcast_row` (see `Linear::forward_raw`). Shares `stream`
     /// with `blas`, so the two stay in issue order.
     pub blas_lt: Arc<CudaBlasLT>,
     pub kernels: Arc<Kernels>,
@@ -68,12 +60,12 @@ pub struct Gpu {
     /// the op-at-a-time path rather than failing the opt-in.
     pub max_shared_optin: usize,
     /// Number of SMs. A cooperative launch's grid must be co-resident, so this is
-    /// the ceiling on its block count — see `ops::slstm_fused_time_geometry`.
+    /// the ceiling on its block count — see `SlstmKernels::fused_time_geometry`.
     pub sm_count: usize,
     /// 32-bit registers one SM's file holds. Shared memory is not the only thing
     /// that can keep a block off an SM entirely, and a cooperative launch that
     /// cannot place one block deadlocks rather than running slowly — see
-    /// `ops::fused_fwd_threads_for`.
+    /// `SlstmKernels::fused_fwd_threads_for`.
     pub regs_per_sm: usize,
     /// One counter per column tile for the banded `col_sum_part`, whose last block
     /// per tile folds the bands. All-zero between launches; shared by clones, which
@@ -91,22 +83,14 @@ pub struct Gpu {
 /// cuBLAS's recommended workspace for sm_90 and newer.
 const BLAS_WORKSPACE: usize = 32 << 20;
 
-fn set_blas_workspace(blas: &CudaBlas, ws: &cudarc::driver::CudaSlice<u8>, stream: &CudaStream) -> Result<(), String> {
-    use cudarc::driver::DevicePtr;
-    let (ptr, _sync) = ws.device_ptr(stream);
-    // SAFETY: `ws` is a live device allocation of `BLAS_WORKSPACE` bytes that the
-    // `Gpu` keeps alive as long as the handle.
-    let status = unsafe {
-        cudarc::cublas::sys::cublasSetWorkspace_v2(*blas.handle(), ptr as *mut _, BLAS_WORKSPACE)
-    };
-    match status {
-        cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS => Ok(()),
-        e => Err(format!("cublasSetWorkspace failed: {e:?}")),
-    }
-}
-
 
 impl Gpu {
+    /// Flags for an event the host will wait on with `synchronize`. The context's
+    /// scheduling policy does not reach `cuEventSynchronize` — an event spins unless it
+    /// was *created* with `CU_EVENT_BLOCKING_SYNC` — so host-waited events need this.
+    pub const HOST_WAIT_EVENT: Option<cudarc::driver::sys::CUevent_flags> =
+        Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+
     /// Initialise CUDA device 0. Returns an error string (rather than panicking)
     pub fn new() -> Result<Self, String> {
         let context = CudaContext::new(0).map_err(|e| format!("CUDA init failed: {e:?}"))?;
@@ -131,7 +115,7 @@ impl Gpu {
         let stream = context
             .new_stream()
             .map_err(|e| format!("stream creation failed: {e:?}"))?;
-        keep_pool_cached()?;
+        MemPool::device0()?.keep_cached()?;
         let blas =
             CudaBlas::new(stream.clone()).map_err(|e| format!("cuBLAS init failed: {e:?}"))?;
         let blas_lt =
@@ -159,8 +143,7 @@ impl Gpu {
             .map_err(|e| format!("allocating chunk tickets failed: {e:?}"))?;
         let blas_workspace = unsafe { stream.alloc::<u8>(BLAS_WORKSPACE) }
             .map_err(|e| format!("allocating the cuBLAS workspace failed: {e:?}"))?;
-        set_blas_workspace(&blas, &blas_workspace, &stream)?;
-        Ok(Self {
+        let gpu = Self {
             context,
             stream,
             blas_workspace: Arc::new(blas_workspace),
@@ -172,59 +155,24 @@ impl Gpu {
             regs_per_sm,
             col_sum_tickets: Arc::new(col_sum_tickets),
             chunk_tickets: Arc::new(chunk_tickets),
-        })
-    }
-}
-
-/// Device memory currently **allocated** from the async pool, in MB.
-pub fn pool_used_mb() -> Option<f64> {
-    use cudarc::driver::sys;
-    let pool = unsafe {
-        let dev = cudarc::driver::result::device::get(0).ok()?;
-        cudarc::driver::result::device::get_default_mem_pool(dev).ok()?
-    };
-    let mut v: u64 = 0;
-    unsafe {
-        cudarc::driver::result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-            &mut v as *mut u64 as *mut std::ffi::c_void,
-        )
-        .ok()?;
-    }
-    Some(v as f64 / (1024.0 * 1024.0))
-}
-
-/// The async pool's default release threshold is 0: every synchronize hands its free
-/// blocks back to the driver, and the next window maps them again. Only `trim_pool`
-/// releases memory.
-fn keep_pool_cached() -> Result<(), String> {
-    use cudarc::driver::{result, sys};
-    let mut keep = u64::MAX;
-    unsafe {
-        let dev = result::device::get(0).map_err(|e| format!("device query failed: {e:?}"))?;
-        let pool = result::device::get_default_mem_pool(dev)
-            .map_err(|e| format!("default mem pool query failed: {e:?}"))?;
-        result::mem_pool::set_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-            &mut keep as *mut u64 as *mut std::ffi::c_void,
-        )
-        .map_err(|e| format!("setting pool release threshold failed: {e:?}"))
-    }
-}
-
-/// Hand every cached-but-unused block in the async pool back to the driver.
-pub fn trim_pool(gpu: &Gpu) {
-    gpu.stream.synchronize().expect("sync before trim");
-    unsafe {
-        let Ok(dev) = cudarc::driver::result::device::get(0) else {
-            return;
         };
-        let Ok(pool) = cudarc::driver::result::device::get_default_mem_pool(dev) else {
-            return;
+        gpu.set_blas_workspace()?;
+        Ok(gpu)
+    }
+
+    fn set_blas_workspace(&self) -> Result<(), String> {
+        use cudarc::driver::DevicePtr;
+        let (ptr, _sync) = self.blas_workspace.device_ptr(&self.stream);
+        // SAFETY: `blas_workspace` is a live device allocation of `BLAS_WORKSPACE`
+        // bytes that the `Gpu` keeps alive as long as the handle.
+        let handle = *self.blas.handle();
+        let status = unsafe {
+            cudarc::cublas::sys::cublasSetWorkspace_v2(handle, ptr as *mut _, BLAS_WORKSPACE)
         };
-        let _ = cudarc::driver::result::mem_pool::trim_to(pool, 0);
+        match status {
+            cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS => Ok(()),
+            e => Err(format!("cublasSetWorkspace failed: {e:?}")),
+        }
     }
 }
 

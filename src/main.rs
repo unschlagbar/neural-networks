@@ -1,3 +1,3 @@
 fn main() {
-    neural_networks::run();
+    neural_networks::Mode::read().run();
 }

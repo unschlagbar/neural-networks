@@ -59,7 +59,7 @@ impl Ctc {
         if target.is_empty() || t < target.len() + repeats {
             return None;
         }
-        let logp = log_softmax(logits, v);
+        let logp = self.log_softmax(logits);
         // The extended label sequence: blank, l1, blank, l2, …, blank.
         let s = 2 * target.len() + 1;
         let label = |i: usize| {
@@ -80,10 +80,10 @@ impl Ctc {
                 let prev = &alpha[(ti - 1) * s..ti * s];
                 let mut a = prev[i];
                 if i >= 1 {
-                    a = log_add(a, prev[i - 1]);
+                    a = a.log_add(prev[i - 1]);
                 }
                 if skip(i) {
-                    a = log_add(a, prev[i - 2]);
+                    a = a.log_add(prev[i - 2]);
                 }
                 alpha[ti * s + i] = a + logp[ti * v + label(i) as usize];
             }
@@ -96,15 +96,15 @@ impl Ctc {
                 let next = &beta[(ti + 1) * s..(ti + 2) * s];
                 let mut b = next[i];
                 if i + 1 < s {
-                    b = log_add(b, next[i + 1]);
+                    b = b.log_add(next[i + 1]);
                 }
                 if i + 2 < s && skip(i + 2) {
-                    b = log_add(b, next[i + 2]);
+                    b = b.log_add(next[i + 2]);
                 }
                 beta[ti * s + i] = b + logp[ti * v + label(i) as usize];
             }
         }
-        let log_p = log_add(alpha[(t - 1) * s + s - 1], alpha[(t - 1) * s + s - 2]);
+        let log_p = alpha[(t - 1) * s + s - 1].log_add(alpha[(t - 1) * s + s - 2]);
         if !log_p.is_finite() {
             return None;
         }
@@ -115,7 +115,7 @@ impl Ctc {
             occ.fill(f32::NEG_INFINITY);
             for i in 0..s {
                 let k = label(i) as usize;
-                occ[k] = log_add(occ[k], alpha[ti * s + i] + beta[ti * s + i]);
+                occ[k] = occ[k].log_add(alpha[ti * s + i] + beta[ti * s + i]);
             }
             for k in 0..v {
                 if occ[k].is_finite() {
@@ -136,7 +136,7 @@ impl Ctc {
         if target.is_empty() || t < target.len() + repeats {
             return None;
         }
-        let logp = log_softmax(logits, v);
+        let logp = self.log_softmax(logits);
         let s = 2 * target.len() + 1;
         let label = |i: usize| {
             if i % 2 == 0 {
@@ -202,44 +202,61 @@ impl Ctc {
     }
 
     const BLANK: u32 = CtcAlphabet::BLANK;
+
+    /// Log-softmax over each `vocab`-wide row of `logits`.
+    fn log_softmax(self, logits: &[f32]) -> Vec<f32> {
+        let v = self.vocab;
+        let mut out = vec![0.0; logits.len()];
+        for (row, o) in logits.chunks_exact(v).zip(out.chunks_exact_mut(v)) {
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = m + row.iter().map(|&z| (z - m).exp()).sum::<f32>().ln();
+            for (o, &z) in o.iter_mut().zip(row) {
+                *o = z - lse;
+            }
+        }
+        out
+    }
 }
 
 /// Levenshtein distance: the edits a character error rate counts.
-pub fn edit_distance(a: &[u32], b: &[u32]) -> usize {
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, &x) in a.iter().enumerate() {
-        let mut diag = row[0];
-        row[0] = i + 1;
-        for (j, &y) in b.iter().enumerate() {
-            let up = row[j + 1];
-            row[j + 1] = (up + 1).min(row[j] + 1).min(diag + usize::from(x != y));
-            diag = up;
-        }
-    }
-    row[b.len()]
+pub trait EditDistance {
+    fn edit_distance(&self, other: &[u32]) -> usize;
 }
 
-fn log_softmax(logits: &[f32], v: usize) -> Vec<f32> {
-    let mut out = vec![0.0; logits.len()];
-    for (row, o) in logits.chunks_exact(v).zip(out.chunks_exact_mut(v)) {
-        let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let lse = m + row.iter().map(|&z| (z - m).exp()).sum::<f32>().ln();
-        for (o, &z) in o.iter_mut().zip(row) {
-            *o = z - lse;
+impl EditDistance for [u32] {
+    fn edit_distance(&self, other: &[u32]) -> usize {
+        let (a, b) = (self, other);
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, &x) in a.iter().enumerate() {
+            let mut diag = row[0];
+            row[0] = i + 1;
+            for (j, &y) in b.iter().enumerate() {
+                let up = row[j + 1];
+                row[j + 1] = (up + 1).min(row[j] + 1).min(diag + usize::from(x != y));
+                diag = up;
+            }
         }
+        row[b.len()]
     }
-    out
 }
 
-fn log_add(a: f32, b: f32) -> f32 {
-    if a == f32::NEG_INFINITY {
-        return b;
+/// `ln(eᵃ + eᵇ)` without leaving log space.
+trait LogAdd {
+    fn log_add(self, b: f32) -> f32;
+}
+
+impl LogAdd for f32 {
+    fn log_add(self, b: f32) -> f32 {
+        let a = self;
+        if a == f32::NEG_INFINITY {
+            return b;
+        }
+        if b == f32::NEG_INFINITY {
+            return a;
+        }
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        hi + (lo - hi).exp().ln_1p()
     }
-    if b == f32::NEG_INFINITY {
-        return a;
-    }
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    hi + (lo - hi).exp().ln_1p()
 }
 
 #[cfg(test)]

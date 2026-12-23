@@ -1,7 +1,7 @@
 //! The audio encoder's features at 100 Hz: 128 Slaney mel bins (as Whisper and
 //! librosa build them) plus the frame's absolute log energy.
 
-use super::mel::{MelFilterBank, log_total_energy};
+use super::mel::MelFilterBank;
 use super::spectrum::{Spectrogram, Window};
 use crate::config::{AUDIO_FEATS, AUDIO_HOP, AUDIO_N_FFT, AUDIO_N_MELS, AUDIO_SR, AUDIO_WIN};
 
@@ -30,7 +30,7 @@ impl LogMel {
         assert_eq!(out.len(), AUDIO_FEATS, "LogMel::frame writes AUDIO_FEATS");
         let power = self.spectrum.frame(samples);
         self.bank.log_energies(power, &mut out[..AUDIO_N_MELS]);
-        out[AUDIO_N_MELS] = log_total_energy(power);
+        out[AUDIO_N_MELS] = MelFilterBank::log_total_energy(power);
     }
 
     /// Every complete frame of `audio`, `[audio.len() / AUDIO_HOP, AUDIO_FEATS]`

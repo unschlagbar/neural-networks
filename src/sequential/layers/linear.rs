@@ -3,10 +3,12 @@ use std::any::Any;
 use iron_oxide::collections::Matrix;
 use rand::random_range;
 
+use crate::data::bytes::WriteLe;
 use crate::{
-    sequential::layers::{GRAD_BLOCK, add_vec_in_place, dot, matvec_acc, outer_acc_block},
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::{GRAD_BLOCK, MatrixOps, SliceOps},
     sequential::optim::{GradMatrix, GradVec},
+    tensor::FloatSlice,
 };
 
 pub struct LinearCache {
@@ -115,12 +117,12 @@ impl LinearLayer {
     pub fn forward(&self, input: &[f32], cache: &mut LinearCache) {
         cache.input.copy_from_slice(input);
         cache.output.copy_from_slice(&self.biases);
-        matvec_acc(&self.weights, input, &mut cache.output);
+        self.weights.matvec_acc(input, &mut cache.output);
     }
 
     /// Backward.
     pub fn backward(&mut self, delta: &mut [f32], cache: &mut LinearCache) {
-        add_vec_in_place(self.grads.biases.vec(), delta);
+        self.grads.biases.vec().add_in_place(delta);
 
         let (r, c) = (self.weights.rows(), self.weights.cols());
         let slot = self.pend_len;
@@ -129,7 +131,7 @@ impl LinearLayer {
         self.pend_len += 1;
 
         for (i, dx) in cache.dx.iter_mut().enumerate() {
-            *dx = dot(delta, &self.weights[i]);
+            *dx = delta.dot(&self.weights[i]);
         }
 
         if self.pend_len == GRAD_BLOCK {
@@ -147,7 +149,7 @@ impl LinearLayer {
         self.pend_len = 0;
         let (r, c) = (self.weights.rows(), self.weights.cols());
         let gw = self.grads.weights.matrix().as_slice_mut();
-        outer_acc_block(gw, &self.pend_x, &self.pend_d, n, r, c);
+        gw.outer_acc_block(&self.pend_x, &self.pend_d, n, r, c);
     }
 
     pub fn input_size(&self) -> usize {
@@ -186,10 +188,10 @@ impl NnLayer for LinearLayer {
     }
 
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        crate::bytes::write_u32(w, self.input_size() as u32)?;
-        crate::bytes::write_u32(w, self.output_size() as u32)?;
-        crate::bytes::write_matrix(w, &self.weights)?;
-        crate::bytes::write_f32_slice(w, &self.biases)?;
+        w.write_u32(self.input_size() as u32)?;
+        w.write_u32(self.output_size() as u32)?;
+        w.write_matrix(&self.weights)?;
+        w.write_f32_slice(&self.biases)?;
         Ok(())
     }
 

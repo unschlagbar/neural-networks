@@ -25,9 +25,9 @@ fn dataset_change_forces_fresh() {
         origin: 40,
         examples: 500,
     };
-    assert_eq!(resume_or_fresh(Some(&p), 500, 100, 3), p);
-    let fresh = resume_or_fresh(Some(&p), 400, 100, 3);
+    assert_eq!(SftProgress::resume(Some(&p), 500, 100, 3), p);
+    let fresh = SftProgress::resume(Some(&p), 400, 100, 3);
     assert_eq!((fresh.epoch, fresh.done, fresh.origin), (1, 0, 100));
-    let fresh = resume_or_fresh(None, 500, 100, 3);
+    let fresh = SftProgress::resume(None, 500, 100, 3);
     assert_eq!((fresh.epoch, fresh.done), (1, 0));
 }

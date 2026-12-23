@@ -1,10 +1,12 @@
 use iron_oxide::collections::Matrix;
 
+use crate::tensor::activation::Activation;
 use crate::{
-    sequential::layers::{add_outer, add_vec_in_place, dot, matvec_into},
+    data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::{MatrixOps, SliceOps},
     sequential::optim::{GradMatrix, GradVec},
-    bytes,
+    tensor::FloatSlice,
 };
 use std::{any::Any, io};
 
@@ -180,16 +182,16 @@ impl LSTMLayer {
         cache.xh[..input.len()].copy_from_slice(input);
         cache.xh[input.len()..].copy_from_slice(&self.h);
 
-        matvec_into(&self.wf, &cache.xh, &mut cache.ft);
-        matvec_into(&self.wi, &cache.xh, &mut cache.it);
-        matvec_into(&self.wc, &cache.xh, &mut cache.ct);
-        matvec_into(&self.wo, &cache.xh, &mut cache.ot);
+        self.wf.matvec_into(&cache.xh, &mut cache.ft);
+        self.wi.matvec_into(&cache.xh, &mut cache.it);
+        self.wc.matvec_into(&cache.xh, &mut cache.ct);
+        self.wo.matvec_into(&cache.xh, &mut cache.ot);
 
         for j in 0..h {
-            cache.ft[j] = sigmoid(cache.ft[j] + self.b[F][j]);
-            cache.it[j] = sigmoid(cache.it[j] + self.b[I][j]);
+            cache.ft[j] = (cache.ft[j] + self.b[F][j]).sigmoid_naive();
+            cache.it[j] = (cache.it[j] + self.b[I][j]).sigmoid_naive();
             cache.ct[j] = (cache.ct[j] + self.b[C][j]).tanh();
-            cache.ot[j] = sigmoid(cache.ot[j] + self.b[O][j]);
+            cache.ot[j] = (cache.ot[j] + self.b[O][j]).sigmoid_naive();
         }
 
         for j in 0..h {
@@ -213,25 +215,25 @@ impl LSTMLayer {
         }
 
         for i in 0..h {
-            self.do_[i] = delta[i] * cache.c[i] * dsigmoid(cache.ot[i]);
+            self.do_[i] = delta[i] * cache.c[i] * cache.ot[i].sigmoid_prime_at();
         }
 
         for i in 0..h {
-            delta[i] = delta[i] * cache.ot[i] * dtanh(cache.c[i]) + self.dc_bptt[i];
+            delta[i] = delta[i] * cache.ot[i] * cache.c[i].tanh_prime_at() + self.dc_bptt[i];
         }
 
         for i in 0..h {
             let dc = delta[i];
-            self.df[i] = dc * cache.c_prev[i] * dsigmoid(cache.ft[i]);
-            self.di[i] = dc * cache.ct[i] * dsigmoid(cache.it[i]);
-            self.dct[i] = dc * cache.it[i] * dtanh(cache.ct[i]);
+            self.df[i] = dc * cache.c_prev[i] * cache.ft[i].sigmoid_prime_at();
+            self.di[i] = dc * cache.ct[i] * cache.it[i].sigmoid_prime_at();
+            self.dct[i] = dc * cache.it[i] * cache.ct[i].tanh_prime_at();
         }
 
         let g = &mut self.grads;
-        add_outer(g.wf.matrix(), &cache.xh, &self.df);
-        add_outer(g.wi.matrix(), &cache.xh, &self.di);
-        add_outer(g.wc.matrix(), &cache.xh, &self.dct);
-        add_outer(g.wo.matrix(), &cache.xh, &self.do_);
+        g.wf.matrix().add_outer(&cache.xh, &self.df);
+        g.wi.matrix().add_outer(&cache.xh, &self.di);
+        g.wc.matrix().add_outer(&cache.xh, &self.dct);
+        g.wo.matrix().add_outer(&cache.xh, &self.do_);
 
         for j in 0..h {
             g.b.matrix()[F][j] += self.df[j];
@@ -241,10 +243,11 @@ impl LSTMLayer {
         }
 
         for i in 0..r {
-            cache.dconcat[i] = dot(&self.wf[i], &self.df)
-                .algebraic_add(dot(&self.wi[i], &self.di))
-                .algebraic_add(dot(&self.wc[i], &self.dct))
-                .algebraic_add(dot(&self.wo[i], &self.do_));
+            cache.dconcat[i] = self.wf[i]
+                .dot(&self.df)
+                .algebraic_add(self.wi[i].dot(&self.di))
+                .algebraic_add(self.wc[i].dot(&self.dct))
+                .algebraic_add(self.wo[i].dot(&self.do_));
         }
 
         self.dh_bptt
@@ -307,13 +310,13 @@ impl NnLayer for LSTMLayer {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        bytes::write_matrix(w, &self.wf)?;
-        bytes::write_matrix(w, &self.wi)?;
-        bytes::write_matrix(w, &self.wc)?;
-        bytes::write_matrix(w, &self.wo)?;
-        bytes::write_matrix(w, &self.b)?;
-        bytes::write_f32_slice(w, &self.h_init)?;
-        bytes::write_f32_slice(w, &self.c_init)
+        w.write_matrix(&self.wf)?;
+        w.write_matrix(&self.wi)?;
+        w.write_matrix(&self.wc)?;
+        w.write_matrix(&self.wo)?;
+        w.write_matrix(&self.b)?;
+        w.write_f32_slice(&self.h_init)?;
+        w.write_f32_slice(&self.c_init)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {
@@ -366,21 +369,7 @@ impl NnLayer for LSTMLayer {
     }
 
     fn accumulate_init_grad(&mut self) {
-        add_vec_in_place(self.grads.h_init_grad.vec(), &self.dh_bptt);
-        add_vec_in_place(self.grads.c_init_grad.vec(), &self.dc_bptt);
+        self.grads.h_init_grad.vec().add_in_place(&self.dh_bptt);
+        self.grads.c_init_grad.vec().add_in_place(&self.dc_bptt);
     }
-}
-
-#[inline]
-fn dsigmoid(y: f32) -> f32 {
-    y * (1.0 - y)
-}
-#[inline]
-fn dtanh(y: f32) -> f32 {
-    1.0 - y * y
-}
-
-#[inline]
-pub fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
 }

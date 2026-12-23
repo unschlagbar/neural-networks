@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use neural_networks::sft::Role;
+use neural_networks::post::sft::Role;
 
 use crate::config::{Dedup, Filters};
 use crate::record::Record;

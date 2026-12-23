@@ -137,11 +137,11 @@ impl MelFilterBank {
             *o = (e + ENERGY_FLOOR).ln();
         }
     }
-}
 
-/// `ln` of a spectrum's total energy, floored like the filter energies.
-pub fn log_total_energy(power: &[f32]) -> f32 {
-    (power.iter().sum::<f32>() + ENERGY_FLOOR).ln()
+    /// `ln` of a spectrum's total energy, floored like the filter energies.
+    pub fn log_total_energy(power: &[f32]) -> f32 {
+        (power.iter().sum::<f32>() + ENERGY_FLOOR).ln()
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ mod shard;
 mod source;
 mod toml;
 mod verify;
+mod write;
 mod synth;
 
 use mix::{Options, human};
@@ -111,11 +112,11 @@ fn run() -> config::Result<()> {
                         println!("\n[{category}] conversation, {} turns", turns.len());
                         for t in turns {
                             let tag = match t.role {
-                                neural_networks::sft::Role::System => "sys",
-                                neural_networks::sft::Role::User => "you",
-                                neural_networks::sft::Role::Assistant => ">>>",
-                                neural_networks::sft::Role::Tool => "<--",
-                                neural_networks::sft::Role::AssistantContext => "(x)",
+                                neural_networks::post::sft::Role::System => "sys",
+                                neural_networks::post::sft::Role::User => "you",
+                                neural_networks::post::sft::Role::Assistant => ">>>",
+                                neural_networks::post::sft::Role::Tool => "<--",
+                                neural_networks::post::sft::Role::AssistantContext => "(x)",
                             };
                             for line in t.content.lines() {
                                 println!("  {tag} {line}");
@@ -148,7 +149,7 @@ fn run() -> config::Result<()> {
 pub fn verify_report(path: &str) -> config::Result<String> {
     let tok = neural_networks::tokenizer_utf8::Utf8Tokenizer::new();
     let max = neural_networks::config::SFT_MAX_TOKENS;
-    let examples = neural_networks::sft::load_jsonl(&tok, path, max).map_err(|e| e.to_string())?;
+    let examples = neural_networks::post::sft::SftFile::new(path, max).load(&tok).map_err(|e| e.to_string())?;
     if examples.is_empty() {
         return Err(format!("{path}: no usable examples"));
     }

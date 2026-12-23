@@ -1,26 +1,8 @@
 //! Batched sLSTM cell (xLSTM, Beck et al. 2024), sequential over time.
 
-use crate::cpu::optim::{AdamCfg, AdamState, ensure_states};
-use crate::tensor::{Tensor, gemm};
-
-#[inline]
-fn stable_sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-fn log_sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        -(1.0 + (-x).exp()).ln()
-    } else {
-        x - (1.0 + x.exp()).ln()
-    }
-}
+use crate::cpu::optim::{AdamCfg, AdamState};
+use crate::tensor::{Tensor, gemm::Gemm};
+use crate::tensor::activation::Activation;
 
 /// Everything saved at one timestep for the backward pass. Each field is
 /// `[B, H]` except `xh` which is `[B, rows]`. Pooled and reused across forward
@@ -264,14 +246,14 @@ impl SLstm {
                 row[inp..].copy_from_slice(&h_state.data[bi_ * h..(bi_ + 1) * h]);
             }
 
-            gemm::gemm_nn(b, rows, h, &st.xh.data, &wz.data, &mut zt_pre.data, 0.0);
-            gemm::gemm_nn(b, rows, h, &st.xh.data, &wi.data, &mut it_pre.data, 0.0);
-            gemm::gemm_nn(b, rows, h, &st.xh.data, &wf.data, &mut st.ft_pre.data, 0.0);
-            gemm::gemm_nn(b, rows, h, &st.xh.data, &wo.data, &mut ot_pre.data, 0.0);
-            add_bias(&mut zt_pre.data, &bz.data);
-            add_bias(&mut it_pre.data, &bi.data);
-            add_bias(&mut st.ft_pre.data, &bf.data);
-            add_bias(&mut ot_pre.data, &bo.data);
+            Gemm::new(b, rows, h).nn(&st.xh.data, &wz.data, &mut zt_pre.data, 0.0);
+            Gemm::new(b, rows, h).nn(&st.xh.data, &wi.data, &mut it_pre.data, 0.0);
+            Gemm::new(b, rows, h).nn(&st.xh.data, &wf.data, &mut st.ft_pre.data, 0.0);
+            Gemm::new(b, rows, h).nn(&st.xh.data, &wo.data, &mut ot_pre.data, 0.0);
+            zt_pre.add_row(bz);
+            it_pre.add_row(bi);
+            st.ft_pre.add_row(bf);
+            ot_pre.add_row(bo);
 
             // Save previous states into the step (for backward).
             st.c_prev.data.copy_from_slice(&c_state.data);
@@ -280,8 +262,8 @@ impl SLstm {
             // Elementwise cell over B*H.
             for k in 0..b * h {
                 let z = zt_pre.data[k].tanh();
-                let o = stable_sigmoid(ot_pre.data[k]);
-                let log_f = log_sigmoid(st.ft_pre.data[k]);
+                let o = ot_pre.data[k].sigmoid();
+                let log_f = st.ft_pre.data[k].log_sigmoid();
                 let fm = log_f + m_state.data[k];
                 let np = st.n_prev.data[k];
                 let m = if np == 0.0 {
@@ -350,10 +332,10 @@ impl SLstm {
         self.wti.fit(&[h, rows]);
         self.wtf.fit(&[h, rows]);
         self.wto.fit(&[h, rows]);
-        gemm::transpose(rows, h, &self.wz.data, &mut self.wtz.data);
-        gemm::transpose(rows, h, &self.wi.data, &mut self.wti.data);
-        gemm::transpose(rows, h, &self.wf.data, &mut self.wtf.data);
-        gemm::transpose(rows, h, &self.wo.data, &mut self.wto.data);
+        Gemm::transpose(rows, h, &self.wz.data, &mut self.wtz.data);
+        Gemm::transpose(rows, h, &self.wi.data, &mut self.wti.data);
+        Gemm::transpose(rows, h, &self.wf.data, &mut self.wtf.data);
+        Gemm::transpose(rows, h, &self.wo.data, &mut self.wto.data);
 
         let Self {
             steps,
@@ -403,7 +385,7 @@ impl SLstm {
 
                 dz.data[k] = dz_post * (1.0 - st.zt.data[k] * st.zt.data[k]);
                 di.data[k] = di_prime * st.i_prime.data[k];
-                let sig_f = stable_sigmoid(st.ft_pre.data[k]);
+                let sig_f = st.ft_pre.data[k].sigmoid();
                 df.data[k] = df_prime * st.f_prime.data[k] * (1.0 - sig_f);
 
                 dc_bptt.data[k] = dc * st.f_prime.data[k];
@@ -411,22 +393,22 @@ impl SLstm {
             }
 
             // Bias grads: sum gate deltas over the batch.
-            accum_bias(&mut dbz.data, &dz.data, b, h);
-            accum_bias(&mut dbi.data, &di.data, b, h);
-            accum_bias(&mut dbf.data, &df.data, b, h);
-            accum_bias(&mut dbo.data, &dob.data, b, h);
+            dbz.add_col_sum(dz);
+            dbi.add_col_sum(di);
+            dbf.add_col_sum(df);
+            dbo.add_col_sum(dob);
 
             // Weight grads: dW += xhᵀ · dGate   ([rows,B]·[B,H] -> [rows,H]).
-            gemm::gemm_tn(rows, b, h, &st.xh.data, &dz.data, &mut dwz.data, 1.0);
-            gemm::gemm_tn(rows, b, h, &st.xh.data, &di.data, &mut dwi.data, 1.0);
-            gemm::gemm_tn(rows, b, h, &st.xh.data, &df.data, &mut dwf.data, 1.0);
-            gemm::gemm_tn(rows, b, h, &st.xh.data, &dob.data, &mut dwo.data, 1.0);
+            Gemm::new(rows, b, h).tn(&st.xh.data, &dz.data, &mut dwz.data, 1.0);
+            Gemm::new(rows, b, h).tn(&st.xh.data, &di.data, &mut dwi.data, 1.0);
+            Gemm::new(rows, b, h).tn(&st.xh.data, &df.data, &mut dwf.data, 1.0);
+            Gemm::new(rows, b, h).tn(&st.xh.data, &dob.data, &mut dwo.data, 1.0);
 
             // dxh = Σ_gate dGate · Wᵀ = Σ_gate dGate · Wt   ([B,H]·[H,rows] -> [B,rows]).
-            gemm::gemm_nn(b, h, rows, &dz.data, &wtz.data, &mut dxh.data, 0.0);
-            gemm::gemm_nn(b, h, rows, &di.data, &wti.data, &mut dxh.data, 1.0);
-            gemm::gemm_nn(b, h, rows, &df.data, &wtf.data, &mut dxh.data, 1.0);
-            gemm::gemm_nn(b, h, rows, &dob.data, &wto.data, &mut dxh.data, 1.0);
+            Gemm::new(b, h, rows).nn(&dz.data, &wtz.data, &mut dxh.data, 0.0);
+            Gemm::new(b, h, rows).nn(&di.data, &wti.data, &mut dxh.data, 1.0);
+            Gemm::new(b, h, rows).nn(&df.data, &wtf.data, &mut dxh.data, 1.0);
+            Gemm::new(b, h, rows).nn(&dob.data, &wto.data, &mut dxh.data, 1.0);
 
             // Split dxh into dx (first `inp`) and dh_bptt (remaining `h`).
             for bi in 0..b {
@@ -466,7 +448,7 @@ impl SLstm {
 
     /// AdamW step: gate matrices decay, biases don't. Clears the grads.
     pub fn step(&mut self, cfg: &AdamCfg) {
-        ensure_states(&mut self.opt, 8);
+        AdamState::ensure(&mut self.opt, 8);
         self.opt[0].step(&mut self.wz.data, &self.dwz.data, cfg, true);
         self.opt[1].step(&mut self.wi.data, &self.dwi.data, cfg, true);
         self.opt[2].step(&mut self.wf.data, &self.dwf.data, cfg, true);
@@ -476,26 +458,6 @@ impl SLstm {
         self.opt[6].step(&mut self.bf.data, &self.dbf.data, cfg, false);
         self.opt[7].step(&mut self.bo.data, &self.dbo.data, cfg, false);
         self.zero_grad();
-    }
-}
-
-/// Broadcast-add a `[H]` bias over the batch rows of a `[B, H]` buffer.
-fn add_bias(data: &mut [f32], bias: &[f32]) {
-    let h = bias.len();
-    for row in data.chunks_mut(h) {
-        for (v, &bv) in row.iter_mut().zip(bias) {
-            *v += bv;
-        }
-    }
-}
-
-/// Accumulate `Σ_batch grad` into a `[H]` bias-grad accumulator.
-fn accum_bias(dbias: &mut [f32], grad: &[f32], b: usize, h: usize) {
-    for bi in 0..b {
-        let row = &grad[bi * h..(bi + 1) * h];
-        for (a, &g) in dbias.iter_mut().zip(row) {
-            *a += g;
-        }
     }
 }
 

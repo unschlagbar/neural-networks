@@ -2,10 +2,12 @@ use std::any::Any;
 
 use iron_oxide::collections::Matrix;
 
+use crate::data::bytes::WriteLe;
 use crate::{
-    sequential::layers::{GRAD_BLOCK, dot, matvec_into, outer_acc_block},
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::{GRAD_BLOCK, MatrixOps, SliceOps},
     sequential::optim::GradMatrix,
+    tensor::FloatSlice,
 };
 
 pub struct LinearNBCache {
@@ -94,7 +96,7 @@ impl LinearNBLayer {
     /// Standard forward: z = Wx → activation(z).
     pub fn forward(&self, input: &[f32], cache: &mut LinearNBCache) {
         cache.input.copy_from_slice(input);
-        matvec_into(&self.weights, input, &mut cache.output);
+        self.weights.matvec_into(input, &mut cache.output);
     }
 
     /// Backward.
@@ -106,7 +108,7 @@ impl LinearNBLayer {
         self.pend_len += 1;
 
         for (i, dx) in cache.dx.iter_mut().enumerate() {
-            *dx = dot(delta, &self.weights[i]);
+            *dx = delta.dot(&self.weights[i]);
         }
 
         if self.pend_len == GRAD_BLOCK {
@@ -124,7 +126,7 @@ impl LinearNBLayer {
         self.pend_len = 0;
         let (r, c) = (self.weights.rows(), self.weights.cols());
         let gw = self.grads.weights.matrix().as_slice_mut();
-        outer_acc_block(gw, &self.pend_x, &self.pend_d, n, r, c);
+        gw.outer_acc_block(&self.pend_x, &self.pend_d, n, r, c);
     }
 
     pub fn input_size(&self) -> usize {
@@ -162,7 +164,7 @@ impl NnLayer for LinearNBLayer {
     }
 
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        crate::bytes::write_matrix(w, &self.weights)
+        w.write_matrix(&self.weights)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {

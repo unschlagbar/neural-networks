@@ -30,7 +30,7 @@ fn main() {
     let tok = Utf8Tokenizer::new();
     // PROF_KRON: an all-KronLSTM backbone, 16 heads so a head stays within KRON_MAX_DH.
     let kron = std::env::var_os("PROF_KRON").is_some();
-    let heads = if kron { 16 } else { 8 };
+    let heads = std::env::var("PROF_HEADS").ok().and_then(|s| s.parse().ok()).unwrap_or(if kron { 16 } else { 8 });
     let cfg = ModelCfg {
         vocab: tok.vocab_size(),
         hc: CHAR_HIDDEN,

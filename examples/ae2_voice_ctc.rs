@@ -1,7 +1,7 @@
 //! What the character head hears on the recorded voice takes: transcript,
 //! greedy CTC decode and per-take CER, held-out sessions first.
 
-use neural_networks::audio::ctc::{Ctc, CtcAlphabet, edit_distance};
+use neural_networks::audio::ctc::{Ctc, CtcAlphabet, EditDistance};
 use neural_networks::audio::frontend::LogMel;
 use neural_networks::audio::io::Clip;
 use neural_networks::audio::segments::WordSegments;
@@ -17,7 +17,7 @@ fn main() {
     let (mut enc, ck) = AudioEncoder::load(&gpu, &args[0]).unwrap();
     let c = enc.cfg;
     let ctc = Ctc { vocab: CtcAlphabet::SIZE };
-    let takes = voice::load(AUDIO_VOICE_DIR).unwrap();
+    let takes = voice::VoiceDir::new(AUDIO_VOICE_DIR).load().unwrap();
     println!("{} at step {}", args[0], ck.step);
     for held_out in [true, false] {
         let group: Vec<_> = takes
@@ -37,7 +37,7 @@ fn main() {
             let out = enc.forward(&gpu, &feats, 1, t_in, &[WordSegments::default()], &cache);
             let heard = ctc.greedy(&out.ctc.to_host(&gpu).data);
             enc.discard();
-            let e = edit_distance(&heard, &target);
+            let e = heard.edit_distance(&target);
             errors += e;
             chars += target.len();
             if k < per_group {

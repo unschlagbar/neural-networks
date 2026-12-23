@@ -97,7 +97,7 @@ fn quality_gates_name_their_reason() {
 
 #[test]
 fn scoped_blocklists_only_read_their_own_side() {
-    use neural_networks::sft::Turn;
+    use neural_networks::post::sft::Turn;
     let chat = |user: &str, asst: &str| Record::Chat {
         turns: vec![
             Turn::new(Role::User, user.to_string()),

@@ -227,7 +227,7 @@ fn v2_round_trip_is_exact() {
     m.step_count = 42;
     m.seen.add_pretrain(100, 20);
     m.progress
-        .set(&crate::sft_progress::SftProgress::fresh(7, 42));
+        .set(&crate::post::progress::SftProgress::fresh(7, 42));
     m.save(path).unwrap();
     let mut back = Hierarchical::load(path).unwrap();
     assert_eq!(back.step_count, 42);

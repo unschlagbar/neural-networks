@@ -12,9 +12,9 @@ pub mod layers;
 pub mod optim;
 
 pub use layer::{DynCache, NnLayer, SequentialBuilder};
-pub use layers::lstm::sigmoid;
 
-use layers::softmax::{sample_top_p, softmax, softmax_inplace};
+use layers::softmax::Logits;
+use crate::tensor::activation::Activation;
 
 pub struct Sequential {
     pub input_size: usize,
@@ -178,7 +178,7 @@ impl Sequential {
             // Gradient of cross-entropy under softmax: ŷ − y.
             let len = logits.len();
             delta_buf[..len].copy_from_slice(logits);
-            softmax_inplace(&mut delta_buf[..len]);
+            delta_buf[..len].softmax_in_place();
             delta_buf[targets[t] as usize] -= 1.0;
             len
         });
@@ -207,7 +207,7 @@ impl Sequential {
 
         for _ in 0..max_len {
             let logits = self.forward(last_token);
-            let next = sample_top_p(logits, temperature, top_p) as u16;
+            let next = logits.sample_top_p(temperature, top_p) as u16;
 
             out.push(next);
             if !callback(next) {
@@ -246,7 +246,7 @@ impl Sequential {
     pub fn backwards_bce(&mut self, labels: &[f32], weights: &[f32]) {
         assert_eq!(labels.len(), weights.len(), "backwards_bce: one weight per label");
         self.backwards_driver(labels.len(), |t, logits, delta_buf| {
-            delta_buf[0] = weights[t] * (sigmoid(logits[0]) - labels[t]);
+            delta_buf[0] = weights[t] * (logits[0].sigmoid_naive() - labels[t]);
             1
         });
     }
@@ -297,7 +297,7 @@ impl Sequential {
         let last = self.layers.len() - 1;
         let mut l = 0.0;
         for (t, target) in targets.iter().enumerate() {
-            let probs = softmax(self.cache[t][last].output());
+            let probs = self.cache[t][last].output().softmax();
             let p = probs[*target as usize] + 1e-12;
             l -= p.ln();
         }

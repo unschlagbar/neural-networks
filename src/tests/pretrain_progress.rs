@@ -73,11 +73,11 @@ fn resumes_at_the_file_it_stopped_in() {
         epoch: 1,
         done: 137,
     };
-    let start = resume_or_fresh(Some(&p), &c, 1);
+    let start = Resume::new(Some(&p), 1).start(&c);
     assert_eq!(start.file, 2);
     assert_eq!(start.progress.done, 137);
 
-    let start = resume_or_fresh(None, &c, 1);
+    let start = Resume::new(None, 1).start(&c);
     assert_eq!(start.file, 0);
     assert!(start.progress.is_fresh());
 }
@@ -96,7 +96,7 @@ fn a_renamed_shard_forces_a_fresh_pass() {
         epoch: 1,
         done: 5,
     };
-    let start = resume_or_fresh(Some(&p), &c, 1);
+    let start = Resume::new(Some(&p), 1).start(&c);
     assert!(start.progress.is_fresh());
     assert_eq!(start.file, 0);
 }
@@ -114,7 +114,7 @@ fn corpus_change_forces_fresh() {
         epoch: 1,
         done: 50,
     };
-    let start = resume_or_fresh(Some(&p), &Corpus::open(&other).unwrap(), 1);
+    let start = Resume::new(Some(&p), 1).start(&Corpus::open(&other).unwrap());
     assert!(start.progress.is_fresh());
 }
 
@@ -131,7 +131,7 @@ fn a_finished_corpus_stays_finished() {
         epoch: 2, // past EPOCHS = 1
         done: 0,
     };
-    let start = resume_or_fresh(Some(&p), &c, 1);
+    let start = Resume::new(Some(&p), 1).start(&c);
     assert_eq!(start.file, c.len(), "nothing left to train on");
     assert_eq!(start.progress, p);
 }

@@ -11,7 +11,10 @@ use neural_networks::audio::segments::WordSegments;
 use neural_networks::config::{AUDIO_DATA, AUDIO_FEATS, AUDIO_SR};
 use neural_networks::gpu::arena::TrainingCache;
 use neural_networks::gpu::audio::AudioEncoder;
-use neural_networks::gpu::{GTensor, Gpu, hierarchical::Hierarchical};
+use neural_networks::gpu::{
+    GTensor, Gpu,
+    hierarchical::{Given, Hierarchical, Window},
+};
 use neural_networks::segment::word_ends;
 use neural_networks::tensor::Tensor;
 use neural_networks::tokenizer_utf8::Utf8Tokenizer;
@@ -84,7 +87,10 @@ fn main() {
             let dw = words.len() - 1;
             let given = GTensor::from_host(&gpu, &Tensor::new(&[dw, hc], rows));
             let mut d = GTensor::zeros(&gpu, &[dw, hc]);
-            let loss = model.forward_backward_embeds(&gpu, &given, &tokens, &words, None, &mut d);
+            let loss = model.train_window(
+                &gpu,
+                Window::new(&tokens, &words).given(Given::All(&given, Some(&mut d))),
+            );
             let d = d.to_host(&gpu).data;
             let mut d_e = vec![0.0; embeds.len()];
             d_e[..audio_rows * hc].copy_from_slice(&d[..audio_rows * hc]);

@@ -1,7 +1,7 @@
 //! Device-resident `Linear` (`Y = X · W + b`), the GPU counterpart of
 //! [`cpu::linear::Linear`](crate::cpu::linear::Linear).
 
-use super::arena::{self, ParamKind, ParamSlot, TrainingCache};
+use super::arena::{ParamKind, ParamSlot, TrainingCache};
 use super::{GTensor, Gpu, ops};
 use crate::cpu::optim::AdamCfg;
 use crate::tensor::Tensor;
@@ -45,14 +45,14 @@ impl Linear {
             dw: GTensor::zeros(gpu, &[input, output]),
             db: GTensor::zeros(gpu, &[output]),
             x: GTensor::zeros(gpu, &[0, input]),
-            mw: arena::unbacked(gpu),
-            vw: arena::unbacked(gpu),
-            mb: arena::unbacked(gpu),
-            vb: arena::unbacked(gpu),
+            mw: GTensor::unbacked(gpu),
+            vw: GTensor::unbacked(gpu),
+            mb: GTensor::unbacked(gpu),
+            vb: GTensor::unbacked(gpu),
             input,
             output,
             gemm: ops::GemmBf16::new(),
-            bf16: ops::gemm_bf16_enabled(gpu),
+            bf16: gpu.matmul().bf16_enabled(),
             decay: true,
             bias_frozen: false,
         }
@@ -158,7 +158,7 @@ impl Linear {
     /// [`forward_shared`](Self::forward_shared) writing `y = resid + b + x·W`, for a
     /// projection whose output feeds a residual add. The add rides along in the bias
     /// seed the GEMM already needs, so it costs no kernel of its own — see
-    /// [`ops::broadcast_row_resid`]. `resid` and `y` may not alias.
+    /// [`Reduce::broadcast_row_resid`](crate::gpu::ops::Reduce::broadcast_row_resid). `resid` and `y` may not alias.
     pub fn forward_shared_resid(
         &mut self,
         gpu: &Gpu,
@@ -179,11 +179,11 @@ impl Linear {
         if !self.x.is_empty() {
             self.x = GTensor::uninit(gpu, &[0, self.input]);
         }
-        ops::broadcast_row_resid(gpu, y, resid, &self.b);
+        gpu.reduce().broadcast_row_resid(y, resid, &self.b);
         if self.bf16 {
             self.gemm.run_wb(gpu, ops::MmForm::Nn, x, &self.w, y, 1.0);
         } else {
-            ops::matmul_nn_into(gpu, x, &self.w, y, 1.0);
+            gpu.matmul().nn_into(x, &self.w, y, 1.0);
         }
     }
 
@@ -225,8 +225,8 @@ impl Linear {
         if self.bf16 {
             self.gemm.run_wb_bias_f32(gpu, x, &self.w, &self.b, y);
         } else {
-            ops::broadcast_row(gpu, y, &self.b);
-            ops::matmul_nn_into(gpu, x, &self.w, y, 1.0);
+            gpu.reduce().broadcast_row(y, &self.b);
+            gpu.matmul().nn_into(x, &self.w, y, 1.0);
         }
     }
 
@@ -258,8 +258,8 @@ impl Linear {
             self.gemm
                 .run_staged_lhs_bias_f32(gpu, x_b, &self.w, &self.b, out);
         } else {
-            ops::broadcast_row(gpu, out, &self.b);
-            ops::matmul_nn_into(gpu, x, &self.w, out, 1.0);
+            gpu.reduce().broadcast_row(out, &self.b);
+            gpu.matmul().nn_into(x, &self.w, out, 1.0);
         }
     }
 
@@ -401,7 +401,7 @@ impl Linear {
                 assert!(self.bf16, "Linear::backward_slab_xy — layer is fp32-pinned");
                 self.gemm
                     .run_backward_narrow(gpu, xb, dyb, &self.w, &mut self.dw, dx, dx_beta);
-                ops::add_col_sum_slab(gpu, &mut self.db, dy, &cache.temps);
+                gpu.reduce().add_col_sum_slab(&mut self.db, dy, &cache.temps);
             }
             (_, ops::SlabBuf::F32(d)) => self.backward_slab_x(gpu, x, d, dx, dx_beta, cache),
             (ops::SlabBuf::F32(_), ops::SlabBuf::Bf16(_)) => {
@@ -466,10 +466,10 @@ impl Linear {
         if self.bf16 {
             self.gemm
                 .run_backward_staged_x(gpu, x_b, dy, &self.w, &mut self.dw, dx, dx_beta);
-            ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+            gpu.reduce().add_col_sum(&mut self.db, dy, &cache.temps);
         } else {
             Self::grad_w(gpu, &mut self.gemm, self.bf16, x, dy, &mut self.dw);
-            ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+            gpu.reduce().add_col_sum(&mut self.db, dy, &cache.temps);
             self.grad_x(gpu, dy, dx, dx_beta);
         }
     }
@@ -511,7 +511,7 @@ impl Linear {
             "Linear::backward — batch mismatch"
         );
         Self::grad_w(gpu, &mut self.gemm, self.bf16, &self.x, dy, &mut self.dw);
-        ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+        gpu.reduce().add_col_sum(&mut self.db, dy, &cache.temps);
         self.grad_x(gpu, dy, dx, 0.0);
     }
 
@@ -549,10 +549,10 @@ impl Linear {
         if self.bf16 {
             self.gemm
                 .run_backward(gpu, x, dy, &self.w, &mut self.dw, dx, dx_beta);
-            ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+            gpu.reduce().add_col_sum(&mut self.db, dy, &cache.temps);
         } else {
             Self::grad_w(gpu, &mut self.gemm, self.bf16, x, dy, &mut self.dw);
-            ops::add_col_sum(gpu, &mut self.db, dy, &cache.temps);
+            gpu.reduce().add_col_sum(&mut self.db, dy, &cache.temps);
             self.grad_x(gpu, dy, dx, dx_beta);
         }
     }
@@ -569,7 +569,7 @@ impl Linear {
         if bf16 {
             gemm.run(gpu, ops::MmForm::Tn, x, dy, dw, 1.0);
         } else {
-            ops::matmul_tn_into(gpu, x, dy, dw, 1.0);
+            gpu.matmul().tn_into(x, dy, dw, 1.0);
         }
     }
 
@@ -579,7 +579,7 @@ impl Linear {
         if self.bf16 {
             self.gemm.run_wb(gpu, ops::MmForm::Nt, dy, &self.w, dx, beta);
         } else {
-            ops::matmul_nt_into(gpu, dy, &self.w, dx, beta);
+            gpu.matmul().nt_into(dy, &self.w, dx, beta);
         }
     }
 
@@ -646,7 +646,7 @@ impl Linear {
     /// AdamW over this layer's own parameters, then clear the accumulators. A model
     /// steps its whole `ParamArena` in one launch instead.
     pub fn step(&mut self, gpu: &Gpu, cfg: &AdamCfg) {
-        arena::step_slots(gpu, &mut self.param_slots(), cfg);
+        ParamSlot::step_all(gpu, &mut self.param_slots(), cfg);
     }
 }
 

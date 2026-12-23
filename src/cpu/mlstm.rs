@@ -3,51 +3,36 @@
 use rand::random_range;
 use rayon::prelude::*;
 
-use crate::cpu::ops;
-use crate::cpu::optim::{AdamCfg, AdamState, ensure_states};
-use crate::tensor::{Tensor, dot, gemm};
+use crate::cpu::ops::GroupRms;
+use crate::cpu::optim::{AdamCfg, AdamState};
+use crate::tensor::activation::Activation;
+use crate::tensor::{FloatSlice, Tensor, gemm::Gemm};
 
 const EPS: f32 = 1e-6;
 
 /// Steps between saved `C` states; backward recomputes the ones in between.
 const SEGMENT: usize = 128;
 
-#[inline]
-fn stable_sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-fn log_sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        -(1.0 + (-x).exp()).ln()
-    } else {
-        x - (1.0 + x.exp()).ln()
-    }
-}
-
-/// `x·W + bias` over `rows` rows, times `scale`, optionally through σ.
-fn project(x: &[f32], rows: usize, inp: usize, w: &Tensor, bias: &Tensor, scale: f32, sigmoid: bool) -> Tensor {
-    let out_w = w.cols();
-    let mut out = Tensor::zeros(&[rows, out_w]);
-    for row in out.data.chunks_mut(out_w) {
-        row.copy_from_slice(&bias.data);
-    }
-    gemm::gemm_nn(rows, inp, out_w, x, &w.data, &mut out.data, 1.0);
-    if scale != 1.0 || sigmoid {
-        for o in out.data.iter_mut() {
-            *o *= scale;
-            if sigmoid {
-                *o = stable_sigmoid(*o);
+impl Tensor {
+    /// `x·W + bias` over `rows` rows of `x`, `W` being `self` (`[in, out]`), times
+    /// `scale`, optionally through σ.
+    fn project(&self, x: &[f32], rows: usize, bias: &Tensor, scale: f32, sigmoid: bool) -> Tensor {
+        let out_w = self.cols();
+        let mut out = Tensor::zeros(&[rows, out_w]);
+        for row in out.data.chunks_mut(out_w) {
+            row.copy_from_slice(&bias.data);
+        }
+        Gemm::new(rows, self.rows(), out_w).nn(x, &self.data, &mut out.data, 1.0);
+        if scale != 1.0 || sigmoid {
+            for o in out.data.iter_mut() {
+                *o *= scale;
+                if sigmoid {
+                    *o = (*o).sigmoid();
+                }
             }
         }
+        out
     }
-    out
 }
 
 /// What one `(batch row, head)` recurrence saves for backward, time-major.
@@ -131,7 +116,7 @@ impl Sweep<'_> {
             }
             let r = b * t + s;
             let i_pre = self.i_pre[r * heads + hd];
-            let lf = log_sigmoid(self.f_pre[r * heads + hd]);
+            let lf = self.f_pre[r * heads + hd].log_sigmoid();
             let mh = (lf + m).max(i_pre);
             let ip = (i_pre - mh).exp();
             let fp = (lf + m - mh).exp();
@@ -148,7 +133,7 @@ impl Sweep<'_> {
                 n[j] = fp.mul_add(n[j], ip * k_h[j]);
             }
             hc.n[s * dqk..(s + 1) * dqk].copy_from_slice(&n);
-            let nqv = dot(&n, q_h);
+            let nqv = n.dot(q_h);
             hc.nq[s] = nqv;
             let floor = (-mh).exp();
             hc.psi_floor[s] = floor;
@@ -157,7 +142,7 @@ impl Sweep<'_> {
             std::mem::swap(&mut c, &mut prev);
             self.advance_c(&mut c, &prev, ip, fp, v_h, k_h);
             for i in 0..dhv {
-                hc.cq[s * dhv + i] = dot(&c[i * dqk..(i + 1) * dqk], q_h);
+                hc.cq[s * dhv + i] = c[i * dqk..(i + 1) * dqk].dot(q_h);
             }
         }
     }
@@ -219,7 +204,7 @@ impl Sweep<'_> {
                 let n_prev: &[f32] = if first { &zeros[..dqk] } else { &hc.n[(s - 1) * dqk..s * dqk] };
 
                 let inv_psi = 1.0 / hc.psi[s];
-                let dpsi = -(inv_psi * inv_psi) * dot(dht_h, cq_h);
+                let dpsi = -(inv_psi * inv_psi) * dht_h.dot(cq_h);
                 let dnq = if hc.nq[s].abs() > hc.psi_floor[s] {
                     hc.nq[s].signum() * dpsi
                 } else {
@@ -247,8 +232,8 @@ impl Sweep<'_> {
                     for j in 0..dqk {
                         tmp[j] = dh_over_psi.mul_add(q_h[j], dcb[j]);
                     }
-                    let row_df = dot(&tmp, &c_prev[row..row + dqk]);
-                    let row_dv = dot(&tmp, k_h);
+                    let row_df = tmp.dot(&c_prev[row..row + dqk]);
+                    let row_dv = tmp.dot(k_h);
                     let c_row = &c_t[row..row + dqk];
                     for j in 0..dqk {
                         dcb[j] = tmp[j] * fp;
@@ -260,8 +245,8 @@ impl Sweep<'_> {
                     g.dv[s * dhv + i] = ip * row_dv;
                 }
 
-                df_prime += dot(&dn, n_prev);
-                di_prime += dot(&dn, k_h);
+                df_prime += dn.dot(n_prev);
+                di_prime += dn.dot(k_h);
                 for j in 0..dqk {
                     dk_h[j] = ip * (dk_h[j] + dn[j]);
                     dn[j] *= fp;
@@ -446,12 +431,12 @@ impl MLstm {
         sv.t = t;
         sv.x.clear();
         sv.x.extend_from_slice(&x.data);
-        sv.q = project(&x.data, n, inp, &self.wq, &self.bq, 1.0, false);
-        sv.k = project(&x.data, n, inp, &self.wk, &self.bk, self.inv_sqrt_dqk, false);
-        sv.v = project(&x.data, n, inp, &self.wv, &self.bv, 1.0, false);
-        sv.o = project(&x.data, n, inp, &self.wo, &self.bo, 1.0, true);
-        let i_pre = project(&x.data, n, inp, &self.wi, &self.bi, 1.0, false);
-        let f_pre = project(&x.data, n, inp, &self.wf, &self.bf, 1.0, false);
+        sv.q = self.wq.project(&x.data, n, &self.bq, 1.0, false);
+        sv.k = self.wk.project(&x.data, n, &self.bk, self.inv_sqrt_dqk, false);
+        sv.v = self.wv.project(&x.data, n, &self.bv, 1.0, false);
+        sv.o = self.wo.project(&x.data, n, &self.bo, 1.0, true);
+        let i_pre = self.wi.project(&x.data, n, &self.bi, 1.0, false);
+        let f_pre = self.wf.project(&x.data, n, &self.bf, 1.0, false);
 
         let sweep = Sweep {
             t,
@@ -483,14 +468,18 @@ impl MLstm {
                 }
             }
         }
-        let norm = ops::rms_norm_forward(&h_tilde, &self.gamma, dhv, EPS);
+        let norm = GroupRms {
+            gamma: &self.gamma,
+            group: dhv,
+        }
+        .forward(&h_tilde, EPS);
         let mut hconcat = norm.out;
         for (y, &o) in hconcat.data.iter_mut().zip(&sv.o.data) {
             *y *= o;
         }
         let mut out = Tensor::zeros(&[n, d]);
-        ops::broadcast_row(&mut out, &self.b_out);
-        gemm::gemm_nn(n, d, d, &hconcat.data, &self.w_out.data, &mut out.data, 1.0);
+        out.broadcast_row(&self.b_out);
+        Gemm::new(n, d, d).nn(&hconcat.data, &self.w_out.data, &mut out.data, 1.0);
 
         sv.x_hat = norm.x_hat;
         sv.inv_rms = norm.inv_rms;
@@ -512,12 +501,12 @@ impl MLstm {
         let reset = self.reset_mask(t);
 
         // Output projection.
-        gemm::gemm_tn(d, n, d, &sv.hconcat.data, &dy.data, &mut self.dw_out.data, 1.0);
-        ops::add_col_sum(&mut self.db_out, &dy.reshape(&[n, d]));
+        Gemm::new(d, n, d).tn(&sv.hconcat.data, &dy.data, &mut self.dw_out.data, 1.0);
+        self.db_out.add_col_sum(&dy.reshape(&[n, d]));
         let mut w_out_t = Tensor::zeros(&[d, d]);
-        gemm::transpose(d, d, &self.w_out.data, &mut w_out_t.data);
+        Gemm::transpose(d, d, &self.w_out.data, &mut w_out_t.data);
         let mut d_hconcat = Tensor::zeros(&[n, d]);
-        gemm::gemm_nn(n, d, d, &dy.data, &w_out_t.data, &mut d_hconcat.data, 0.0);
+        Gemm::new(n, d, d).nn(&dy.data, &w_out_t.data, &mut d_hconcat.data, 0.0);
 
         // y = o ⊙ γ·x̂
         let mut do_pre = Tensor::zeros(&[n, d]);
@@ -529,7 +518,11 @@ impl MLstm {
             do_pre.data[idx] = dch * yhat * oi * (1.0 - oi);
             d_yhat.data[idx] = dch * oi;
         }
-        let d_ht = ops::rms_norm_backward(&d_yhat, &sv.x_hat, &sv.inv_rms, &self.gamma, &mut self.dgamma, dhv);
+        let d_ht = GroupRms {
+            gamma: &self.gamma,
+            group: dhv,
+        }
+        .backward(&d_yhat, &sv.x_hat, &sv.inv_rms, &mut self.dgamma);
 
         let zero = Tensor::zeros(&[0]);
         let sweep = Sweep {
@@ -588,12 +581,12 @@ impl MLstm {
         .enumerate()
         {
             let out_w = w.cols();
-            ops::add_col_sum(db, dg);
-            gemm::gemm_tn(inp, n, out_w, &sv.x, &dg.data, &mut dw.data, 1.0);
+            db.add_col_sum(dg);
+            Gemm::new(inp, n, out_w).tn(&sv.x, &dg.data, &mut dw.data, 1.0);
             wt.fit(&[out_w, inp]);
-            gemm::transpose(inp, out_w, &w.data, &mut wt.data);
+            Gemm::transpose(inp, out_w, &w.data, &mut wt.data);
             let beta = if k == 0 { 0.0 } else { 1.0 };
-            gemm::gemm_nn(n, out_w, inp, &dg.data, &wt.data, &mut dx.data, beta);
+            Gemm::new(n, out_w, inp).nn(&dg.data, &wt.data, &mut dx.data, beta);
         }
         dx.reshape(&[b, t, inp])
     }
@@ -627,7 +620,7 @@ impl MLstm {
     /// AdamW step: projection + output matrices decay; biases and head-norm
     /// gamma don't. Clears the grads.
     pub fn step(&mut self, cfg: &AdamCfg) {
-        ensure_states(&mut self.opt, 15);
+        AdamState::ensure(&mut self.opt, 15);
         self.opt[0].step(&mut self.wq.data, &self.dwq.data, cfg, true);
         self.opt[1].step(&mut self.wk.data, &self.dwk.data, cfg, true);
         self.opt[2].step(&mut self.wv.data, &self.dwv.data, cfg, true);

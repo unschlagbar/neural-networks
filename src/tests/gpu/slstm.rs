@@ -3,6 +3,7 @@ fn test_cache(gpu: &Gpu) -> TrainingCache {
     TrainingCache::new(gpu, 1 << 20, 1 << 16, 1 << 20)
 }
 use super::*;
+use crate::gpu::arena::TrainingCache;
 use crate::cpu::optim::AdamCfg;
 use crate::cpu::slstm::SLstm as CpuSLstm;
 
@@ -82,10 +83,16 @@ fn step_tol(gpu: &Gpu, base: f32) -> f32 {
     }
 }
 
+/// `tol` is absolute up to magnitude 1 and relative to the tensor's largest entry
+/// beyond, since rounding error grows with the operands, not with each element.
 fn assert_close(got: &[f32], want: &[f32], tol: f32) {
     assert_eq!(got.len(), want.len(), "length mismatch");
+    let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert!((g - w).abs() < tol, "index {i}: gpu {g} vs cpu {w}");
+        assert!(
+            (g - w).abs() < tol * scale,
+            "index {i}: gpu {g} vs cpu {w} (scale {scale})"
+        );
     }
 }
 
@@ -296,7 +303,7 @@ fn slstm_survives_shape_changes() {
 
     let poison = |floats: usize| {
         let mut d = GTensor::uninit(&gpu, &[floats]);
-        ops::fill(&gpu, &mut d, 1e30);
+        gpu.elem().fill(&mut d, 1e30);
     };
 
     for &t in &[256usize, 8, 256, 192, 5, 256] {
@@ -367,8 +374,8 @@ fn fused_time_matches_per_step_at(b: usize, h: usize) {
         return; // cooperative kernels unavailable (no CUDA headers)
     }
     let t = 64usize;
-    if ops::slstm_fused_time_geometry(&gpu, h, b).is_none()
-        || ops::slstm_fused_time_bwd_geometry(&gpu, h, b).is_none()
+    if gpu.slstm().fused_time_geometry(h, b).is_none()
+        || gpu.slstm().fused_time_bwd_geometry(h, b).is_none()
     {
         return; // shape does not fit the fused path on this device
     }
@@ -445,7 +452,7 @@ fn fused_time_matches_per_step_at(b: usize, h: usize) {
     }
 }
 
-/// The batch-parallel fused forward (`slstm_batched_fwd`) must agree with the
+/// The batch-parallel fused forward (`SlstmKernels::batched_fwd`) must agree with the
 /// per-step path it replaces.
 #[test]
 fn slstm_batched_matches_per_step() {
@@ -459,7 +466,7 @@ fn batched_matches_per_step_at(b: usize, t: usize, h: usize) {
         return;
     };
     let tc = test_cache(&gpu);
-    if !gpu.kernels.has_coop || ops::slstm_batched_geometry(&gpu, h, b).is_none() {
+    if !gpu.kernels.has_coop || gpu.slstm().batched_geometry(h, b).is_none() {
         return;
     }
     let s = 1.0 / (h as f32).sqrt();
@@ -526,7 +533,7 @@ fn slstm_batched_carry_matches_per_step() {
     };
     let tc = test_cache(&gpu);
     let (b, h, chunks) = (64usize, 256usize, [6usize, 10]);
-    if !gpu.kernels.has_coop || ops::slstm_batched_geometry(&gpu, h, b).is_none() {
+    if !gpu.kernels.has_coop || gpu.slstm().batched_geometry(h, b).is_none() {
         return;
     }
     let t: usize = chunks.iter().sum();
@@ -754,7 +761,8 @@ fn dispatch_picks_the_right_path_for_production_shapes() {
         "one past the cap must not"
     );
 
-    let enc = SLstm::new_rand(&gpu, crate::config::CHAR_HIDDEN, crate::config::CHAR_HIDDEN);
+    // The width the crossover was measured at: 8 column blocks.
+    let enc = SLstm::new_rand(&gpu, 256, 256);
     for b in [120, 128, 186] {
         assert!(
             enc.batches_at(&gpu, b),
@@ -771,4 +779,12 @@ fn dispatch_picks_the_right_path_for_production_shapes() {
         !enc.batches_at(&gpu, SB_MIN_B - 1),
         "a batch that cannot fill an mma tile"
     );
+
+    // Twice the width needs twice the column blocks, which halves the crossover.
+    let wide = SLstm::new_rand(&gpu, 512, 512);
+    assert!(
+        wide.batches_at(&gpu, 96),
+        "H=512 B=96 must take the batched path"
+    );
+    assert!(!wide.batches_at(&gpu, 120), "H=512 B=120 re-reads too much");
 }

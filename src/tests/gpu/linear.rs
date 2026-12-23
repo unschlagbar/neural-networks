@@ -19,7 +19,7 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
 /// the layer's *composition* (bias seeding, grad accumulation, the AdamW step),
 /// which the wider bound still pins.
 fn tol(gpu: &Gpu, base: f32) -> f32 {
-    if ops::gemm_bf16_enabled(gpu) {
+    if gpu.matmul().bf16_enabled() {
         base * 20.0
     } else {
         base
@@ -28,7 +28,7 @@ fn tol(gpu: &Gpu, base: f32) -> f32 {
 
 /// Tolerance for a parameter compared AFTER an Adam step.
 fn step_tol(gpu: &Gpu) -> f32 {
-    if ops::gemm_bf16_enabled(gpu) {
+    if gpu.matmul().bf16_enabled() {
         2e-3
     } else {
         1e-5
@@ -43,7 +43,7 @@ fn drop_saved_act_keeps_the_weight_and_still_follows_a_step() {
         return;
     };
     let tc = test_cache(&gpu);
-    if !ops::gemm_bf16_enabled(&gpu) {
+    if !gpu.matmul().bf16_enabled() {
         return; // no weight cache to keep
     }
     let (b, i, o) = (4usize, 6usize, 5usize);

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use neural_networks::sft::Role;
+use neural_networks::post::sft::Role;
 
 use crate::filter::Reject;
 use crate::record::Record;
@@ -114,7 +114,7 @@ impl Origins {
         let body = match rec {
             Record::Doc { text } => format!("\"text\": \"{}\"", crate::json::escape(text)),
             other => {
-                let rendered = crate::mix::render(other, crate::config::OutKind::Sft).unwrap_or_default();
+                let rendered = crate::write::render(other, crate::config::OutKind::Sft).unwrap_or_default();
                 format!("\"record\": {}", rendered.trim_end())
             }
         };

@@ -3,11 +3,14 @@ use std::any::Any;
 use iron_oxide::collections::Matrix;
 use rand::random_range;
 
+use crate::data::bytes::WriteLe;
 use crate::{
-    sequential::layers::{add_outer, add_vec_in_place, dot, matvec_acc},
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::{MatrixOps, SliceOps},
     sequential::optim::{GradMatrix, GradVec},
+    tensor::FloatSlice,
 };
+use crate::tensor::activation::Activation;
 
 pub struct SiluDenseCache {
     /// Saved input (for ∂L/∂W = x · δᵀ).
@@ -67,17 +70,6 @@ pub struct SiluDenseLayer {
     pub grads: SiluDenseGrads,
 }
 
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    // numerically stable variant
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
 impl SiluDenseLayer {
     pub fn new(input_size: usize, hidden_size: usize) -> Self {
         // Glorot-like initialisation (identical to DenseLayer::new)
@@ -112,7 +104,7 @@ impl SiluDenseLayer {
     #[inline]
     fn matmul_add_bias(&self, input: &[f32], out: &mut [f32]) {
         out.copy_from_slice(&self.biases);
-        matvec_acc(&self.weights, input, out);
+        self.weights.matvec_acc(input, out);
     }
 
     /// Forward: z = Wx + b → y = silu(z).
@@ -122,7 +114,7 @@ impl SiluDenseLayer {
 
         // y = z · σ(z)
         for (y, &z) in cache.output.iter_mut().zip(&cache.pre_activation) {
-            *y = z * sigmoid(z);
+            *y = z * z.sigmoid();
         }
     }
 
@@ -130,15 +122,15 @@ impl SiluDenseLayer {
     ///     silu'(z) = σ(z) · (1 + z · (1 − σ(z)))
     pub fn backward(&mut self, delta: &mut [f32], cache: &mut SiluDenseCache) {
         for (d, &z) in delta.iter_mut().zip(cache.pre_activation.iter()) {
-            let s = sigmoid(z);
+            let s = z.sigmoid();
             *d *= s * (1.0 + z * (1.0 - s));
         }
 
-        add_outer(self.grads.weights.matrix(), &cache.input, delta);
-        add_vec_in_place(self.grads.biases.vec(), delta);
+        self.grads.weights.matrix().add_outer(&cache.input, delta);
+        self.grads.biases.vec().add_in_place(delta);
 
         for (i, dx) in cache.dx.iter_mut().enumerate() {
-            *dx = dot(delta, &self.weights[i]);
+            *dx = delta.dot(&self.weights[i]);
         }
     }
 
@@ -177,8 +169,8 @@ impl NnLayer for SiluDenseLayer {
     }
 
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        crate::bytes::write_matrix(w, &self.weights)?;
-        crate::bytes::write_f32_slice(w, &self.biases)?;
+        w.write_matrix(&self.weights)?;
+        w.write_f32_slice(&self.biases)?;
         Ok(())
     }
 

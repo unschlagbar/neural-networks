@@ -1,5 +1,6 @@
 //! Clean-room tensor system for the batched NN experiment (`cpu`).
 
+pub mod activation;
 pub mod gemm;
 
 use rand::random_range;
@@ -18,42 +19,86 @@ pub struct Tensor {
     pub data: Vec<f32>,
 }
 
-/// `Σ a·b`. Algebraic ops let LLVM reassociate the sum into vector lanes and
-/// fuse each product into an FMA; plain `+` keeps a serial dependency chain.
-#[inline]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .fold(0.0, |s, (&x, &y)| s.algebraic_add(x.algebraic_mul(y)))
+/// Reductions over `f32` slices. Algebraic ops let LLVM reassociate the sum
+/// into vector lanes and fuse each product into an FMA; plain `+` keeps a
+/// serial dependency chain.
+pub trait FloatSlice {
+    /// `Σ a·b`.
+    fn dot(&self, b: &[f32]) -> f32;
+    /// `Σ x²`.
+    fn sum_sq(&self) -> f32;
+    /// `Σ x`.
+    fn sum(&self) -> f32;
+    /// Root mean square; 0 for an empty slice.
+    fn rms(&self) -> f32;
 }
 
-/// `Σ x²`, vectorized like [`dot`].
-#[inline]
-pub fn sum_sq(x: &[f32]) -> f32 {
-    x.iter().fold(0.0, |s, &v| s.algebraic_add(v.algebraic_mul(v)))
-}
+impl FloatSlice for [f32] {
+    #[inline]
+    fn dot(&self, b: &[f32]) -> f32 {
+        debug_assert_eq!(self.len(), b.len());
+        self.iter()
+            .zip(b)
+            .fold(0.0, |s, (&x, &y)| s.algebraic_add(x.algebraic_mul(y)))
+    }
 
-/// `Σ x`, vectorized like [`dot`].
-#[inline]
-pub fn sum(x: &[f32]) -> f32 {
-    x.iter().fold(0.0, |s, &v| s.algebraic_add(v))
-}
+    #[inline]
+    fn sum_sq(&self) -> f32 {
+        self.iter()
+            .fold(0.0, |s, &v| s.algebraic_add(v.algebraic_mul(v)))
+    }
 
-/// Copy `dims` into a zero-filled `[usize; MAX_RANK]`, checking the rank bound.
-#[inline]
-fn shape_array(dims: &[usize]) -> [usize; MAX_RANK] {
-    assert!(
-        dims.len() <= MAX_RANK,
-        "rank {} exceeds MAX_RANK {MAX_RANK}",
-        dims.len()
-    );
-    let mut s = [0usize; MAX_RANK];
-    s[..dims.len()].copy_from_slice(dims);
-    s
+    #[inline]
+    fn sum(&self) -> f32 {
+        self.iter().fold(0.0, |s, &v| s.algebraic_add(v))
+    }
+
+    fn rms(&self) -> f32 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        (self.iter().map(|s| s * s).sum::<f32>() / self.len() as f32).sqrt()
+    }
 }
 
 impl Tensor {
+    /// Copy `dims` into a zero-filled `[usize; MAX_RANK]`, checking the rank bound.
+    #[inline]
+    fn shape_array(dims: &[usize]) -> [usize; MAX_RANK] {
+        assert!(
+            dims.len() <= MAX_RANK,
+            "rank {} exceeds MAX_RANK {MAX_RANK}",
+            dims.len()
+        );
+        let mut s = [0usize; MAX_RANK];
+        s[..dims.len()].copy_from_slice(dims);
+        s
+    }
+
+    /// Lay `[rows, ·]` weight (or `[·]` bias) tensors side by side into the one matrix
+    /// a fused projection holds.
+    pub fn concat_cols(parts: &[&Tensor]) -> Tensor {
+        let rows = if parts[0].dims().len() == 1 {
+            1
+        } else {
+            parts[0].dims()[0]
+        };
+        let cols: Vec<usize> = parts.iter().map(|p| p.data.len() / rows).collect();
+        let total: usize = cols.iter().sum();
+        let mut data = Vec::with_capacity(rows * total);
+        for r in 0..rows {
+            for (p, c) in parts.iter().zip(&cols) {
+                data.extend_from_slice(&p.data[r * c..(r + 1) * c]);
+            }
+        }
+        let dims: &[usize] = if parts[0].dims().len() == 1 {
+            &[total]
+        } else {
+            &[rows, total]
+        };
+        Tensor::new(dims, data)
+    }
+
     /// Build from an explicit shape and backing data. Panics if they disagree.
     pub fn new(dims: &[usize], data: Vec<f32>) -> Self {
         let n: usize = dims.iter().product();
@@ -64,7 +109,7 @@ impl Tensor {
             data.len()
         );
         Self {
-            shape: shape_array(dims),
+            shape: Self::shape_array(dims),
             rank: dims.len(),
             data,
         }
@@ -74,7 +119,7 @@ impl Tensor {
     pub fn zeros(dims: &[usize]) -> Self {
         let n: usize = dims.iter().product();
         Self {
-            shape: shape_array(dims),
+            shape: Self::shape_array(dims),
             rank: dims.len(),
             data: vec![0.0; n],
         }
@@ -85,7 +130,7 @@ impl Tensor {
         let n: usize = dims.iter().product();
         let data = (0..n).map(|_| random_range(-scale..scale)).collect();
         Self {
-            shape: shape_array(dims),
+            shape: Self::shape_array(dims),
             rank: dims.len(),
             data,
         }
@@ -109,7 +154,7 @@ impl Tensor {
             })
             .collect();
         Self {
-            shape: shape_array(dims),
+            shape: Self::shape_array(dims),
             rank: dims.len(),
             data,
         }
@@ -177,7 +222,7 @@ impl Tensor {
             self.dims()
         );
         Self {
-            shape: shape_array(dims),
+            shape: Self::shape_array(dims),
             rank: dims.len(),
             data: self.data.clone(),
         }
@@ -203,7 +248,7 @@ impl Tensor {
     pub fn fit(&mut self, dims: &[usize]) {
         let n: usize = dims.iter().product();
         if self.data.len() == n {
-            self.shape = shape_array(dims);
+            self.shape = Self::shape_array(dims);
             self.rank = dims.len();
         } else {
             *self = Tensor::zeros(dims);

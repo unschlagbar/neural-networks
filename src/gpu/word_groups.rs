@@ -1,5 +1,6 @@
 //! Host-side word grouping and id rectangles for the encoder and decoder stages.
 
+use super::hierarchical::WordScore;
 use std::range::Range;
 
 use cudarc::driver::{CudaEvent, CudaSlice, CudaView, PinnedHostSlice};
@@ -27,40 +28,44 @@ const PAD_STEPS: u32 = 16;
 /// the window's, not `max_rows`'.
 pub const MAX_GROUP_IDS: usize = 4 * MAX_SLOTS + 2 * WORDS_PER_SEQ;
 
-/// Words in a full chunk of `tmax`-wide rows under the cap `cap` (non-zero).
-fn chunk_words(cap: usize, tmax: usize) -> usize {
-    (cap / tmax).max(1)
-}
+/// A group's row budget: the most cells one rectangle may hold (`0` = uncapped).
+#[derive(Clone, Copy, Debug)]
+pub struct GroupCap(pub usize);
 
-/// The height a chunk of `words` words is padded to, `chunk` being a full chunk's.
-fn padded_words(words: usize, chunk: usize) -> usize {
-    words.next_multiple_of(chunk.div_ceil(PAD_STEPS as usize)).min(chunk)
-}
-
-/// Every `[words, tmax]` rectangle a group can have under the cap `cap` (non-zero),
-/// padding included: what the encoder and decoder stacks have to be ready for.
-pub fn rectangles(cap: usize) -> Vec<[usize; 2]> {
-    let mut out = Vec::new();
-    for tmax in 2..=MAX_TMAX {
-        let chunk = chunk_words(cap, tmax);
-        let mut sizes: Vec<usize> = (1..=chunk).map(|w| padded_words(w, chunk)).collect();
-        sizes.dedup();
-        out.extend(sizes.into_iter().map(|w| [w, tmax]));
+impl GroupCap {
+    /// Words in a full chunk of `tmax`-wide rows (the cap non-zero).
+    fn chunk_words(self, tmax: usize) -> usize {
+        (self.0 / tmax).max(1)
     }
-    out
-}
 
-/// Rows the widest rectangle a group cap of `cap` allows (`0` = uncapped), so a
-/// buffer sized to it fits every group of every window. A cap is a row budget that
-/// converts to a word count, but a rectangle is never narrower than a single word,
-/// so `tmax` is the floor and a cap below it does not shrink the rectangle further.
-pub const fn max_group_rows(cap: usize) -> usize {
-    if cap == 0 {
-        MAX_SLOTS
-    } else if cap < MAX_TMAX {
-        MAX_TMAX
-    } else {
-        cap
+    /// The height a chunk of `words` words is padded to, `chunk` being a full chunk's.
+    fn padded_words(words: usize, chunk: usize) -> usize {
+        words.next_multiple_of(chunk.div_ceil(PAD_STEPS as usize)).min(chunk)
+    }
+
+    /// Every `[words, tmax]` rectangle a group can have under the cap (non-zero),
+    /// padding included: what the encoder and decoder stacks have to be ready for.
+    pub fn rectangles(self) -> Vec<[usize; 2]> {
+        let mut out = Vec::new();
+        for tmax in 2..=MAX_TMAX {
+            let chunk = self.chunk_words(tmax);
+            let mut sizes: Vec<usize> = (1..=chunk).map(|w| Self::padded_words(w, chunk)).collect();
+            sizes.dedup();
+            out.extend(sizes.into_iter().map(|w| [w, tmax]));
+        }
+        out
+    }
+
+    /// Rows the widest rectangle the cap allows, so a buffer sized to it fits every
+    /// group of every window. A cap is a row budget that converts to a word count,
+    /// but a rectangle is never narrower than a single word, so `tmax` is the floor
+    /// and a cap below it does not shrink the rectangle further.
+    pub const fn max_rows(self) -> usize {
+        match self.0 {
+            0 => MAX_SLOTS,
+            cap if cap < MAX_TMAX => MAX_TMAX,
+            cap => cap,
+        }
     }
 }
 
@@ -148,13 +153,13 @@ impl Grouping {
             // replay); only the last chunk is padded.
             let chunk = match max_rows {
                 0 => words,
-                cap => chunk_words(cap, tmax as usize) as u32,
+                cap => GroupCap(cap).chunk_words(tmax as usize) as u32,
             };
 
             let mut row = first;
             while row < end {
                 let words = chunk.min(end - row);
-                let padded = padded_words(words as usize, chunk as usize) as u32;
+                let padded = GroupCap::padded_words(words as usize, chunk as usize) as u32;
                 self.groups.push(Group {
                     first: row,
                     words,
@@ -196,7 +201,7 @@ pub struct EncGroup<'a> {
 }
 
 /// Word `i`'s `[W]` step is rectangle row `(i + 1) * tmax - 1`: a group holds one word
-/// length, so the readout row needs no table. See [`super::ops::pack_rows_u32`].
+/// length, so the readout row needs no table. See [`Rows::pack_u32`](crate::gpu::ops::Rows::pack_u32).
 impl EncGroup<'_> {
     pub fn n_words(&self) -> usize {
         self.words.len()
@@ -308,6 +313,43 @@ pub struct DecGroup<'a> {
 }
 
 impl DecGroup<'_> {
+    /// Score this group's masked-in words from its softcapped
+    /// `[rows, vocab]` logits, in f64 so a tiny target probability keeps its digits.
+    pub fn score(&self, logits: &[f32], out: &mut Vec<WordScore>) {
+        let rows = self.n_words() * self.tmax;
+        let vocab = logits.len() / rows.max(1);
+        let space = usize::from(b' ');
+        for (i, &w) in self.words.iter().enumerate() {
+            let (mut nll, mut greedy, mut last) = (0.0, true, None);
+            for r in i * self.tmax..(i + 1) * self.tmax {
+                if self.mask[r] == 0 {
+                    continue;
+                }
+                let row = &logits[r * vocab..(r + 1) * vocab];
+                let t = row[self.targets[r] as usize];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f64 = row.iter().map(|&v| f64::from(v - max).exp()).sum();
+                let row_nll = f64::from(max - t) + sum.ln();
+                last = Some((row, row_nll, max, sum, greedy));
+                nll += row_nll;
+                greedy &= t >= max;
+            }
+            if let Some((row, row_nll, max, sum, greedy_before)) = last {
+                let s = row[space];
+                let p_space = f64::from(s - max).exp() / sum;
+                let nll_open = nll - row_nll - ((-row_nll).exp() + p_space).ln();
+                let greedy_open = greedy || (greedy_before && s >= max);
+                out.push(WordScore {
+                    word: w as usize + 1,
+                    nll,
+                    greedy,
+                    nll_open,
+                    greedy_open,
+                });
+            }
+        }
+    }
+
     pub fn n_words(&self) -> usize {
         self.words.len()
     }
@@ -541,7 +583,7 @@ impl GroupIds {
             .expect("GroupIds: H2D");
         self.copied[slot] = Some(
             gpu.stream
-                .record_event(super::host_wait_event_flags())
+                .record_event(super::Gpu::HOST_WAIT_EVENT)
                 .expect("GroupIds: record H2D completion"),
         );
     }

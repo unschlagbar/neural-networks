@@ -5,6 +5,7 @@ fn test_cache(gpu: &Gpu) -> TrainingCache {
 use super::*;
 use crate::cpu::block::{MLstmBlock as CpuMLstmBlock, SLstmBlock as CpuSLstmBlock};
 use crate::cpu::optim::AdamCfg;
+use crate::gpu::arena::TrainingCache;
 use crate::gpu::offload::Offload;
 use crate::tensor::Tensor;
 
@@ -31,7 +32,7 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
 /// Tolerance for a parameter compared AFTER an Adam step, wider than [`rel`]: the
 /// update divides by √v̂, so on a near-zero gradient a 1e-7 wobble lands as 1e-4.
 fn step_rel(gpu: &Gpu) -> f32 {
-    if ops::gemm_bf16_enabled(gpu) || gpu.kernels.slab_bf16 {
+    if gpu.matmul().bf16_enabled() || gpu.kernels.slab_bf16 {
         5e-2
     } else {
         0.0
@@ -42,7 +43,7 @@ fn step_rel(gpu: &Gpu) -> f32 {
 /// sources chain here, so it is a small multiple of one quantization. Growth with
 /// T is pinned in `gpu::slstm`.
 fn rel(gpu: &Gpu) -> f32 {
-    if ops::gemm_bf16_enabled(gpu) || gpu.kernels.slab_bf16 {
+    if gpu.matmul().bf16_enabled() || gpu.kernels.slab_bf16 {
         2e-2
     } else {
         0.0

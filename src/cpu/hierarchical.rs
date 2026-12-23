@@ -9,7 +9,6 @@ use crate::config::{
     ENCODER_WEIGHT_DECAY, GROUP_MAX_ROWS, up_of,
 };
 use crate::cpu::block::{MLstmBlock, SLstmBlock};
-use crate::cpu::loss::ce_row;
 use crate::cpu::optim::AdamCfg;
 use crate::cpu::{Embedding, Linear, RmsNorm, SoftCap};
 use crate::tensor::Tensor;
@@ -69,31 +68,6 @@ impl AnyBlock {
     }
 }
 
-/// `cfg` at a stage's own rate multiple and weight decay.
-fn stage_cfg(cfg: &AdamCfg, lr_scale: f32, weight_decay: f32) -> AdamCfg {
-    AdamCfg {
-        lr: cfg.lr * lr_scale,
-        weight_decay,
-        ..*cfg
-    }
-}
-
-/// Words grouped by their step count (`steps(w)`, only words `keep` passes),
-/// each group at most `GROUP_MAX_ROWS` rows of steps × words.
-fn groups(n: usize, steps: impl Fn(usize) -> usize, keep: impl Fn(usize) -> bool) -> Vec<(usize, Vec<usize>)> {
-    let mut ws: Vec<(usize, usize)> = (0..n).filter(|&w| keep(w)).map(|w| (steps(w), w)).collect();
-    ws.sort_unstable();
-    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (s, w) in ws {
-        let cap = (GROUP_MAX_ROWS / s).max(1);
-        match out.last_mut() {
-            Some((gs, g)) if *gs == s && g.len() < cap => g.push(w),
-            _ => out.push((s, vec![w])),
-        }
-    }
-    out
-}
-
 pub struct Hierarchical {
     pub cfg: ModelCfg,
     pub layout: Layout,
@@ -118,6 +92,26 @@ pub struct Hierarchical {
 }
 
 impl Hierarchical {
+    /// Words grouped by their step count (`steps(w)`, only words `keep` passes),
+    /// each group at most `GROUP_MAX_ROWS` rows of steps × words.
+    fn groups(
+        n: usize,
+        steps: impl Fn(usize) -> usize,
+        keep: impl Fn(usize) -> bool,
+    ) -> Vec<(usize, Vec<usize>)> {
+        let mut ws: Vec<(usize, usize)> = (0..n).filter(|&w| keep(w)).map(|w| (steps(w), w)).collect();
+        ws.sort_unstable();
+        let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (s, w) in ws {
+            let cap = (GROUP_MAX_ROWS / s).max(1);
+            match out.last_mut() {
+                Some((gs, g)) if *gs == s && g.len() < cap => g.push(w),
+                _ => out.push((s, vec![w])),
+            }
+        }
+        out
+    }
+
     /// A new model in the [standard](Layout::standard) layout.
     pub fn new(cfg: ModelCfg) -> Self {
         Self::with_layout(cfg, Layout::standard(&cfg))
@@ -155,7 +149,7 @@ impl Hierarchical {
     }
 
     /// Where the documents packed into the next window begin, as indices into its
-    /// words (see [`WordBatch::doc_starts`](crate::batches::WordBatch)). The backbone
+    /// words (see [`WordBatch::doc_starts`](crate::data::batches::WordBatch)). The backbone
     /// restarts at each of them, and the document's first word and the `<END>`
     /// before it carry no loss. Consumed by the window it applies to.
     pub fn set_doc_starts(&mut self, starts: &[usize]) {
@@ -229,7 +223,7 @@ impl Hierarchical {
         let (hc, wh) = (self.cfg.hc, self.cfg.wh);
 
         // PHASE 1: ENCODER
-        let enc_groups = groups(dw, |w| len(w) + 1, |_| true);
+        let enc_groups = Self::groups(dw, |w| len(w) + 1, |_| true);
         let mut e = Tensor::zeros(&[dw, hc]);
         for (steps, ws) in &enc_groups {
             let h = self.encode_group(tokens, words, *steps, ws);
@@ -253,7 +247,7 @@ impl Hierarchical {
         let inv_rows = 1.0 / rows as f32;
         let mut nll = 0.0f64;
         let mut d_o = Tensor::zeros(&[if grad { dw } else { 0 }, hc]);
-        for (steps, ws) in groups(dw, |w| len(w + 1) + 1, |w| mask[w]) {
+        for (steps, ws) in Self::groups(dw, |w| len(w + 1) + 1, |w| mask[w]) {
             let (nw, n) = (ws.len(), ws.len() * steps);
             let mut x = Tensor::zeros(&[nw, steps, hc]);
             let mut targets = vec![self.cfg.w_token; n];
@@ -272,7 +266,7 @@ impl Hierarchical {
             }
             let hn = self.dec_norm.forward(&x.reshape(&[n, hc]));
             let capped = self.softcap.forward(&self.head.forward(&hn));
-            let (sum, d_capped) = cross_entropy(&capped, &targets, inv_rows);
+            let (sum, d_capped) = capped.cross_entropy_sum(&targets, inv_rows);
             nll += sum;
             if !grad {
                 continue;
@@ -380,18 +374,18 @@ impl Hierarchical {
     /// AdamW across every stage, each at its own rate multiple and decay. Clears
     /// the gradients.
     pub fn step(&mut self, cfg: &AdamCfg) {
-        let enc = stage_cfg(cfg, ENCODER_LR_SCALE, ENCODER_WEIGHT_DECAY);
+        let enc = cfg.for_stage(ENCODER_LR_SCALE, ENCODER_WEIGHT_DECAY);
         self.table.step(&enc);
         for blk in &mut self.encoder {
             blk.step(&enc);
         }
-        let bb = stage_cfg(cfg, 1.0, BACKBONE_WEIGHT_DECAY);
+        let bb = cfg.for_stage(1.0, BACKBONE_WEIGHT_DECAY);
         self.bb_front.step(&bb);
         for blk in &mut self.backbone {
             blk.step(&bb);
         }
         self.bb_back.step(&bb);
-        let dec = stage_cfg(cfg, DECODER_LR_SCALE, DECODER_WEIGHT_DECAY);
+        let dec = cfg.for_stage(DECODER_LR_SCALE, DECODER_WEIGHT_DECAY);
         for blk in &mut self.decoder {
             blk.step(&dec);
         }
@@ -473,17 +467,6 @@ impl Hierarchical {
         m.progress = progress;
         Ok(m)
     }
-}
-
-/// Summed cross-entropy of every row and its gradient `(softmax − onehot) · scale`.
-fn cross_entropy(capped: &Tensor, targets: &[usize], scale: f32) -> (f64, Tensor) {
-    let vocab = capped.cols();
-    let mut grad = Tensor::zeros(&[capped.rows(), vocab]);
-    let mut loss = 0.0f64;
-    for ((row, g), &t) in capped.data.chunks(vocab).zip(grad.data.chunks_mut(vocab)).zip(targets) {
-        loss += ce_row(row, g, t, scale) as f64;
-    }
-    (loss, grad)
 }
 
 /// The cpu layers in the v2 checkpoint's layouts, which are the GPU model's: the

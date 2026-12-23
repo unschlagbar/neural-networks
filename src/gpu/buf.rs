@@ -6,26 +6,6 @@ use super::{GTensor, Gpu, ops};
 /// dropped and replaced with a right-sized one.
 const RETAIN_SLACK: usize = 4;
 
-/// Whether an existing `capacity` should be kept for a request of `want` elements.
-#[inline]
-pub(super) fn fits(capacity: usize, want: usize) -> bool {
-    capacity >= want && capacity <= want.saturating_mul(RETAIN_SLACK)
-}
-
-/// Round an allocation up to a **size class**, so near-identical shapes share one
-/// buffer instead of each pinning its own.
-#[inline]
-pub(super) fn size_class(n: usize) -> usize {
-    const MIN_CLASS: usize = 1024;
-    if n <= MIN_CLASS {
-        return n;
-    }
-    let bits = usize::BITS - n.leading_zeros(); // position of the top set bit
-    let shift = bits.saturating_sub(5); // keep 4 mantissa bits below the top
-    let step = 1usize << shift;
-    n.div_ceil(step) * step
-}
-
 /// A device buffer owned by a layer across calls, resized only when the shape
 /// it is asked for changes.
 #[derive(Default)]
@@ -34,6 +14,26 @@ pub struct Buf {
 }
 
 impl Buf {
+    /// Whether an existing `capacity` should be kept for a request of `want` elements.
+    #[inline]
+    fn fits(capacity: usize, want: usize) -> bool {
+        capacity >= want && capacity <= want.saturating_mul(RETAIN_SLACK)
+    }
+
+    /// Round an allocation up to a **size class**, so near-identical shapes share one
+    /// buffer instead of each pinning its own.
+    #[inline]
+    pub(super) fn size_class(n: usize) -> usize {
+        const MIN_CLASS: usize = 1024;
+        if n <= MIN_CLASS {
+            return n;
+        }
+        let bits = usize::BITS - n.leading_zeros(); // position of the top set bit
+        let shift = bits.saturating_sub(5); // keep 4 mantissa bits below the top
+        let step = 1usize << shift;
+        n.div_ceil(step) * step
+    }
+
     /// An empty slot. The first [`get`](Self::get) does the allocation.
     pub const fn new() -> Self {
         Self { slot: None }
@@ -50,9 +50,9 @@ impl Buf {
     pub fn get(&mut self, gpu: &Gpu, dims: &[usize]) -> &mut GTensor<f32> {
         let n: usize = dims.iter().product();
         match &mut self.slot {
-            Some(t) if fits(t.capacity(), n) => t.shrink_to(dims),
+            Some(t) if Self::fits(t.capacity(), n) => t.shrink_to(dims),
             _ => {
-                let mut t = GTensor::uninit(gpu, &[size_class(n)]);
+                let mut t = GTensor::uninit(gpu, &[Self::size_class(n)]);
                 t.shrink_to(dims);
                 self.slot = Some(t);
             }
@@ -68,7 +68,7 @@ impl Buf {
         match &mut self.slot {
             Some(t) if t.capacity() >= n => t.shrink_to(dims),
             _ => {
-                let mut t = GTensor::uninit(gpu, &[size_class(n)]);
+                let mut t = GTensor::uninit(gpu, &[Self::size_class(n)]);
                 t.shrink_to(dims);
                 self.slot = Some(t);
             }
@@ -82,12 +82,12 @@ impl Buf {
     pub fn get_zeroed(&mut self, gpu: &Gpu, dims: &[usize]) -> &mut GTensor<f32> {
         let n: usize = dims.iter().product();
         match &mut self.slot {
-            Some(t) if fits(t.capacity(), n) => {
+            Some(t) if Self::fits(t.capacity(), n) => {
                 t.shrink_to(dims);
                 t.zero_(gpu);
             }
             _ => {
-                let mut t = GTensor::zeros(gpu, &[size_class(n)]);
+                let mut t = GTensor::zeros(gpu, &[Self::size_class(n)]);
                 t.shrink_to(dims);
                 self.slot = Some(t);
             }
@@ -161,9 +161,9 @@ impl SlabSlot {
     pub fn get(&mut self, gpu: &Gpu, dims: &[usize]) -> &mut ops::SlabBuf {
         let n: usize = dims.iter().product();
         match &mut self.slot {
-            Some(t) if fits(t.capacity(), n) => t.shrink_to(dims),
+            Some(t) if Buf::fits(t.capacity(), n) => t.shrink_to(dims),
             _ => {
-                let mut t = ops::SlabBuf::new_width(gpu, &[size_class(n)], self.bf16);
+                let mut t = ops::SlabBuf::new_width(gpu, &[Buf::size_class(n)], self.bf16);
                 t.shrink_to(dims);
                 self.slot = Some(t);
             }

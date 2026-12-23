@@ -1,8 +1,7 @@
 //! Batched affine layer: `Y = X · W + b`.
 
-use crate::cpu::ops;
-use crate::cpu::optim::{AdamCfg, AdamState, ensure_states};
-use crate::tensor::{Tensor, gemm};
+use crate::cpu::optim::{AdamCfg, AdamState};
+use crate::tensor::{Tensor, gemm::Gemm};
 
 pub struct Linear {
     pub w: Tensor, // [in, out]
@@ -70,16 +69,8 @@ impl Linear {
         self.x.data.copy_from_slice(&x.data);
 
         let mut y = Tensor::zeros(&[b, output]);
-        ops::broadcast_row(&mut y, &self.b);
-        gemm::gemm_nn(
-            b,
-            input,
-            output,
-            &self.x.data,
-            &self.w.data,
-            &mut y.data,
-            1.0,
-        );
+        y.broadcast_row(&self.b);
+        Gemm::new(b, input, output).nn(&self.x.data, &self.w.data, &mut y.data, 1.0);
         y
     }
 
@@ -96,22 +87,14 @@ impl Linear {
         );
 
         // dW += Xᵀ · dY   (accumulate, beta = 1.0)
-        gemm::gemm_tn(
-            input,
-            b,
-            output,
-            &self.x.data,
-            &dy.data,
-            &mut self.dw.data,
-            1.0,
-        );
+        Gemm::new(input, b, output).tn(&self.x.data, &dy.data, &mut self.dw.data, 1.0);
 
         // db += Σ_batch dY
-        ops::add_col_sum(&mut self.db, dy);
+        self.db.add_col_sum(dy);
 
-        gemm::transpose(input, output, &self.w.data, &mut self.wt.data);
+        Gemm::transpose(input, output, &self.w.data, &mut self.wt.data);
         let mut dx = Tensor::zeros(&[b, input]);
-        gemm::gemm_nn(b, output, input, &dy.data, &self.wt.data, &mut dx.data, 0.0);
+        Gemm::new(b, output, input).nn(&dy.data, &self.wt.data, &mut dx.data, 0.0);
         dx
     }
 
@@ -133,7 +116,7 @@ impl Linear {
     /// logit heads (undecayed, per the project convention; the SoftCap bounds
     /// the logits so the head has no incentive to grow).
     pub fn step_wd(&mut self, cfg: &AdamCfg, decay_w: bool) {
-        ensure_states(&mut self.opt, 2);
+        AdamState::ensure(&mut self.opt, 2);
         self.opt[0].step(&mut self.w.data, &self.dw.data, cfg, decay_w);
         self.opt[1].step(&mut self.b.data, &self.db.data, cfg, false);
         self.zero_grad();
@@ -141,7 +124,7 @@ impl Linear {
 
     /// AdamW step of `w` alone, the bias frozen. Clears the accumulators.
     pub fn step_frozen_bias(&mut self, cfg: &AdamCfg, decay_w: bool) {
-        ensure_states(&mut self.opt, 1);
+        AdamState::ensure(&mut self.opt, 1);
         self.opt[0].step(&mut self.w.data, &self.dw.data, cfg, decay_w);
         self.zero_grad();
     }

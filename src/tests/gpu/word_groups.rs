@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::gpu::{GTensor, ops};
+use crate::gpu::GTensor;
 use crate::tensor::Tensor;
 
 /// Consecutive uploads must not corrupt each other's ids.
@@ -34,14 +34,11 @@ fn uploads_do_not_clobber_each_other() {
 
     for list in &groups {
         ids.upload(&gpu, &[list]);
-        ops::matmul_nn_into(&gpu, &busy, &busy, &mut sink, 0.0);
-        got.push(ops::embedding_gather_u32(
-            &gpu,
-            &table,
-            &ids.list(0),
-            list.len(),
-            4,
-        ));
+        gpu.matmul().nn_into(&busy, &busy, &mut sink, 0.0);
+        got.push(
+            gpu.embedding()
+                .gather_u32(&table, &ids.list(0), list.len(), 4),
+        );
     }
 
     for (list, out) in groups.iter().zip(&got) {
@@ -128,7 +125,8 @@ fn groups_partition_by_exact_length() {
 #[test]
 fn rectangles_cover_every_group() {
     let cap = crate::config::GROUP_MAX_ROWS;
-    let known: std::collections::HashSet<[usize; 2]> = rectangles(cap).into_iter().collect();
+    let known: std::collections::HashSet<[usize; 2]> =
+        GroupCap(cap).rectangles().into_iter().collect();
     let mut grouping = Grouping::new();
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     for _ in 0..200 {

@@ -13,7 +13,7 @@ fn main() {
 fn main() {
     use std::range::Range;
 
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::{CHUNK_BYTES, MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, VAL_DATA, WORDS_PER_SEQ};
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;
@@ -52,7 +52,7 @@ fn main() {
         let mut cut = cut.iter().peekable();
         g.set_stateful(true);
         for (d, doc) in whole.iter().take(n_windows).enumerate() {
-            let run = |g: &mut Hierarchical, b: &neural_networks::batches::WordBatch| {
+            let run = |g: &mut Hierarchical, b: &neural_networks::data::batches::WordBatch| {
                 let tok: Vec<usize> = b.tokens.iter().map(|&t| t as usize).collect();
                 g.set_continues(b.continues);
                 g.set_doc_starts(&b.doc_starts);

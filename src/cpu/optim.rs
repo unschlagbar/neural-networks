@@ -30,6 +30,17 @@ impl AdamCfg {
             t: 0,
         }
     }
+
+    /// This config with one stage's learning-rate factor and weight decay. Everything
+    /// else (the betas, the clip, the step count) belongs to the schedule and is shared,
+    /// so the stages stay on one curve and differ only by a factor.
+    pub fn for_stage(&self, lr_scale: f32, weight_decay: f32) -> Self {
+        Self {
+            lr: self.lr * lr_scale,
+            weight_decay,
+            ..*self
+        }
+    }
 }
 
 /// Per-parameter Adam moments. Lazily sized on the first step.
@@ -40,6 +51,13 @@ pub struct AdamState {
 }
 
 impl AdamState {
+    /// Grow a lazily-managed pool of `AdamState` to at least `n` entries.
+    pub fn ensure(states: &mut Vec<AdamState>, n: usize) {
+        while states.len() < n {
+            states.push(AdamState::new());
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -75,12 +93,5 @@ impl AdamState {
             p -= cfg.lr * mh / (vh.sqrt() + cfg.eps);
             param[k] = p;
         }
-    }
-}
-
-/// Grow a lazily-managed pool of `AdamState` to at least `n` entries.
-pub fn ensure_states(states: &mut Vec<AdamState>, n: usize) {
-    while states.len() < n {
-        states.push(AdamState::new());
     }
 }

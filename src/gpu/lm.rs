@@ -1,6 +1,6 @@
 //! A fully device-resident flat GPU language model: embedding, blocks, norm, head.
 
-use super::{GTensor, Gpu, linear::Linear, ops, rms_norm::RmsNorm};
+use super::{GTensor, Gpu, linear::Linear, rms_norm::RmsNorm};
 use crate::gpu::arena::TrainingCache;
 use crate::gpu::block::BlockLike;
 use crate::cpu::optim::AdamCfg;
@@ -69,7 +69,7 @@ impl Lm {
         let (n, h) = (b * t, self.hidden);
         assert_eq!(ids.len(), n, "Lm::forward — ids len != B·T");
 
-        let e = ops::embedding_gather(gpu, &self.table, ids, h); // [N, H]
+        let e = gpu.embedding().gather(&self.table, ids, h); // [N, H]
         let mut seq = e.reshaped(&[b, t, h]);
         // Blocks are H-in == H-out, so one spare buffer ping-pongs the whole stack.
         let mut next = GTensor::uninit(gpu, &[b, t, h]);
@@ -83,7 +83,7 @@ impl Lm {
         let flat = seq.reshaped(&[n, h]);
         let normed = self.norm.forward_alloc(gpu, &flat);
         let pre = self.head.forward_alloc(gpu, &normed);
-        let logits = ops::softcap_forward(gpu, &pre, self.cap);
+        let logits = gpu.elem().softcap(&pre, self.cap);
 
         self.ids = ids.to_vec();
         self.seq = (b, t);
@@ -100,7 +100,7 @@ impl Lm {
         let cache = self
             .cache
             .get_or_insert_with(|| TrainingCache::for_shape(gpu, n, h));
-        let d_pre = ops::softcap_backward(gpu, dlogits, logits, self.cap);
+        let d_pre = gpu.elem().softcap_bwd(dlogits, logits, self.cap);
         let d_normed = self.head.backward_alloc(gpu, &d_pre, cache);
         let d_flat = {
             let Self { head, norm, .. } = self;
@@ -114,14 +114,13 @@ impl Lm {
             std::mem::swap(&mut d_seq, &mut d_next);
         }
         let d_e = d_seq.reshaped(&[n, h]);
-        ops::embedding_scatter_add(gpu, &mut self.dtable, &self.ids, &d_e, h);
+        gpu.embedding().scatter_add(&mut self.dtable, &self.ids, &d_e, h);
     }
 
     /// AdamW step for every parameter (table / norm / head undecayed; the blocks'
     /// interior projections decay), then clear the accumulators.
     pub fn step(&mut self, gpu: &Gpu, cfg: &AdamCfg) {
-        ops::adamw(
-            gpu,
+        gpu.adamw().step(
             &mut self.table,
             &self.dtable,
             &mut self.m_tbl,
@@ -148,7 +147,7 @@ impl Lm {
         cfg: &AdamCfg,
     ) -> f32 {
         let logits = self.forward(gpu, ids, b, t);
-        let (loss, dlogits) = ops::softmax_cross_entropy(gpu, &logits, targets);
+        let (loss, dlogits) = gpu.ce().softmax_ce(&logits, targets);
         self.backward(gpu, &dlogits);
         self.step(gpu, cfg);
         loss

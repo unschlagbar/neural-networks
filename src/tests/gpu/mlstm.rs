@@ -3,9 +3,13 @@
 fn test_cache(gpu: &Gpu) -> TrainingCache {
     TrainingCache::new(gpu, 1 << 20, 1 << 16, 1 << 25)
 }
+use super::fused::FUSED_MAX_L;
 use super::*;
 use crate::cpu::mlstm::MLstm as CpuMLstm;
 use crate::cpu::optim::AdamCfg;
+use crate::gpu::arena::TrainingCache;
+use crate::gpu::block::Resets;
+use crate::gpu::ops;
 
 fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length mismatch");
@@ -202,10 +206,7 @@ fn mlstm_fused_chunking_matches_unit_chunk() {
     };
     let tc = test_cache(&gpu);
     let (b, t, inp, d, heads, dqk) = (2, 200, 64, 512, 8, 64); // dhv = 64
-    assert!(
-        t % super::ops::FUSED_MAX_L != 0,
-        "the last chunk must be short"
-    );
+    assert!(t % FUSED_MAX_L != 0, "the last chunk must be short");
 
     let mut proto = CpuMLstm::new(inp, d, heads, dqk);
     proto.wi = Tensor::random_seeded(&[inp, heads], 0.3, 0xA1);
@@ -249,10 +250,7 @@ fn mlstm_fused_ragged_chunk_matches_cpu() {
     };
     let tc = test_cache(&gpu);
     let (b, t, inp, d, heads, dqk) = (2, 200, 64, 512, 8, 64); // dhv = 64
-    assert!(
-        t % super::ops::FUSED_MAX_L != 0,
-        "the last chunk must be short"
-    );
+    assert!(t % FUSED_MAX_L != 0, "the last chunk must be short");
 
     let mut cpu = CpuMLstm::new(inp, d, heads, dqk);
     cpu.wi = Tensor::random_seeded(&[inp, heads], 0.3, 0xE1);
@@ -380,19 +378,18 @@ fn mlstm_chunked_carry_matches_whole() {
     let ig = mk(&[bh, t], 0xC4);
     let fg = mk(&[bh, t], 0xC5);
     // `ytil` is slab-typed; widen it to fp32 to compare.
-    let ytil_host = |f: &ops::MlstmFused, n: usize| {
+    let ytil_host = |f: &MlstmFused, n: usize| {
         let mut scratch = GTensor::uninit(&gpu, &[n]);
         f.ytil.as_f32(&gpu, &mut scratch).to_host(&gpu).data
     };
 
     // Reference: one call over the whole sequence.
-    let whole = ops::mlstm_fused_fw(
-        &gpu,
+    let whole = gpu.mlstm().fused_fw(
         &pack_qkv(&gpu, &q, &k, &v, bh * t, dqk, dhv),
         &pack_gates(&gpu, &ig, &fg, bh * t),
         l,
         None,
-        ops::MlstmShape {
+        MlstmShape {
             batch: bh,
             heads: 1,
             t,
@@ -404,7 +401,7 @@ fn mlstm_chunked_carry_matches_whole() {
 
     // Chunked: slice the time axis, carrying the state across the borders.
     let mut got: Vec<f32> = Vec::with_capacity(bh * t * dhv);
-    let mut state: Option<ops::MlstmState> = None;
+    let mut state: Option<MlstmState> = None;
     let mut off = 0;
     let mut per_chunk: Vec<Vec<f32>> = Vec::new();
     for &c in &parts {
@@ -419,13 +416,12 @@ fn mlstm_chunked_carry_matches_whole() {
         };
         let (qc, kc, vc) = (cut(&q, dqk), cut(&k, dqk), cut(&v, dhv));
         let (igc, fgc) = (cut(&ig, 1), cut(&fg, 1));
-        let f = ops::mlstm_fused_fw(
-            &gpu,
+        let f = gpu.mlstm().fused_fw(
             &pack_qkv(&gpu, &qc, &kc, &vc, bh * c, dqk, dhv),
             &pack_gates(&gpu, &igc, &fgc, bh * c),
             l,
             state.as_ref(),
-            ops::MlstmShape {
+            MlstmShape {
                 batch: bh,
                 heads: 1,
                 t: c,

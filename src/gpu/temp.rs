@@ -16,56 +16,60 @@ pub const SLOTS: usize = 12;
 /// How many **small** slots the cache holds.
 pub const SMALL_SLOTS: usize = 4;
 
-/// The widest *small* temporary a stage of `rows` x `heads` asks for, in elements.
-pub fn widest_small(rows: usize, heads: usize) -> usize {
-    rows * 2 * heads
-}
-
 /// How many chunk-state slots: the chunk states `cst` of a cell that rebuilds them,
-/// and `dcst` with `dnst` behind it inside one `mlstm_fused_bw`. Each `f32` state
+/// and `dcst` with `dnst` behind it inside one `MlstmKernels::fused_bw`. Each `f32` state
 /// array carries its bf16 copy.
 pub const CHUNK_SLOTS: usize = 2;
 
-/// Elements the chunk-state gradients need for one call.
-pub fn widest_chunk(
-    rows: usize,
-    t: usize,
-    heads: usize,
-    dqk: usize,
-    dhv: usize,
-    l: usize,
-) -> usize {
-    let b = (rows / t.max(1)).max(1);
-    let nc = t.div_ceil(l.max(1));
-    with_bf16_mirror(b * heads * (nc + 1) * dqk * dhv).next_multiple_of(4) + b * heads * (nc + 1) * dqk
-}
+/// Slot sizes, in elements, of the temporaries each kind of stage asks for.
+impl TempCache {
+    /// The widest *small* temporary a stage of `rows` x `heads` asks for, in elements.
+    pub fn widest_small(rows: usize, heads: usize) -> usize {
+        rows * 2 * heads
+    }
 
-/// `f32` elements for `n` states followed by their bf16 copy, which starts
-/// 16-byte aligned at [`bf16_mirror_at`].
-pub fn with_bf16_mirror(n: usize) -> usize {
-    bf16_mirror_at(n) + n.div_ceil(2)
-}
+    /// Elements the chunk-state gradients need for one call.
+    pub fn widest_chunk(
+        rows: usize,
+        t: usize,
+        heads: usize,
+        dqk: usize,
+        dhv: usize,
+        l: usize,
+    ) -> usize {
+        let b = (rows / t.max(1)).max(1);
+        let nc = t.div_ceil(l.max(1));
+        let n = b * heads * (nc + 1) * dqk;
+        Self::with_bf16_mirror(n * dhv).next_multiple_of(4) + n
+    }
 
-/// Where the bf16 copy of `n` `f32` states starts, in `f32` elements.
-pub fn bf16_mirror_at(n: usize) -> usize {
-    n.next_multiple_of(4)
-}
+    /// `f32` elements for `n` states followed by their bf16 copy, which starts
+    /// 16-byte aligned at [`Self::bf16_mirror_at`].
+    pub fn with_bf16_mirror(n: usize) -> usize {
+        Self::bf16_mirror_at(n) + n.div_ceil(2)
+    }
 
-/// The widest per-chunk temporary of a KronLSTM stage of `rows` split into sequences
-/// of `t` steps, in elements: the pair matrices `[3, B·H, chunks, Lc, Lc]`
-/// (`KronShape::mats_len`), which outgrow the row-wide temporaries at narrow heads.
-pub fn widest_kron(rows: usize, t: usize, heads: usize) -> usize {
-    let t = t.max(1);
-    let lc = super::kron::KRON_CHUNK.min(t);
-    3 * (rows / t).max(1) * heads * t.div_ceil(lc) * lc * lc
-}
+    /// Where the bf16 copy of `n` `f32` states starts, in `f32` elements.
+    pub fn bf16_mirror_at(n: usize) -> usize {
+        n.next_multiple_of(4)
+    }
 
-/// The widest temporary a stage of `rows` × `hidden` asks for, in elements.
-pub fn widest(rows: usize, hidden: usize, heads: usize, dqk: usize, extra: usize) -> usize {
-    let dhv = hidden / heads;
-    let qkvo = 2 * heads * dqk + 2 * heads * dhv;
-    let up = super::hierarchical::up_of(hidden);
-    rows * qkvo.max(up).max(hidden).max(extra)
+    /// The widest per-chunk temporary of a KronLSTM stage of `rows` split into sequences
+    /// of `t` steps, in elements: the pair matrices `[3, B·H, chunks, Lc, Lc]`
+    /// (`KronShape::mats_len`), which outgrow the row-wide temporaries at narrow heads.
+    pub fn widest_kron(rows: usize, t: usize, heads: usize) -> usize {
+        let t = t.max(1);
+        let lc = super::kron::KRON_CHUNK.min(t);
+        3 * (rows / t).max(1) * heads * t.div_ceil(lc) * lc * lc
+    }
+
+    /// The widest temporary a stage of `rows` × `hidden` asks for, in elements.
+    pub fn widest(rows: usize, hidden: usize, heads: usize, dqk: usize, extra: usize) -> usize {
+        let dhv = hidden / heads;
+        let qkvo = 2 * heads * dqk + 2 * heads * dhv;
+        let up = crate::config::up_of(hidden);
+        rows * qkvo.max(up).max(hidden).max(extra)
+    }
 }
 
 /// One fixed-size array of equally sized slots, with a bitmask of what is on loan.
@@ -137,7 +141,7 @@ impl<const N: usize> Slots<N> {
         }
         if self.poison {
             let mut whole = GTensor::<f32>::view_at(gpu, self.addr[bit as usize], &[self.elems]);
-            super::ops::fill(gpu, &mut whole, 1e30);
+            gpu.elem().fill(&mut whole, 1e30);
         }
         Temp {
             t: GTensor::view_at(gpu, self.addr[bit as usize], dims),

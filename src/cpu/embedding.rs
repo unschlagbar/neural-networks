@@ -1,6 +1,5 @@
 //! Batched embedding table: token id -> row of a `[vocab, dim]` matrix.
 
-use crate::cpu::ops;
 use crate::cpu::optim::{AdamCfg, AdamState};
 use crate::tensor::Tensor;
 
@@ -45,7 +44,7 @@ impl Embedding {
 
     /// Gather: `out[b] = table[ids[b]]`. Result is `[B, dim]`.
     pub fn forward(&mut self, ids: &[usize]) -> Tensor {
-        let out = ops::embedding_gather(&self.table, ids, self.dim);
+        let out = self.table.embedding_gather(ids, self.dim);
         self.ids = ids.to_vec();
         out
     }
@@ -59,7 +58,7 @@ impl Embedding {
             "Embedding::backward — batch mismatch"
         );
         assert_eq!(dy.cols(), d, "Embedding::backward — dim mismatch");
-        ops::embedding_scatter_add(&mut self.dtable, &self.ids, dy, d);
+        self.dtable.embedding_scatter_add(&self.ids, dy, d);
     }
 
     pub fn grads_mut(&mut self) -> Vec<&mut Tensor> {

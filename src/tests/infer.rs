@@ -1,6 +1,9 @@
+use super::layers::{Cell, MLstm, PAR_MIN, SLstm};
 use super::*;
+use crate::config::up_of;
 use crate::cpu;
 use crate::tensor::Tensor;
+use crate::tensor::gemm::Gemm;
 
 fn lin(l: &cpu::Linear) -> Linear {
     Linear {
@@ -172,7 +175,7 @@ fn single_row_parallel_matmul() {
     let x = Tensor::random(&[1, k], 1.0);
     let w = Tensor::random(&[k, n], 1.0);
     let mut got = vec![0.0; n];
-    matmul(&x.data, 1, &w.data, k, n, &mut got);
+    Gemm::new(1, k, n).par_nn(&x.data, &w.data, &mut got);
     for (j, g) in got.iter().enumerate() {
         let want: f64 = (0..k)
             .map(|p| x.data[p] as f64 * w.data[p * n + j] as f64)
@@ -187,6 +190,6 @@ fn single_row_parallel_matmul() {
 #[test]
 fn greedy_is_argmax() {
     let logits = [0.1, 2.0, -1.0, 1.9];
-    assert_eq!(sample_top_p(&logits, 0.0, 0.9), 1);
-    assert_eq!(sample_top_p(&logits, 1e-4, 0.9), 1);
+    assert_eq!(Nucleus::new(0.0, 0.9).sample(&logits), 1);
+    assert_eq!(Nucleus::new(1e-4, 0.9).sample(&logits), 1);
 }

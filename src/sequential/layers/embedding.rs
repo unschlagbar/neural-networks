@@ -2,9 +2,10 @@ use std::any::Any;
 
 use iron_oxide::collections::Matrix;
 
+use crate::data::bytes::WriteLe;
 use crate::{
-    sequential::layers::add_vec_in_place,
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::SliceOps,
     sequential::optim::GradMatrix,
 };
 
@@ -90,7 +91,7 @@ impl EmbeddingLayer {
     /// Backward: only the one active row of the grad matrix needs updating.
     pub fn backward(&mut self, delta: &mut [f32], cache: &mut EmbeddingCache) {
         let row = &mut self.grads.weights.matrix()[cache.token_idx];
-        add_vec_in_place(row, delta);
+        row.add_in_place(delta);
         cache.dx.fill(0.0);
     }
 
@@ -128,7 +129,7 @@ impl NnLayer for EmbeddingLayer {
     }
 
     fn save(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        crate::bytes::write_matrix(w, &self.weights)
+        w.write_matrix(&self.weights)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {

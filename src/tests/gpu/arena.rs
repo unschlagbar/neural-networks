@@ -2,7 +2,7 @@ use super::*;
 use crate::tensor::Tensor;
 
 /// One arena-wide AdamW must leave parameters, moments and gradients exactly
-/// where the per-tensor `adamw` leaves them, and must lay the parameters out
+/// where the per-tensor `Adamw::step` leaves them, and must lay the parameters out
 /// contiguously in kind order.
 #[test]
 fn arena_step_matches_per_tensor_step() {
@@ -63,7 +63,7 @@ fn arena_step_matches_per_tensor_step() {
 
     let seed: Vec<Vec<f32>> = eager.iter().map(|t| t[1].to_host(&gpu).data).collect();
     let start: Vec<Vec<f32>> = packed.iter().map(|t| t[0].to_host(&gpu).data).collect();
-    step_slots(&gpu, &mut slots(&mut eager, &kinds), &cfg);
+    ParamSlot::step_all(&gpu, &mut slots(&mut eager, &kinds), &cfg);
     let mut arena = ParamArena::bind(&gpu, slots(&mut packed, &kinds));
     for (t, g) in packed.iter_mut().zip(&seed) {
         let n = g.len();
@@ -138,7 +138,7 @@ fn unbacked_moments_step_like_zeroed_ones() {
                 };
                 let moment = || {
                     if lazy {
-                        unbacked(&gpu)
+                        GTensor::unbacked(&gpu)
                     } else {
                         GTensor::zeros(&gpu, &[n])
                     }
@@ -183,7 +183,7 @@ fn unbacked_moments_step_like_zeroed_ones() {
 #[test]
 fn dynamic_map_fills_the_byte() {
     for signed in [true, false] {
-        let map = dynamic_map(signed);
+        let map = Moments::dynamic_map(signed);
         assert_eq!(map.len(), 256);
         for w in map.windows(2) {
             assert!(w[0] <= w[1], "map is not sorted: {} then {}", w[0], w[1]);
@@ -244,7 +244,7 @@ fn q8_bind_carries_the_moments() {
 
     let mut fp32 = build();
     let mut q8 = build();
-    step_slots(&gpu, &mut slots(&mut fp32), &cfg);
+    ParamSlot::step_all(&gpu, &mut slots(&mut fp32), &cfg);
     let mut b = ParamArena::bind(&gpu, slots(&mut q8));
     b.step(&gpu, &cfg);
 
@@ -274,7 +274,7 @@ fn small_moments_never_step_further_than_fp32() {
     let build = |lazy: bool| {
         let moment = || {
             if lazy {
-                unbacked(&gpu)
+                GTensor::unbacked(&gpu)
             } else {
                 GTensor::zeros(&gpu, &[n])
             }
@@ -298,7 +298,7 @@ fn small_moments_never_step_further_than_fp32() {
         fp32[1].copy_from(&gpu, &src);
         arena.step(&gpu, &cfg);
         let [p, g, m, v] = &mut fp32;
-        step_slots(
+        ParamSlot::step_all(
             &gpu,
             &mut [ParamSlot::new(p, g, m, v, ParamKind::NoDecay)],
             &cfg,
@@ -354,7 +354,7 @@ fn q8_v_tracks_fp32_over_a_long_run() {
         cfg.t = step + 1;
         arena.step(&gpu, &cfg);
         let [p, g, m, v] = &mut fp32;
-        step_slots(
+        ParamSlot::step_all(
             &gpu,
             &mut [ParamSlot::new(p, g, m, v, ParamKind::NoDecay)],
             &cfg,
@@ -429,7 +429,7 @@ fn q8_moments_track_the_fp32_reference() {
             q8[k][1].copy_from(&gpu, &src);
         }
         cfg.t = step as u64 + 1;
-        step_slots(&gpu, &mut slots(&mut fp32, &kinds), &cfg);
+        ParamSlot::step_all(&gpu, &mut slots(&mut fp32, &kinds), &cfg);
         b.step(&gpu, &cfg);
     }
 
@@ -530,15 +530,15 @@ fn grad_norm_clip_scales_the_whole_update() {
                 let mut ts = vec![[
                     mk(&start(n)),
                     mk(&vec![0.0; n]),
-                    unbacked(&gpu),
-                    unbacked(&gpu),
+                    GTensor::unbacked(&gpu),
+                    GTensor::unbacked(&gpu),
                 ]];
                 if a == 0 {
                     ts.push([
                         mk(&start(frozen)),
                         mk(&vec![0.0; frozen]),
-                        unbacked(&gpu),
-                        unbacked(&gpu),
+                        GTensor::unbacked(&gpu),
+                        GTensor::unbacked(&gpu),
                     ]);
                 }
                 ts

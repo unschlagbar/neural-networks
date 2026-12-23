@@ -1,4 +1,21 @@
-use super::*;
+use std::path::PathBuf;
+use std::range::Range;
+use std::time::Instant;
+
+use super::batch::Batch;
+use super::corpus::{Corpus, VoiceDoc};
+use super::prepared::Prepared;
+use super::scores::HeardContrast;
+use super::text::Written;
+use super::window::{Document, Window};
+use crate::audio::frontend::FeatureStats;
+use crate::audio::io::Clip;
+use crate::audio::segments::WordSegments;
+use crate::config::{
+    AUDIO_FEATS, AUDIO_HOP, AUDIO_SR, AUDIO_VOICE_DIR, AUDIO_VOICE_DOCS, EMBED_CONTRAST_TEMP,
+    EMBED_CONTRAST_WEIGHT,
+};
+use crate::tokenizer_utf8::Utf8Tokenizer;
 
 fn utterance(text: &str) -> Prepared {
     written(text, text)
@@ -11,7 +28,7 @@ fn written(said: &str, text: &str) -> Prepared {
     let spoken: Vec<String> = said.split(' ').map(|w| w.to_lowercase()).collect();
     let spoken: Vec<&str> = spoken.iter().map(String::as_str).collect();
     let (raw, written, spoken_at) =
-        spelled(&tok.to_tokens(text), &spoken).expect("the text maps onto the spoken words");
+        Written(&tok.to_tokens(text)).spelled(&spoken).expect("the text maps onto the spoken words");
     Prepared {
         index: 0,
         id: String::new(),
@@ -22,8 +39,8 @@ fn written(said: &str, text: &str) -> Prepared {
         times: Vec::new(),
         stride: 4,
         tokens: raw.iter().map(|&t| t as usize).collect(),
-        words: split_words(&raw),
-        written_words: split_words(&written),
+        words: Written(&raw).words(),
+        written_words: Written(&written).words(),
         written: written.iter().map(|&t| t as usize).collect(),
         spoken_at,
         chars: Vec::new(),
@@ -77,7 +94,12 @@ fn the_contrastive_gradient_matches_finite_differences() {
         EMBED_CONTRAST_WEIGHT as f64 * total / n as f64
     };
     let mut d = vec![0.0; embeds.len()];
-    contrast(&embeds, hc, &words, Some(&mut d));
+    HeardContrast {
+        embeds: &embeds,
+        hc: hc,
+        words: &words,
+    }
+    .score(Some(&mut d));
     for k in 0..embeds.len() {
         let (mut up, mut down) = (embeds.clone(), embeds.clone());
         up[k] += 1e-3;
@@ -153,7 +175,11 @@ fn punctuation_rides_on_the_spoken_word_before_it() {
     assert_eq!(p.words.len(), 6);
     assert_eq!(p.spoken_at, vec![0, 1, 2, 4, 5, 6]);
     let tok = Utf8Tokenizer::new();
-    assert!(spelled(&tok.to_tokens("Mr. Smith"), &["mister", "smith"]).is_none());
+    assert!(
+        Written(&tok.to_tokens("Mr. Smith"))
+            .spelled(&["mister", "smith"])
+            .is_none()
+    );
 
     // The teacher reads the punctuation and is scored on the same words.
     let next = written("then he stopped", "Then he stopped.");
@@ -295,12 +321,12 @@ fn a_document_reads_text_and_hears_its_heard_utterances() {
 #[test]
 fn a_prompt_is_found_in_its_typographic_document() {
     let doc = "Intro.\nA disk \u{2014} even \u{2018}Windows\u{2019} \u{2014} might crash. You\u{2019}ll see.";
-    let at = locate(doc, "A disk - even 'Windows' - might crash.").unwrap();
+    let at = VoiceDoc::locate(doc, "A disk - even 'Windows' - might crash.").unwrap();
     assert_eq!(
         &doc[at.start..at.end],
         "A disk \u{2014} even \u{2018}Windows\u{2019} \u{2014} might crash."
     );
-    assert!(locate(doc, "a cat").is_none());
+    assert!(VoiceDoc::locate(doc, "a cat").is_none());
 }
 
 #[test]
@@ -308,8 +334,8 @@ fn a_voice_document_hears_its_takes_where_they_stand() {
     let page = "Intro text here. There was a king. He had a crown. The end.";
     let a = written("there was a king", "There was a king.");
     let b = written("he had a crown", "He had a crown.");
-    let ra = locate(page, "There was a king.").unwrap();
-    let rb = locate(page, "He had a crown.").unwrap();
+    let ra = VoiceDoc::locate(page, "There was a king.").unwrap();
+    let rb = VoiceDoc::locate(page, "He had a crown.").unwrap();
     let doc = Document::voice(page, 6..page.len(), &[(&a, ra), (&b, rb)]).unwrap();
     assert_eq!(
         text(&doc.tokens),

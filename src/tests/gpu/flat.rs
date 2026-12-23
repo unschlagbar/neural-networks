@@ -1,7 +1,6 @@
 use super::*;
 use crate::cpu::embedding::Embedding as CpuEmb;
 use crate::cpu::linear::Linear as CpuLinear;
-use crate::cpu::loss;
 use crate::cpu::rms_norm::RmsNorm as CpuRms;
 use crate::cpu::soft_cap::SoftCap as CpuSoftCap;
 
@@ -53,7 +52,7 @@ fn flat_stack_matches_cpu() {
     let r = c_rms.forward(&h);
     let pre = c_head.forward(&r);
     let clogits = c_sc.forward(&pre);
-    let (cpu_loss, dlog) = loss::softmax_cross_entropy(&clogits, &targets);
+    let (cpu_loss, dlog) = clogits.softmax_cross_entropy(&targets);
     let d_pre = c_sc.backward(&dlog);
     let d_r = c_head.backward(&d_pre);
     let d_h = c_rms.backward(&d_r);
@@ -73,7 +72,7 @@ fn flat_stack_matches_cpu() {
     );
     let gpu_loss = dev.train_step(&gpu, &ids, &targets, &cfg);
 
-    let loss_tol = if ops::gemm_bf16_enabled(&gpu) {
+    let loss_tol = if gpu.matmul().bf16_enabled() {
         5e-3
     } else {
         1e-4
@@ -82,7 +81,7 @@ fn flat_stack_matches_cpu() {
         (cpu_loss - gpu_loss).abs() < loss_tol,
         "loss: cpu {cpu_loss} vs gpu {gpu_loss} (tolerance {loss_tol:.0e})"
     );
-    let ptol = if ops::gemm_bf16_enabled(&gpu) {
+    let ptol = if gpu.matmul().bf16_enabled() {
         2e-3
     } else {
         1e-5

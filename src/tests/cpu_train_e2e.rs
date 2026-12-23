@@ -1,4 +1,3 @@
-use super::loss::softmax_cross_entropy;
 use super::{AdamCfg, Embedding, Linear, SLstmBlock};
 use crate::tensor::Tensor;
 
@@ -36,11 +35,11 @@ fn flat_model_trains_with_adamw() {
     };
 
     let mut cfg = AdamCfg::new(5e-3, 0.0);
-    let first = softmax_cross_entropy(&forward(&mut emb, &mut block, &mut head), &targets).0;
+    let first = forward(&mut emb, &mut block, &mut head).softmax_cross_entropy(&targets).0;
 
     for _ in 0..300 {
         let logits = forward(&mut emb, &mut block, &mut head);
-        let (_loss, dlogits) = softmax_cross_entropy(&logits, &targets);
+        let (_loss, dlogits) = logits.softmax_cross_entropy(&targets);
         let dh = head.backward(&dlogits); // [N, H]
         let de = block.backward(&dh.reshape(&[b, t, hidden])); // [B, T, H]
         emb.backward(&de.reshape(&[n, hidden]));
@@ -51,7 +50,7 @@ fn flat_model_trains_with_adamw() {
         head.step(&cfg);
     }
 
-    let last = softmax_cross_entropy(&forward(&mut emb, &mut block, &mut head), &targets).0;
+    let last = forward(&mut emb, &mut block, &mut head).softmax_cross_entropy(&targets).0;
     assert!(
         last < first * 0.3,
         "loss did not fall enough: {first} -> {last}"

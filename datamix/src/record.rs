@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use neural_networks::sft::{self, Role, Turn};
+use neural_networks::post::sft::{self, Role, Turn};
 use wordseg::{segment, tokenizer_utf8::Utf8Tokenizer};
 
 /// One unit of training data. All three shapes travel through the same pipeline:
@@ -88,10 +88,10 @@ impl Record {
                 context,
                 response,
                 ..
-            } => sft::build_example(&tok, instruction, context, response)
+            } => sft::QaRecord::new(instruction.as_str(), context.as_str(), response.as_str()).example(&tok)
                 .map(|e| e.words.len())
                 .unwrap_or(0),
-            Record::Chat { turns, .. } => sft::build_example_turns(&tok, turns)
+            Record::Chat { turns, .. } => sft::Chat::new(turns).example(&tok)
                 .map(|e| e.words.len())
                 .unwrap_or(0),
         }
@@ -238,7 +238,7 @@ impl Record {
 }
 
 /// The role names a rewrite speaks in — the corpus's own spelling, so what
-/// goes up to the model is what `sft::parse_messages` reads back.
+/// goes up to the model is what `sft::Turn::parse_messages` reads back.
 fn role_name(r: Role) -> &'static str {
     match r {
         Role::System => "system",
@@ -294,7 +294,7 @@ impl Record {
     /// conversation or has lost a turn — a rewrite that drops the answer is a
     /// failure, not a shorter record.
     pub fn from_messages_json(&self, reply: &str) -> Option<Record> {
-        let turns = sft::parse_messages(reply)?;
+        let turns = sft::Turn::parse_messages(reply)?;
         if turns.len() != self.to_messages_json().map(count_turns)?? {
             return None;
         }
@@ -337,7 +337,7 @@ impl Record {
 }
 
 fn count_turns(json: String) -> Option<usize> {
-    sft::parse_messages(&json).map(|t| t.len())
+    sft::Turn::parse_messages(&json).map(|t| t.len())
 }
 
 /// Tokens a conversation costs: its text plus two markers per exchange

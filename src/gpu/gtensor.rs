@@ -28,7 +28,7 @@ impl<T> GBuf<T> {
     }
 
     /// An uninitialized device allocation of `len` elements. Its free is counted
-    /// (see [`graph::freed`](super::graph::freed)).
+    /// (see [`Graphs::freed`](super::graph::Graphs::freed)).
     ///
     /// # Safety
     /// Every element must be written before it is read.
@@ -36,7 +36,7 @@ impl<T> GBuf<T> {
     where
         T: DeviceRepr,
     {
-        super::graph::before_alloc();
+        super::graph::Graphs::before_alloc();
         Self::owned(unsafe { gpu.stream.alloc::<T>(len) }.expect("device alloc"))
     }
 
@@ -81,7 +81,7 @@ impl<T> Drop for GBuf<T> {
         // SAFETY: the only take, and the field is never read again.
         let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
         if self.owned {
-            super::graph::freed();
+            super::graph::Graphs::freed();
         } else {
             // Gives up the handle without freeing what the arena owns.
             let _ = slice.leak();
@@ -186,6 +186,33 @@ impl GTensor<f32> {
 /// The bound is what any stored width has to satisfy: allocatable by cudarc and
 /// zeroable by `memset`. `f32` and `u16` both are.
 impl<T: DeviceRepr + ValidAsZeroBits> GTensor<T> {
+    /// The device address of the first element.
+    pub fn dev_addr(&self, gpu: &Gpu) -> u64 {
+        use cudarc::driver::DevicePtr;
+        self.buf.device_ptr(&gpu.stream).0
+    }
+
+    /// Present `self` at `dims` zeroed, reusing its device buffer when it is large
+    /// enough. For state / BPTT channels that must start at 0.
+    pub fn fit_zeros(&mut self, gpu: &Gpu, dims: &[usize]) {
+        self.fit_uninit(gpu, dims);
+        self.zero_(gpu);
+    }
+
+    /// Present `self` at `dims`, reusing its device buffer (and its contents) when it is
+    /// large enough. For outputs a kernel/GEMM overwrites in full. Never shrinking keeps
+    /// the address stable across the encoder's and decoder's groups, for their graphs.
+    pub fn fit_uninit(&mut self, gpu: &Gpu, dims: &[usize]) {
+        if self.dims() == dims {
+            return;
+        }
+        if self.capacity() >= dims.iter().product() {
+            self.shrink_to(dims);
+        } else {
+            *self = GTensor::uninit(gpu, dims);
+        }
+    }
+
     /// Allocate a zeroed device tensor of the given shape.
     pub fn zeros(gpu: &Gpu, dims: &[usize]) -> Self {
         let mut t = Self::uninit(gpu, dims);
@@ -204,7 +231,7 @@ impl<T: DeviceRepr + ValidAsZeroBits> GTensor<T> {
         );
         let n: usize = dims.iter().product();
         // SAFETY: contract above — every element is written before it is read.
-        super::graph::before_alloc();
+        super::graph::Graphs::before_alloc();
         let buf = unsafe { gpu.stream.alloc::<T>(n) }.expect("device alloc");
         let mut shape = [0usize; MAX_RANK];
         shape[..dims.len()].copy_from_slice(dims);

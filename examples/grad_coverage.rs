@@ -12,7 +12,7 @@ fn main() {
         WORD_HIDDEN,
     };
     use neural_networks::gpu::Gpu;
-    use neural_networks::gpu::hierarchical::{Hierarchical, ModelCfg};
+    use neural_networks::gpu::hierarchical::{Hierarchical, ModelCfg, Window};
     use neural_networks::cpu::optim::AdamCfg;
     use neural_networks::tokenizer_utf8::Utf8Tokenizer;
     use std::collections::BTreeMap;
@@ -112,7 +112,7 @@ fn main() {
         .save(&gpu, seed)
         .expect("save seed");
     let fresh = || {
-        neural_networks::gpu::trim_pool(&gpu);
+        gpu.trim_pool();
         Hierarchical::load(&gpu, seed, cfg.w_token).expect("load seed")
     };
     let clear = {
@@ -197,7 +197,8 @@ fn main() {
         model.set_group_cap(*cap);
 
         // Whole window, every decoded word scored.
-        let whole_loss = model.forward_backward_masked(&gpu, tokens, spans, &vec![true; dw]);
+        let whole_loss =
+            model.train_window(&gpu, Window::new(tokens, spans).mask(Some(&vec![true; dw])));
         let rows_whole = model.last_rows() as f32;
         let whole = model.grad_values(&gpu);
         model.step(&gpu, &clear);
@@ -206,7 +207,7 @@ fn main() {
         let plain = model.grad_values(&gpu);
         model.step(&gpu, &clear);
 
-        model.forward_backward_masked(&gpu, tokens, spans, &vec![true; dw]);
+        model.train_window(&gpu, Window::new(tokens, spans).mask(Some(&vec![true; dw])));
         let again = model.grad_values(&gpu);
         model.step(&gpu, &clear);
 
@@ -223,7 +224,7 @@ fn main() {
                 continue;
             }
             let mask: Vec<bool> = (0..dw).map(|w| w >= lo && w < hi).collect();
-            model.forward_backward_masked(&gpu, tokens, spans, &mask);
+            model.train_window(&gpu, Window::new(tokens, spans).mask(Some(&mask)));
             let scale = model.last_rows() as f32 / rows_whole;
             let g = model.grad_values(&gpu);
             model.step(&gpu, &clear);
@@ -336,7 +337,7 @@ fn main() {
     }
 
     drop(model);
-    neural_networks::gpu::trim_pool(&gpu);
+    gpu.trim_pool();
 
     println!("=== leakage: does a window inherit the one before it?\n");
     let run = |m: &mut Hierarchical,

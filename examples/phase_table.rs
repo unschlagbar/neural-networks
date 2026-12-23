@@ -9,11 +9,11 @@ fn main() {
 fn main() {
     use neural_networks::config::{WORD_BLOCKS, WORD_HIDDEN};
     use neural_networks::gpu::Gpu;
-    use neural_networks::gpu::block::phase::{self, Bucket};
+    use neural_networks::gpu::block::phase::Bucket;
     use neural_networks::gpu::hierarchical::{Hierarchical, ModelCfg};
     use neural_networks::cpu::optim::AdamCfg;
 
-    if !phase::enabled() {
+    if !Bucket::enabled() {
         eprintln!("set GPU_PHASE=1 to enable the per-phase accumulators");
         return;
     }
@@ -64,7 +64,7 @@ fn main() {
     println!("window: {} words, {} tokens", words.len(), tokens.len());
 
     // Warm up (allocations, lazy kernel specialization) with recording off.
-    phase::set_recording(false);
+    Bucket::set_recording(false);
     for it in 0..3 {
         model.forward_backward(&gpu, &tokens, &words);
         opt.t = it + 1;
@@ -72,8 +72,8 @@ fn main() {
     }
 
     let iters = 5u64;
-    phase::reset();
-    phase::set_recording(true);
+    Bucket::reset_all();
+    Bucket::set_recording(true);
     gpu.stream.synchronize().unwrap();
     let t0 = std::time::Instant::now();
     for it in 0..iters {
@@ -83,7 +83,7 @@ fn main() {
     }
     gpu.stream.synchronize().unwrap();
     let wall = t0.elapsed();
-    phase::set_recording(false);
+    Bucket::set_recording(false);
 
     let per = |ns: u64| ns as f64 / iters as f64 / 1e6; // ms per step
     let total_ms = wall.as_secs_f64() * 1e3 / iters as f64;
@@ -91,18 +91,18 @@ fn main() {
     let rows: [(&str, f64, f64); 3] = [
         (
             "sLSTM cell",
-            per(phase::get(Bucket::SlstmCellFwd)),
-            per(phase::get(Bucket::SlstmCellBwd)),
+            per(Bucket::SlstmCellFwd.get()),
+            per(Bucket::SlstmCellBwd.get()),
         ),
         (
             "mLSTM cell",
-            per(phase::get(Bucket::MlstmCellFwd)),
-            per(phase::get(Bucket::MlstmCellBwd)),
+            per(Bucket::MlstmCellFwd.get()),
+            per(Bucket::MlstmCellBwd.get()),
         ),
         (
             "SwiGLU FFN",
-            per(phase::get(Bucket::FfnFwd)),
-            per(phase::get(Bucket::FfnBwd)),
+            per(Bucket::FfnFwd.get()),
+            per(Bucket::FfnBwd.get()),
         ),
     ];
     let acc_fwd: f64 = rows.iter().map(|r| r.1).sum();
@@ -149,24 +149,24 @@ fn main() {
     let sl_rows: [(&str, f64, f64); 3] = [
         (
             "  dtod staging copies",
-            per(phase::get(Bucket::SlstmCopyFwd)),
-            per(phase::get(Bucket::SlstmCopyBwd)),
+            per(Bucket::SlstmCopyFwd.get()),
+            per(Bucket::SlstmCopyBwd.get()),
         ),
         (
             "  whole-sequence GEMMs",
-            per(phase::get(Bucket::SlstmGemmFwd)),
-            per(phase::get(Bucket::SlstmGemmBwd)),
+            per(Bucket::SlstmGemmFwd.get()),
+            per(Bucket::SlstmGemmBwd.get()),
         ),
         (
             "  serial T-loop",
-            per(phase::get(Bucket::SlstmLoopFwd)),
-            per(phase::get(Bucket::SlstmLoopBwd)),
+            per(Bucket::SlstmLoopFwd.get()),
+            per(Bucket::SlstmLoopBwd.get()),
         ),
     ];
     let sl_f: f64 = sl_rows.iter().map(|r| r.1).sum();
     let sl_b: f64 = sl_rows.iter().map(|r| r.2).sum();
-    let cell_f = per(phase::get(Bucket::SlstmCellFwd));
-    let cell_b = per(phase::get(Bucket::SlstmCellBwd));
+    let cell_f = per(Bucket::SlstmCellFwd.get());
+    let cell_b = per(Bucket::SlstmCellBwd.get());
 
     println!("\nsLSTM cell breakdown (share of the cell, and of the whole step):\n");
     println!(

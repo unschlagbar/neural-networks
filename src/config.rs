@@ -83,8 +83,12 @@ pub fn up_of(hidden: usize) -> usize {
 /// Removes the CE incentive for unbounded head growth on the no-decay Adam path.
 pub const LOGIT_SOFTCAP: f32 = 30.0;
 
-/// Number of mLSTM backbone blocks in the hierarchical word model.
-pub const WORD_BLOCKS: usize = 48;
+/// Number of backbone blocks in the hierarchical word model.
+pub const WORD_BLOCKS: usize = 46;
+/// Backbone heads; a KronLSTM head is at most `gpu::kron::KRON_MAX_DH` (128) wide.
+pub const WORD_HEADS: usize = 16;
+/// GPU pretraining builds the backbone from KronLSTM blocks instead of mLSTM.
+pub const KRON_BACKBONE: bool = true;
 
 /// Carry the backbone's recurrent state from one window into the next. Windows are
 /// cut from one packed stream, so every window but a chunk's first continues the one
@@ -145,7 +149,7 @@ pub mod tiny;
 // Post-training (SFT / instruction tuning)
 
 /// Instruction dataset (JSONL), formatted into masked chat windows by
-/// `crate::sft`; the loss counts only the response tokens. A user turn naming
+/// `crate::post::sft`; the loss counts only the response tokens. A user turn naming
 /// an `audio` take of `SFT_SPEECH_DIRS` is heard instead of read.
 pub const SFT_DATA: &str = "data/mix/assistant_audio.jsonl";
 /// Passes over the SFT set. Too many overfits a small set.

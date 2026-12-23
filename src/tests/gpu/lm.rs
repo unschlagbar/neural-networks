@@ -1,5 +1,4 @@
 use super::*;
-use crate::cpu::loss;
 use crate::cpu::{
     Embedding, Linear as CpuLinear, MLstmBlock, RmsNorm as CpuRms, SLstmBlock, SoftCap,
 };
@@ -61,7 +60,7 @@ fn lm_matches_cpu() {
     let nrm = c_norm.forward(&h2.reshape(&[n, hidden]));
     let pre = c_head.forward(&nrm);
     let clogits = c_cap.forward(&pre);
-    let (cpu_loss, dlog) = loss::softmax_cross_entropy(&clogits, &targets);
+    let (cpu_loss, dlog) = clogits.softmax_cross_entropy(&targets);
 
     let d_pre = c_cap.backward(&dlog);
     let d_nrm = c_head.backward(&d_pre);
@@ -81,7 +80,7 @@ fn lm_matches_cpu() {
     // GPU: same init, one train step
     let gpu_loss = dev.train_step(&gpu, &ids, &targets, b, t, &cfg);
 
-    let bf = ops::gemm_bf16_enabled(&gpu);
+    let bf = gpu.matmul().bf16_enabled();
     let ltol = if bf { 5e-3 } else { 1e-3 };
     let ptol = if bf { 2e-2 } else { 3e-3 };
     assert!(

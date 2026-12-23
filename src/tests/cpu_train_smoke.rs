@@ -1,5 +1,4 @@
 use super::Linear;
-use super::loss::softmax_cross_entropy;
 use crate::tensor::Tensor;
 
 /// End-to-end batched training smoke test: a single Linear + softmax must
@@ -28,14 +27,14 @@ fn linear_softmax_learns_toy_task() {
     }
     let x = Tensor::new(&[batch, features], xs);
 
-    let first = softmax_cross_entropy(&lin.forward(&x), &ys).0;
+    let first = lin.forward(&x).softmax_cross_entropy(&ys).0;
     for _ in 0..400 {
         let logits = lin.forward(&x);
-        let (_loss, dlogits) = softmax_cross_entropy(&logits, &ys);
+        let (_loss, dlogits) = logits.softmax_cross_entropy(&ys);
         lin.backward(&dlogits);
         lin.sgd_step(0.5);
     }
-    let last = softmax_cross_entropy(&lin.forward(&x), &ys).0;
+    let last = lin.forward(&x).softmax_cross_entropy(&ys).0;
 
     assert!(
         last < first * 0.5,

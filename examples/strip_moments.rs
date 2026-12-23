@@ -9,7 +9,7 @@ fn main() {
     }
     let mut failed = false;
     for p in &paths {
-        match neural_networks::checkpoint::strip_optim(p) {
+        match neural_networks::checkpoint::ModelPath(p).strip_optim() {
             Ok(0) => println!("{p}: no moments"),
             Ok(n) => println!("{p}: removed {:.0} MB", n as f64 / 1e6),
             Err(e) => {

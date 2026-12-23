@@ -4,7 +4,7 @@ use std::{any::Any, io};
 
 use crate::{
     sequential::layer::{DynCache, NnLayer},
-    bytes::write_f32,
+    data::bytes::WriteLe,
 };
 
 pub struct SoftCapCache {
@@ -82,7 +82,7 @@ impl NnLayer for SoftCapLayer {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        write_f32(w, self.cap)?;
+        w.write_f32(self.cap)?;
         Ok(())
     }
 

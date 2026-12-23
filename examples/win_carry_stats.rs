@@ -2,7 +2,7 @@
 //! documents share one, and how much of the corpus the border masks drop.
 
 use neural_networks::{
-    batches::ChunkedWordDataSet,
+    data::batches::ChunkedWordDataSet,
     config::{CHUNK_BYTES, MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, WORDS_PER_SEQ},
     tokenizer_utf8::Utf8Tokenizer,
 };

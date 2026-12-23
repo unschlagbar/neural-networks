@@ -2,7 +2,7 @@
 // the pass completes with consistent counts. Ignored by default — run with
 // `cargo test --release --test chunked_real_corpus -- --ignored --nocapture`.
 
-use neural_networks::{batches::ChunkedWordDataSet, config, tokenizer_utf8::Utf8Tokenizer};
+use neural_networks::{data::batches::ChunkedWordDataSet, config, tokenizer_utf8::Utf8Tokenizer};
 
 #[test]
 #[ignore]

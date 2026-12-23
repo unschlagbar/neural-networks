@@ -14,7 +14,7 @@ fn a_forced_path_costs_its_emissions() {
     let ctc = Ctc { vocab: 4 };
     let logits = [0.5, 2.0, -1.0, 0.0, 1.0, -0.5, 0.3, 2.5];
     let (loss, _) = ctc.loss_and_grad(&logits, &[1, 3]).unwrap();
-    let lsm = log_softmax(&logits, 4);
+    let lsm = ctc.log_softmax(&logits);
     assert!((loss + lsm[1] + lsm[4 + 3]).abs() < 1e-5, "{loss}");
     // A repeat needs a blank between, which two steps do not have.
     assert!(ctc.loss_and_grad(&logits, &[2, 2]).is_none());
@@ -72,7 +72,7 @@ fn greedy_merges_repeats_and_drops_blanks() {
 
 #[test]
 fn edit_distance_counts_edits() {
-    assert_eq!(edit_distance(&[1, 2, 3], &[1, 3]), 1);
-    assert_eq!(edit_distance(&[], &[4, 4]), 2);
-    assert_eq!(edit_distance(&[1, 2], &[2, 1]), 2);
+    assert_eq!([1, 2, 3].edit_distance(&[1, 3]), 1);
+    assert_eq!([].edit_distance(&[4, 4]), 2);
+    assert_eq!([1, 2].edit_distance(&[2, 1]), 2);
 }

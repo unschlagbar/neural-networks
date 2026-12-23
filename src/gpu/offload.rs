@@ -3,17 +3,13 @@
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, result};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use super::buf::size_class;
+use super::buf::Buf;
 use super::ops::SlabBuf;
 use super::{GBuf, GTensor, Gpu};
 
 /// Alignment of every region carved from a frame, in bytes — what `cuMemAlloc` itself
 /// guarantees, so a view is as aligned as an allocation would be.
 const ALIGN: usize = 256;
-
-pub fn align_up(n: usize) -> usize {
-    n.div_ceil(ALIGN) * ALIGN
-}
 
 /// A byte range that one block's saved activations are carved out of.
 pub struct Frame {
@@ -23,6 +19,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// `n` bytes rounded up to the alignment of every region.
+    pub fn align_up(n: usize) -> usize {
+        n.div_ceil(ALIGN) * ALIGN
+    }
+
     /// A frame with no memory behind it, for sizing a layout: carve it, then read
     /// [`bytes`](Self::bytes). Its views must never reach a kernel.
     pub fn measure() -> Self {
@@ -54,7 +55,7 @@ impl Frame {
     }
 
     fn region(&mut self, bytes: usize) -> u64 {
-        let off = align_up(self.used);
+        let off = Self::align_up(self.used);
         assert!(
             off + bytes <= self.cap,
             "frame: carving {} B past a {} B frame",
@@ -214,7 +215,7 @@ impl ResidentFrames {
         if d == self.bufs.len() || self.bufs[d].len() < bytes {
             // SAFETY: a frame's regions are written by the forward before the backward
             // reads them.
-            let buf = unsafe { GBuf::alloc(gpu, size_class(bytes).max(1)) };
+            let buf = unsafe { GBuf::alloc(gpu, Buf::size_class(bytes).max(1)) };
             if d == self.bufs.len() {
                 self.bufs.push(buf);
             } else {
@@ -471,7 +472,7 @@ impl Offload {
         self.sync();
         if self.host.mem.is_some() {
             // A captured sweep's copies address the old allocation.
-            super::graph::freed();
+            super::graph::Graphs::freed();
         }
         let top = self.host.top();
         if top == 0 {
@@ -510,7 +511,7 @@ impl Offload {
             self.planned == 0 || j < self.planned,
             "offload: more frames pushed than reserved"
         );
-        let off = align_up(self.host.top());
+        let off = Frame::align_up(self.host.top());
         if off + bytes > self.host.cap {
             self.grow_host(gpu, (off + bytes).max(2 * self.host.cap));
         }
@@ -629,6 +630,22 @@ impl Offload {
         let s = self.open.take().expect("offload: popped without pop");
         self.slots[s].holds = None;
         self.host.frames.pop();
+    }
+}
+
+
+/// A saved value the frame may have left out.
+pub trait OrScratch<T> {
+    /// The frame's copy when it has one, else the scratch the caller rebuilt it into.
+    fn or_scratch<'a>(&'a mut self, scratch: Option<&'a mut T>) -> &'a mut T;
+}
+
+impl<T> OrScratch<T> for Option<T> {
+    fn or_scratch<'a>(&'a mut self, scratch: Option<&'a mut T>) -> &'a mut T {
+        match self {
+            Some(s) => s,
+            None => scratch.expect("a value left out of the frame needs scratch"),
+        }
     }
 }
 

@@ -1,12 +1,14 @@
 use super::*;
+use crate::data::bytes::ReadLe;
 use rand::random_range;
+use crate::tensor::activation::Activation;
 
 fn swish(z: f32) -> f32 {
-    z * sigmoid(z)
+    z * z.sigmoid()
 }
 
 fn swish_grad(z: f32) -> f32 {
-    let s = sigmoid(z);
+    let s = z.sigmoid();
     s * (1.0 + z * (1.0 - s))
 }
 
@@ -100,8 +102,8 @@ fn save_load_keeps_weights_and_file_layout() {
     let mut buf = Vec::new();
     NnLayer::save(&layer, &mut buf).unwrap();
     let mut r = buf.as_slice();
-    assert_eq!(bytes::read_u32(&mut r).unwrap(), 3);
-    let saved = bytes::read_matrix(&mut r).unwrap();
+    assert_eq!(r.read_u32().unwrap(), 3);
+    let saved = r.read_matrix().unwrap();
     assert_eq!(
         (saved.rows(), saved.cols()),
         (6, 3),
@@ -109,6 +111,6 @@ fn save_load_keeps_weights_and_file_layout() {
     );
     assert_eq!(saved[(4, 2)], layer.weights[(2, 4)]);
     let loaded =
-        CausalConv1dLayer::from_loaded(6, 3, saved, bytes::read_f32_vec(&mut r).unwrap().into());
+        CausalConv1dLayer::from_loaded(6, 3, saved, r.read_f32_vec().unwrap().into());
     assert_eq!(loaded.weights.as_slice(), layer.weights.as_slice());
 }

@@ -3,7 +3,7 @@
 
 use std::{env, time::Instant};
 
-use neural_networks::parquet::ParquetColumnReader;
+use neural_networks::data::parquet::ParquetColumnReader;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();

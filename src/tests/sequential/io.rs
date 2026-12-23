@@ -1,6 +1,7 @@
 use super::super::SequentialBuilder;
 use super::*;
 use std::io::Cursor;
+use crate::data::bytes::WriteLe;
 
 /// Weights survive a round trip: a re-save of the reloaded model is the same bytes.
 #[test]
@@ -27,8 +28,8 @@ fn container_roundtrips() {
 #[test]
 fn hierarchical_kind_is_refused() {
     let mut bytes = Vec::new();
-    write_u32(&mut bytes, MAGIC).unwrap();
-    write_u8(&mut bytes, VERSION).unwrap();
-    write_u8(&mut bytes, KIND_HIERARCHICAL).unwrap();
+    bytes.write_u32(MAGIC).unwrap();
+    bytes.write_u8(VERSION).unwrap();
+    bytes.write_u8(KIND_HIERARCHICAL).unwrap();
     assert!(Sequential::read_from(&mut Cursor::new(bytes.as_slice())).is_err());
 }

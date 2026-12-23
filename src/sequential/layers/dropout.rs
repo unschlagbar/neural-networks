@@ -6,7 +6,7 @@ use rand::{RngExt, rng};
 
 use crate::{
     sequential::layer::{DynCache, NnLayer},
-    bytes::write_f32,
+    data::bytes::WriteLe,
 };
 
 pub struct DropoutCache {
@@ -128,7 +128,7 @@ impl NnLayer for DropoutLayer {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        write_f32(w, self.rate)?;
+        w.write_f32(self.rate)?;
         Ok(())
     }
 

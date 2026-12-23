@@ -4,10 +4,12 @@ use cudarc::driver::PushKernelArg;
 
 use super::{GTensor, Gpu};
 
-/// Whether bf16 storage is usable on this `Gpu`: the cast kernels compiled. Every
-/// allocation site goes through this.
-pub fn active(gpu: &Gpu) -> bool {
-    gpu.kernels.has_bf16
+impl Gpu {
+    /// Whether bf16 storage is usable on this `Gpu`: the cast kernels compiled. Every
+    /// allocation site goes through this.
+    pub fn bf16_storage(&self) -> bool {
+        self.kernels.has_bf16
+    }
 }
 
 /// The bf16 storage width: `u16`, because that is what bf16 occupies and Rust has no
@@ -28,7 +30,7 @@ impl GTensor<u16> {
         let n_i32 = n as i32;
         let mut b = gpu.stream.launch_builder(&f);
         b.arg(&src.buf).arg(&mut self.buf).arg(&n_i32);
-        unsafe { b.launch(super::ops::elem_cfg(gpu, n.div_ceil(4) as u32)) }
+        unsafe { b.launch(gpu.elem_cfg(n.div_ceil(4) as u32)) }
             .expect("cast to bf16");
     }
 
@@ -46,7 +48,7 @@ impl GTensor<u16> {
         let n_i32 = n as i32;
         let mut b = gpu.stream.launch_builder(&f);
         b.arg(&self.buf).arg(&mut dst.buf).arg(&n_i32);
-        unsafe { b.launch(super::ops::elem_cfg(gpu, n.div_ceil(4) as u32)) }
+        unsafe { b.launch(gpu.elem_cfg(n.div_ceil(4) as u32)) }
             .expect("cast from bf16");
     }
 }
@@ -61,7 +63,7 @@ pub enum Slab {
 impl Slab {
     /// An uninitialized slab of the given shape, bf16 where available.
     pub fn new(gpu: &Gpu, dims: &[usize]) -> Self {
-        if active(gpu) {
+        if gpu.bf16_storage() {
             Slab::Bf16(GTensor::uninit(gpu, dims))
         } else {
             Slab::F32(GTensor::uninit(gpu, dims))

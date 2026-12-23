@@ -1,4 +1,9 @@
+use super::args::{
+    ChunkPrepBwd, KronDStates, KronPack, KronProj, KronReadout, KronStates, PostBwd, ScanBwd,
+    ScanFwd,
+};
 use super::*;
+use crate::gpu::arena::TrainingCache;
 use crate::tensor::Tensor;
 
 fn test_cache(gpu: &Gpu) -> TrainingCache {
@@ -39,7 +44,12 @@ impl Core {
 
     /// `Σ w_hc · hc + Σ w_sf · S_T`, straight from the recurrence's definition.
     fn loss(&self) -> f64 {
-        let KronShape { batch, t, heads, dh } = self.s;
+        let KronShape {
+            batch,
+            t,
+            heads,
+            dh,
+        } = self.s;
         let d = heads * dh;
         let unit = |v: &[f64]| -> Vec<f64> {
             let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
@@ -111,7 +121,10 @@ fn rand_vec(n: usize, scale: f32, seed: u64) -> Vec<f64> {
 }
 
 fn upload(gpu: &Gpu, v: &[f64], dims: &[usize]) -> GTensor<f32> {
-    GTensor::from_host(gpu, &Tensor::new(dims, v.iter().map(|&x| x as f32).collect()))
+    GTensor::from_host(
+        gpu,
+        &Tensor::new(dims, v.iter().map(|&x| x as f32).collect()),
+    )
 }
 
 fn host(gpu: &Gpu, t: &GTensor<f32>) -> Vec<f64> {
@@ -170,40 +183,55 @@ fn check_core_grads(dh: usize) {
 
     let mut invn = GTensor::zeros(&gpu, &[rows, 3 * h]);
     let mut g = GTensor::zeros(&gpu, &[rows, d]);
-    prep_fwd(&gpu, &xh, &fpre, &a_log, Some(&mut invn), &mut g, s);
-    ops::fill_rows(&gpu, &mut g, &resets, d, 0, d, DOC_RESET_LOGDECAY);
+    let k = KronKernels::new(&gpu, s);
+    k.prep_fwd(&xh, &fpre, &a_log, Some(&mut invn), &mut g, 0);
+    gpu.elem()
+        .fill_rows(&mut g, &resets, d, 0, d, DOC_RESET_LOGDECAY);
     let mut pack = GTensor::zeros(&gpu, &[s.pack_len()]);
     let mut epk = GTensor::zeros(&gpu, &[s.epk_len()]);
     let mut tinv = GTensor::zeros(&gpu, &[s.tinv_len()]);
     let mut mats = GTensor::zeros(&gpu, &[s.mats_len()]);
-    chunk_prep(&gpu, &xh, &invn, &g, &bc, &mut pack, &mut epk, &mut mats, &mut tinv, s);
+    let proj = KronProj {
+        xh: &xh,
+        invn: &invn,
+        g: &g,
+        bc: &bc,
+    };
+    k.chunk_prep(proj, &mut pack, &mut epk, &mut mats, &mut tinv, true);
     let states = GTensor::zeros(&gpu, &[s.saved_states()]);
     let s_final = GTensor::zeros(&gpu, &[s.bh() * s.state()]);
     let mut ytil = GTensor::zeros(&gpu, &[rows, d]);
     let mut u = GTensor::zeros(&gpu, &[s.steps()]);
     let mut p = GTensor::zeros(&gpu, &[s.steps()]);
-    recur_fwd(
-        &gpu,
-        &pack,
-        &epk,
-        &mats,
-        &tinv,
-        &g,
-        &bc,
-        Some(&s0),
-        Some(&states),
-        Some(&s_final),
-        &mut u,
-        &mut p,
-        &mut ytil,
-        None,
-        s,
-    );
+    let fwd_states = KronStates {
+        entry: Some(&s0),
+        chunks: Some(&states),
+    };
+    k.scan_fwd(ScanFwd {
+        proj,
+        pack: KronPack {
+            pack: &pack,
+            epk: &epk,
+        },
+        mats: &mats,
+        tinv: &tinv,
+        states: fwd_states,
+        s_final: Some(&s_final),
+        u: &mut u,
+        p: &mut p,
+        ytil: &mut ytil,
+        out: None,
+    });
 
     let mut dytil = GTensor::zeros(&gpu, &[rows, d]);
     let mut dxh = GTensor::zeros(&gpu, &[rows, 4 * d]);
     let mut dgam = GTensor::zeros(&gpu, &[rows, d]);
-    out_bwd(&gpu, &ytil, &gamma, &xh, &w_hc, &mut dytil, &mut dxh, &mut dgam, s);
+    let readout = KronReadout {
+        ytil: &ytil,
+        gamma: &gamma,
+        xh: &xh,
+    };
+    k.out_bwd(readout, &w_hc, &mut dytil, &mut dxh, None, &mut dgam);
     let ds0 = GTensor::zeros(&gpu, &[s.bh() * s.state()]);
     let dstates = GTensor::zeros(&gpu, &[s.saved_states()]);
     let mut dr = GTensor::zeros(&gpu, &[s.steps()]);
@@ -212,33 +240,53 @@ fn check_core_grads(dh: usize) {
     let mut dbc = GTensor::zeros(&gpu, &[rows, 2 * h]);
     let mut da = GTensor::zeros(&gpu, &[rows, h]);
     let mut vd = GTensor::zeros(&gpu, &[s.tinv_len()]);
-    chunk_prep_bwd(&gpu, &xh, &invn, &g, &bc, &dytil, &mut mats, None, &mut pack, &mut epk, &mut vd, &mut dul, s);
-    let scanned = scan_bwd(&gpu, &pack, &epk, &tinv, &g, &bc, &dul, &dytil, Some(&w_sf), Some(&ds0), Some(&dstates), &mut dr, s);
-    post_bwd(
-        &gpu,
-        &pack,
-        &epk,
-        &mats,
-        &vd,
-        &g,
-        &bc,
-        Some(&s0),
-        Some(&states),
-        &u,
-        &p,
-        &dr,
-        &dytil,
-        Some(&w_sf),
-        Some(&dstates),
-        &invn,
-        &a_log,
-        &mut dxh,
-        &mut dg,
-        &mut dbc,
-        &mut da,
-        scanned,
-        s,
-    );
+    k.chunk_prep_bwd(ChunkPrepBwd {
+        proj,
+        dytil: &dytil,
+        mats: &mut mats,
+        rebuild: None,
+        pack: &mut pack,
+        epk: &mut epk,
+        vd: &mut vd,
+        dul: &mut dul,
+    });
+    let packed = KronPack {
+        pack: &pack,
+        epk: &epk,
+    };
+    let ds = KronDStates {
+        incoming: Some(&w_sf),
+        entry: Some(&ds0),
+        chunks: Some(&dstates),
+    };
+    let scanned = k.scan_bwd(ScanBwd {
+        proj,
+        pack: packed,
+        tinv: &tinv,
+        dul: &dul,
+        dytil: &dytil,
+        ds,
+        dr: &mut dr,
+    });
+    k.post_bwd(PostBwd {
+        proj,
+        pack: packed,
+        mats: &mats,
+        vd: &vd,
+        states: fwd_states,
+        u: &u,
+        p: &p,
+        dr: &dr,
+        dytil: &dytil,
+        ds,
+        a_log: &a_log,
+        dxh: &mut dxh,
+        dxo: None,
+        dg: &mut dg,
+        dbc: &mut dbc,
+        da: &mut da,
+        after: scanned,
+    });
 
     let got: [(&str, Vec<f64>); 6] = [
         ("xh", host(&gpu, &dxh)),
@@ -295,9 +343,13 @@ fn kron_cell_matches_infer() {
     for l in cell.linears() {
         l.set_fp32();
     }
-    let params: Vec<Tensor> = cell.param_slots().iter().map(|s| s.param.to_host(&gpu)).collect();
+    let params: Vec<Tensor> = cell
+        .param_slots()
+        .iter()
+        .map(|s| s.param.to_host(&gpu))
+        .collect();
     let mut it = params.into_iter();
-    let reference = crate::infer::KronLstm::read(d, heads, &mut |dims| {
+    let reference = crate::infer::layers::KronLstm::read(d, heads, &mut |dims| {
         let p = it.next().expect("a tensor per slot");
         assert_eq!(p.dims(), dims, "param order");
         Ok(p.data)
@@ -314,17 +366,28 @@ fn kron_cell_matches_infer() {
     let mut want = vec![0.0; b * t * d];
     for ti in 0..t {
         let xs: Vec<f32> = (0..b)
-            .flat_map(|bi| x.data[(bi * t + ti) * d..(bi * t + ti + 1) * d].iter().copied())
+            .flat_map(|bi| {
+                x.data[(bi * t + ti) * d..(bi * t + ti + 1) * d]
+                    .iter()
+                    .copied()
+            })
             .collect();
         let mut ys = vec![0.0; b * d];
         reference.step(&xs, b, &mut st, &mut ys);
         for bi in 0..b {
-            want[(bi * t + ti) * d..(bi * t + ti + 1) * d].copy_from_slice(&ys[bi * d..(bi + 1) * d]);
+            want[(bi * t + ti) * d..(bi * t + ti + 1) * d]
+                .copy_from_slice(&ys[bi * d..(bi + 1) * d]);
         }
     }
     let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let worst = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-    assert!(worst < 1e-3 * scale, "worst {worst:.3e} on scale {scale:.3e}");
+    let worst = got
+        .iter()
+        .zip(&want)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        worst < 1e-3 * scale,
+        "worst {worst:.3e} on scale {scale:.3e}"
+    );
 }
 
 /// A sequence run in two calls that carry the state gives the output and gradients
@@ -339,7 +402,8 @@ fn kron_carry_matches_one_call() {
     let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
     let x = Tensor::random_seeded(&[1, t, d], 1.0, 21);
     let dy = Tensor::random_seeded(&[1, t, d], 1.0, 22);
-    let rows = |v: &[f32], a: usize, z: usize| Tensor::new(&[1, z - a, d], v[a * d..z * d].to_vec());
+    let rows =
+        |v: &[f32], a: usize, z: usize| Tensor::new(&[1, z - a, d], v[a * d..z * d].to_vec());
 
     let whole = |cell: &mut KronLstm| {
         cell.zero_grad(&gpu);
@@ -348,7 +412,11 @@ fn kron_carry_matches_one_call() {
         cell.forward(&gpu, &xg, &mut y, &tc);
         let mut dx = GTensor::zeros(&gpu, &[1, t, d]);
         cell.backward(&gpu, &xg, &GTensor::from_host(&gpu, &dy), &mut dx, &tc);
-        let grads: Vec<f32> = cell.param_slots().iter().flat_map(|s| s.grad.to_host(&gpu).data).collect();
+        let grads: Vec<f32> = cell
+            .param_slots()
+            .iter()
+            .flat_map(|s| s.grad.to_host(&gpu).data)
+            .collect();
         (y.to_host(&gpu).data, dx.to_host(&gpu).data, grads)
     };
     let (y1, dx1, g1) = whole(&mut cell);
@@ -357,7 +425,10 @@ fn kron_carry_matches_one_call() {
     cell.set_carry(true);
     KronLstm::reset_state(&mut cell);
     let parts = [(0, cut), (cut, t)];
-    let xs: Vec<GTensor<f32>> = parts.iter().map(|&(a, z)| GTensor::from_host(&gpu, &rows(&x.data, a, z))).collect();
+    let xs: Vec<GTensor<f32>> = parts
+        .iter()
+        .map(|&(a, z)| GTensor::from_host(&gpu, &rows(&x.data, a, z)))
+        .collect();
     let mut y2 = Vec::new();
     for (xg, &(a, z)) in xs.iter().zip(&parts) {
         let mut y = GTensor::zeros(&gpu, &[1, z - a, d]);
@@ -368,15 +439,31 @@ fn kron_carry_matches_one_call() {
     let mut dx2 = vec![0.0; t * d];
     for (xg, &(a, z)) in xs.iter().zip(&parts).rev() {
         let mut dx = GTensor::zeros(&gpu, &[1, z - a, d]);
-        cell.backward(&gpu, xg, &GTensor::from_host(&gpu, &rows(&dy.data, a, z)), &mut dx, &tc);
+        cell.backward(
+            &gpu,
+            xg,
+            &GTensor::from_host(&gpu, &rows(&dy.data, a, z)),
+            &mut dx,
+            &tc,
+        );
         dx2[a * d..z * d].copy_from_slice(&dx.to_host(&gpu).data);
     }
-    let g2: Vec<f32> = cell.param_slots().iter().flat_map(|s| s.grad.to_host(&gpu).data).collect();
+    let g2: Vec<f32> = cell
+        .param_slots()
+        .iter()
+        .flat_map(|s| s.grad.to_host(&gpu).data)
+        .collect();
 
     for (name, a, b) in [("y", &y1, &y2), ("dx", &dx1, &dx2), ("grads", &g1, &g2)] {
         let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let worst = a.iter().zip(b.iter()).fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
-        assert!(worst < 1e-2 * scale, "{name}: worst {worst:.3e} on scale {scale:.3e}");
+        let worst = a
+            .iter()
+            .zip(b.iter())
+            .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(
+            worst < 1e-2 * scale,
+            "{name}: worst {worst:.3e} on scale {scale:.3e}"
+        );
     }
 }
 
@@ -392,7 +479,8 @@ fn kron_recompute_matches_saved() {
     let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
     let x = Tensor::random_seeded(&[1, t, d], 1.0, 31);
     let dy = Tensor::random_seeded(&[1, t, d], 1.0, 32);
-    let rows = |v: &[f32], a: usize, z: usize| Tensor::new(&[1, z - a, d], v[a * d..z * d].to_vec());
+    let rows =
+        |v: &[f32], a: usize, z: usize| Tensor::new(&[1, z - a, d], v[a * d..z * d].to_vec());
     let parts = [(0, cut), (cut, t)];
 
     let mut run = |recompute: bool| {
@@ -400,8 +488,10 @@ fn kron_recompute_matches_saved() {
         cell.zero_grad(&gpu);
         cell.set_carry(true);
         KronLstm::reset_state(&mut cell);
-        let xs: Vec<GTensor<f32>> =
-            parts.iter().map(|&(a, z)| GTensor::from_host(&gpu, &rows(&x.data, a, z))).collect();
+        let xs: Vec<GTensor<f32>> = parts
+            .iter()
+            .map(|&(a, z)| GTensor::from_host(&gpu, &rows(&x.data, a, z)))
+            .collect();
         let mut y = Vec::new();
         for (xg, &(a, z)) in xs.iter().zip(&parts) {
             let mut yg = GTensor::zeros(&gpu, &[1, z - a, d]);
@@ -412,10 +502,20 @@ fn kron_recompute_matches_saved() {
         let mut dx = vec![0.0; t * d];
         for (xg, &(a, z)) in xs.iter().zip(&parts).rev() {
             let mut dxg = GTensor::zeros(&gpu, &[1, z - a, d]);
-            cell.backward(&gpu, xg, &GTensor::from_host(&gpu, &rows(&dy.data, a, z)), &mut dxg, &tc);
+            cell.backward(
+                &gpu,
+                xg,
+                &GTensor::from_host(&gpu, &rows(&dy.data, a, z)),
+                &mut dxg,
+                &tc,
+            );
             dx[a * d..z * d].copy_from_slice(&dxg.to_host(&gpu).data);
         }
-        let grads: Vec<f32> = cell.param_slots().iter().flat_map(|s| s.grad.to_host(&gpu).data).collect();
+        let grads: Vec<f32> = cell
+            .param_slots()
+            .iter()
+            .flat_map(|s| s.grad.to_host(&gpu).data)
+            .collect();
         (y, dx, grads)
     };
     let saved = run(false);
@@ -433,14 +533,23 @@ fn kron_kernel_timing() {
     let Some(gpu) = super::super::test_gpu() else {
         return;
     };
-    let (t, d, heads) = (1024, 640, 8);
+    // KRON_TIMING_SHAPE=t,d,heads[,recompute] times another shape, e.g. the full
+    // backbone's 2048,1280,16,1.
+    let shape: Vec<usize> = std::env::var("KRON_TIMING_SHAPE")
+        .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![1024, 640, 8]);
+    let (t, d, heads) = (shape[0], shape[1], shape[2]);
     let tc = TrainingCache::new(&gpu, t * 4 * d, t * 2 * heads, t * 4 * d);
     let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
+    cell.set_recompute(shape.get(3) == Some(&1));
     let xg = GTensor::from_host(&gpu, &Tensor::random_seeded(&[1, t, d], 1.0, 21));
     let dy = GTensor::from_host(&gpu, &Tensor::random_seeded(&[1, t, d], 1.0, 22));
     let mut y = GTensor::zeros(&gpu, &[1, t, d]);
     let mut dx = GTensor::zeros(&gpu, &[1, t, d]);
-    for _ in 0..500 {
+    for _ in 0..std::env::var("KRON_TIMING_ITERS")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(500)
+    {
         cell.forward(&gpu, &xg, &mut y, &tc);
         cell.backward(&gpu, &xg, &dy, &mut dx, &tc);
     }
@@ -464,7 +573,13 @@ fn kron_kernel_resources() {
         "kron_chunk_out",
         "kron_bwd_post",
     ] {
-        let Some(f) = gpu.kernels.try_get(name) else { continue };
-        println!("{name}: {} regs, {} B local", f.num_regs().unwrap(), f.local_size_bytes().unwrap());
+        let Some(f) = gpu.kernels.try_get(name) else {
+            continue;
+        };
+        println!(
+            "{name}: {} regs, {} B local",
+            f.num_regs().unwrap(),
+            f.local_size_bytes().unwrap()
+        );
     }
 }

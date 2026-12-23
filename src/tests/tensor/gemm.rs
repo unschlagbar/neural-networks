@@ -29,7 +29,7 @@ fn nn_matches_naive() {
     let (m, k, n) = (3, 4, 5);
     let a = Tensor::random(&[m, k], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
-    let got = matmul(&a, &b);
+    let got = a.matmul(&b);
     assert_close(&got.data, &naive(m, k, n, &a.data, &b.data, false, false));
 }
 
@@ -39,7 +39,7 @@ fn nt_matches_naive() {
     let (m, k, n) = (3, 4, 5);
     let a = Tensor::random(&[m, k], 1.0);
     let b = Tensor::random(&[n, k], 1.0);
-    let got = matmul_nt(&a, &b);
+    let got = a.matmul_nt(&b);
     assert_close(&got.data, &naive(m, k, n, &a.data, &b.data, false, true));
 }
 
@@ -49,7 +49,7 @@ fn tn_matches_naive() {
     let (m, k, n) = (3, 4, 5);
     let a = Tensor::random(&[k, m], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
-    let got = matmul_tn(&a, &b);
+    let got = a.matmul_tn(&b);
     assert_close(&got.data, &naive(m, k, n, &a.data, &b.data, true, false));
 }
 
@@ -60,7 +60,7 @@ fn nn_blocked_and_remainder() {
     let a = Tensor::random(&[m, k], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
     assert_close(
-        &matmul(&a, &b).data,
+        &a.matmul(&b).data,
         &naive(m, k, n, &a.data, &b.data, false, false),
     );
 }
@@ -71,7 +71,7 @@ fn nn_full_register_tiles() {
     let a = Tensor::random(&[m, k], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
     assert_close(
-        &matmul(&a, &b).data,
+        &a.matmul(&b).data,
         &naive(m, k, n, &a.data, &b.data, false, false),
     );
 }
@@ -82,7 +82,7 @@ fn tn_blocked_and_remainder() {
     let a = Tensor::random(&[k, m], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
     assert_close(
-        &matmul_tn(&a, &b).data,
+        &a.matmul_tn(&b).data,
         &naive(m, k, n, &a.data, &b.data, true, false),
     );
 }
@@ -101,18 +101,18 @@ fn parallel_paths_match_naive() {
             }
         };
         let mut c = vec![1.0; m * n];
-        gemm_nn(m, k, n, &a.data, &b.data, &mut c, 0.0);
+        Gemm::new(m, k, n).nn(&a.data, &b.data, &mut c, 0.0);
         close(&c);
         let bt = Tensor::random(&[n, k], 1.0);
         let mut c = vec![0.0; m * n];
-        gemm_nt(m, k, n, &a.data, &bt.data, &mut c, 0.0);
+        Gemm::new(m, k, n).nt(&a.data, &bt.data, &mut c, 0.0);
         let want_nt = naive(m, k, n, &a.data, &bt.data, false, true);
         for (x, y) in c.iter().zip(&want_nt) {
             assert!((x - y).abs() < 1e-3 * y.abs().max(1.0), "nt {x} vs {y}");
         }
         let at = Tensor::random(&[k, m], 1.0);
         let mut c = vec![0.0; m * n];
-        gemm_tn(m, k, n, &at.data, &b.data, &mut c, 0.0);
+        Gemm::new(m, k, n).tn(&at.data, &b.data, &mut c, 0.0);
         let want_tn = naive(m, k, n, &at.data, &b.data, true, false);
         for (x, y) in c.iter().zip(&want_tn) {
             assert!((x - y).abs() < 1e-3 * y.abs().max(1.0), "tn {x} vs {y}");
@@ -126,9 +126,9 @@ fn beta_accumulates() {
     let a = Tensor::random(&[m, k], 1.0);
     let b = Tensor::random(&[k, n], 1.0);
     let mut c = Tensor::zeros(&[m, n]);
-    gemm_nn(m, k, n, &a.data, &b.data, &mut c.data, 0.0);
-    gemm_nn(m, k, n, &a.data, &b.data, &mut c.data, 1.0); // add a second time
-    let single = matmul(&a, &b);
+    Gemm::new(m, k, n).nn(&a.data, &b.data, &mut c.data, 0.0);
+    Gemm::new(m, k, n).nn(&a.data, &b.data, &mut c.data, 1.0); // add a second time
+    let single = a.matmul(&b);
     let doubled: Vec<f32> = single.data.iter().map(|x| 2.0 * x).collect();
     assert_close(&c.data, &doubled);
 }

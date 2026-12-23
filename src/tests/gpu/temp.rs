@@ -1,5 +1,5 @@
 use super::*;
-use crate::gpu::hierarchical::up_of;
+use crate::config::up_of;
 
 /// The hierarchical model's real geometry, so the sizing test bites.
 const HC: usize = 256;
@@ -10,9 +10,9 @@ const ENC_ROWS: usize = 2048;
 const BB_ROWS: usize = 512;
 
 fn slot_elems() -> usize {
-    widest(ENC_ROWS, HC, HEADS, HC / HEADS, 0)
-        .max(widest(BB_ROWS, WH, HEADS, WH / HEADS, 0))
-        .max(widest(ENC_ROWS, HC, HEADS, HC / HEADS, VOCAB))
+    TempCache::widest(ENC_ROWS, HC, HEADS, HC / HEADS, 0)
+        .max(TempCache::widest(BB_ROWS, WH, HEADS, WH / HEADS, 0))
+        .max(TempCache::widest(ENC_ROWS, HC, HEADS, HC / HEADS, VOCAB))
 }
 
 /// Two live temporaries must be distinct memory, and dropping one must make its
@@ -74,8 +74,8 @@ fn config_sizing_covers_the_widest_temp() {
     let c = TempCache::new(
         &gpu,
         slot_elems(),
-        widest_small(ENC_ROWS, HEADS),
-        widest_chunk(BB_ROWS, BB_ROWS, HEADS, WH / HEADS, WH / HEADS, 256),
+        TempCache::widest_small(ENC_ROWS, HEADS),
+        TempCache::widest_chunk(BB_ROWS, BB_ROWS, HEADS, WH / HEADS, WH / HEADS, 256),
     );
 
     // The backbone's qkvo delta: [rows, heads*(2*dqk + 2*dhv)] = [rows, 4*WH].

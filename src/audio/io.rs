@@ -129,7 +129,7 @@ impl Clip {
             return self;
         }
         let source = if sample_rate < self.sample_rate {
-            lowpass(&self.samples, 0.5 * sample_rate as f32 / self.sample_rate as f32)
+            self.lowpass(0.5 * sample_rate as f32 / self.sample_rate as f32)
         } else {
             self.samples
         };
@@ -137,42 +137,44 @@ impl Clip {
         Self::new(samples, sample_rate)
     }
 
+    /// The samples through a windowed-sinc (Blackman) low-pass at `cutoff` cycles
+    /// per sample, 0.9 of it taken as the passband edge so the transition band
+    /// ends at `cutoff`.
+    fn lowpass(&self, cutoff: f32) -> Vec<f32> {
+        let input = &self.samples;
+        let fc = 0.9 * cutoff;
+        let half = (8.0 / cutoff).ceil() as isize;
+        let len = (2 * half + 1) as f32;
+        let mut taps: Vec<f32> = (-half..=half)
+            .map(|i| {
+                let x = i as f32;
+                let sinc = if i == 0 {
+                    2.0 * fc
+                } else {
+                    (2.0 * std::f32::consts::PI * fc * x).sin() / (std::f32::consts::PI * x)
+                };
+                let n = (i + half) as f32 / (len - 1.0);
+                let w = 0.42 - 0.5 * (2.0 * std::f32::consts::PI * n).cos()
+                    + 0.08 * (4.0 * std::f32::consts::PI * n).cos();
+                sinc * w
+            })
+            .collect();
+        let gain: f32 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= gain);
+        (0..input.len() as isize)
+            .map(|n| {
+                let from = (n - half).max(0);
+                let to = (n + half).min(input.len() as isize - 1);
+                (from..=to)
+                    .map(|k| input[k as usize] * taps[(k - n + half) as usize])
+                    .sum()
+            })
+            .collect()
+    }
+
     pub fn seconds(&self) -> f32 {
         self.samples.len() as f32 / self.sample_rate as f32
     }
-}
-
-/// Windowed-sinc (Blackman) low-pass at `cutoff` cycles per sample, 0.9 of it
-/// taken as the passband edge so the transition band ends at `cutoff`.
-fn lowpass(input: &[f32], cutoff: f32) -> Vec<f32> {
-    let fc = 0.9 * cutoff;
-    let half = (8.0 / cutoff).ceil() as isize;
-    let len = (2 * half + 1) as f32;
-    let mut taps: Vec<f32> = (-half..=half)
-        .map(|i| {
-            let x = i as f32;
-            let sinc = if i == 0 {
-                2.0 * fc
-            } else {
-                (2.0 * std::f32::consts::PI * fc * x).sin() / (std::f32::consts::PI * x)
-            };
-            let n = (i + half) as f32 / (len - 1.0);
-            let w = 0.42 - 0.5 * (2.0 * std::f32::consts::PI * n).cos()
-                + 0.08 * (4.0 * std::f32::consts::PI * n).cos();
-            sinc * w
-        })
-        .collect();
-    let gain: f32 = taps.iter().sum();
-    taps.iter_mut().for_each(|t| *t /= gain);
-    (0..input.len() as isize)
-        .map(|n| {
-            let from = (n - half).max(0);
-            let to = (n + half).min(input.len() as isize - 1);
-            (from..=to)
-                .map(|k| input[k as usize] * taps[(k - n + half) as usize])
-                .sum()
-        })
-        .collect()
 }
 
 /// Interleaved channel count of a device or file stream.

@@ -49,7 +49,7 @@ impl Capture {
     pub fn before_window(&mut self, gpu: &Gpu) {
         if !self.running && self.seen == self.skip {
             gpu.stream.synchronize().expect("sync before capture");
-            unsafe { profiler_start() };
+            Self::profiler(true);
             self.running = true;
             println!("nsys capture started (window {}).", self.seen);
         }
@@ -62,25 +62,23 @@ impl Capture {
     pub fn after_window(&mut self, gpu: &Gpu) {
         if self.running && self.seen >= self.skip + self.windows {
             gpu.stream.synchronize().expect("sync before capture end");
-            unsafe { profiler_stop() };
+            Self::profiler(false);
             println!("nsys capture stopped after {} window(s).", self.windows);
             std::process::exit(0);
         }
     }
-}
 
-unsafe fn profiler_start() {
-    let r = unsafe { cudarc::driver::sys::cuProfilerStart() };
-    check(r, "cuProfilerStart");
-}
-
-unsafe fn profiler_stop() {
-    let r = unsafe { cudarc::driver::sys::cuProfilerStop() };
-    check(r, "cuProfilerStop");
-}
-
-fn check(r: cudarc::driver::sys::CUresult, what: &str) {
-    if r != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-        eprintln!("{what} failed: {r:?}");
+    /// Opens (`on`) or closes the profiler's capture range.
+    fn profiler(on: bool) {
+        use cudarc::driver::sys;
+        // SAFETY: plain driver calls on the current context, with no arguments.
+        let (r, what) = if on {
+            (unsafe { sys::cuProfilerStart() }, "cuProfilerStart")
+        } else {
+            (unsafe { sys::cuProfilerStop() }, "cuProfilerStop")
+        };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            eprintln!("{what} failed: {r:?}");
+        }
     }
 }

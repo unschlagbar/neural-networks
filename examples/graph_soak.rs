@@ -9,13 +9,12 @@ fn main() {}
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::tiny::{self, Arch};
     use neural_networks::config::{CARRY_WINDOW_STATE, CHUNK_BYTES, MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ};
     use neural_networks::cpu::optim::AdamCfg;
     use neural_networks::gpu::Gpu;
     use neural_networks::gpu::hierarchical::Hierarchical;
-    use neural_networks::gpu::tiny::tiny_model;
     use neural_networks::tokenizer_utf8::Utf8Tokenizer;
 
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -31,7 +30,7 @@ fn main() {
     };
     let gpu = Gpu::new().expect("gpu");
     let tok = Utf8Tokenizer::new();
-    let (cfg, layout) = tiny_model(&arch, tok.vocab_size(), tok.w_token() as usize);
+    let (cfg, layout) = arch.model(tok.vocab_size(), tok.w_token() as usize);
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
     // Shared initial weights: written by the first run that names the file, loaded by
     // the others.

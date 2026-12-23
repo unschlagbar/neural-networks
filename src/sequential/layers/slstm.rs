@@ -4,16 +4,16 @@ use iron_oxide::collections::Matrix;
 use rand::random_range;
 
 use crate::{
-    sequential::layers::{
-        GRAD_BLOCK,
-        activations::{log_sigmoid, stable_sigmoid},
-        add_vec_in_place, dot, matvec_acc, outer_acc_block,
-    },
+    data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
+    sequential::layers::{
+        GRAD_BLOCK, MatrixOps, SliceOps,
+    },
     sequential::optim::{GradMatrix, GradVec},
-    bytes,
+    tensor::FloatSlice,
 };
 use std::{any::Any, io};
+use crate::tensor::activation::Activation;
 
 /// All per-timestep activations + scratch needed for backward.
 /// Pre-allocated at the start of training; zero dynamic allocation in the hot path.
@@ -236,15 +236,15 @@ impl SLSTMLayer {
         cache.it_pre.copy_from_slice(&self.bi);
         cache.ft_pre.copy_from_slice(&self.bf);
         cache.ot_pre.copy_from_slice(&self.bo);
-        matvec_acc(&self.wz, &cache.xh, &mut cache.zt_pre);
-        matvec_acc(&self.wi, &cache.xh, &mut cache.it_pre);
-        matvec_acc(&self.wf, &cache.xh, &mut cache.ft_pre);
-        matvec_acc(&self.wo, &cache.xh, &mut cache.ot_pre);
+        self.wz.matvec_acc(&cache.xh, &mut cache.zt_pre);
+        self.wi.matvec_acc(&cache.xh, &mut cache.it_pre);
+        self.wf.matvec_acc(&cache.xh, &mut cache.ft_pre);
+        self.wo.matvec_acc(&cache.xh, &mut cache.ot_pre);
 
         for j in 0..h {
             let zt = cache.zt_pre[j].tanh();
-            let ot = stable_sigmoid(cache.ot_pre[j]);
-            let log_f = log_sigmoid(cache.ft_pre[j]);
+            let ot = cache.ot_pre[j].sigmoid();
+            let log_f = cache.ft_pre[j].log_sigmoid_1p();
 
             let fm = log_f + cache.m_prev[j];
             let np = cache.n_prev[j];
@@ -314,7 +314,7 @@ impl SLSTMLayer {
             // i' = exp(ĩ − m)   →   dĩ = di' · i'     (m treated as constant — see header)
             di[j] = di_prime * cache.i_prime[j];
 
-            let sigm_f = stable_sigmoid(cache.ft_pre[j]);
+            let sigm_f = cache.ft_pre[j].sigmoid();
             df[j] = df_prime * cache.f_prime[j] * (1.0 - sigm_f);
 
             // BPTT channels for t-1
@@ -325,10 +325,10 @@ impl SLSTMLayer {
         // ── 4. Bias gradients (per step — h-sized, cheap)
         {
             let g = &mut self.grads;
-            add_vec_in_place(g.bz.vec(), dz);
-            add_vec_in_place(g.bi.vec(), di);
-            add_vec_in_place(g.bf.vec(), df);
-            add_vec_in_place(g.bo.vec(), dob);
+            g.bz.vec().add_in_place(dz);
+            g.bi.vec().add_in_place(di);
+            g.bf.vec().add_in_place(df);
+            g.bo.vec().add_in_place(dob);
         }
 
         {
@@ -343,10 +343,11 @@ impl SLSTMLayer {
 
             for i in 0..r {
                 let off = i * h;
-                cache.dconcat[i] = dot(&wz[off..off + h], dz)
-                    .algebraic_add(dot(&wi[off..off + h], di))
-                    .algebraic_add(dot(&wf[off..off + h], df))
-                    .algebraic_add(dot(&wo[off..off + h], dob));
+                cache.dconcat[i] = wz[off..off + h]
+                    .dot(dz)
+                    .algebraic_add(wi[off..off + h].dot(di))
+                    .algebraic_add(wf[off..off + h].dot(df))
+                    .algebraic_add(wo[off..off + h].dot(dob));
             }
         }
         self.dh_bptt
@@ -370,10 +371,18 @@ impl SLSTMLayer {
         let r = self.input_size + h;
         let xh = &self.pend_xh;
         let g = &mut self.grads;
-        outer_acc_block(g.wz.matrix().as_slice_mut(), xh, &self.pend_dz, n, r, h);
-        outer_acc_block(g.wi.matrix().as_slice_mut(), xh, &self.pend_di, n, r, h);
-        outer_acc_block(g.wf.matrix().as_slice_mut(), xh, &self.pend_df, n, r, h);
-        outer_acc_block(g.wo.matrix().as_slice_mut(), xh, &self.pend_do, n, r, h);
+        g.wz.matrix()
+            .as_slice_mut()
+            .outer_acc_block(xh, &self.pend_dz, n, r, h);
+        g.wi.matrix()
+            .as_slice_mut()
+            .outer_acc_block(xh, &self.pend_di, n, r, h);
+        g.wf.matrix()
+            .as_slice_mut()
+            .outer_acc_block(xh, &self.pend_df, n, r, h);
+        g.wo.matrix()
+            .as_slice_mut()
+            .outer_acc_block(xh, &self.pend_do, n, r, h);
     }
 
     pub fn alloc_cache(&self) -> SLSTMCache {
@@ -442,18 +451,18 @@ impl NnLayer for SLSTMLayer {
     }
 
     fn save(&self, w: &mut dyn io::Write) -> io::Result<()> {
-        bytes::write_matrix(w, &self.wz)?;
-        bytes::write_matrix(w, &self.wi)?;
-        bytes::write_matrix(w, &self.wf)?;
-        bytes::write_matrix(w, &self.wo)?;
+        w.write_matrix(&self.wz)?;
+        w.write_matrix(&self.wi)?;
+        w.write_matrix(&self.wf)?;
+        w.write_matrix(&self.wo)?;
 
-        bytes::write_f32_slice(w, &self.bz)?;
-        bytes::write_f32_slice(w, &self.bi)?;
-        bytes::write_f32_slice(w, &self.bf)?;
-        bytes::write_f32_slice(w, &self.bo)?;
+        w.write_f32_slice(&self.bz)?;
+        w.write_f32_slice(&self.bi)?;
+        w.write_f32_slice(&self.bf)?;
+        w.write_f32_slice(&self.bo)?;
 
-        bytes::write_f32_slice(w, &self.h_init)?;
-        bytes::write_f32_slice(w, &self.c_init)
+        w.write_f32_slice(&self.h_init)?;
+        w.write_f32_slice(&self.c_init)
     }
 
     fn make_cache(&self) -> Box<dyn DynCache> {

@@ -3,6 +3,7 @@
 use crate::cpu::optim::AdamCfg;
 use crate::cpu::{Linear, MLstm, RmsNorm, SLstm};
 use crate::tensor::Tensor;
+use crate::tensor::activation::Activation;
 
 /// A recurrent cell operating on `[B, T, H]` sequences (H in == H out).
 pub trait Cell {
@@ -66,25 +67,6 @@ impl Cell for MLstm {
     fn wants_post_cell_norm(&self) -> bool {
         false
     }
-}
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-#[inline]
-fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
-}
-#[inline]
-fn silu_prime(x: f32) -> f32 {
-    let s = sigmoid(x);
-    s * (1.0 + x * (1.0 - s))
 }
 
 pub struct Block<C: Cell> {
@@ -156,7 +138,7 @@ impl<C: Cell> Block<C> {
         self.gate_act = Tensor::zeros(&[n, u]);
         let mut mixed = Tensor::zeros(&[n, u]);
         for i in 0..n * u {
-            let ga = silu(self.gate_pre.data[i]);
+            let ga = self.gate_pre.data[i].silu();
             self.gate_act.data[i] = ga;
             mixed.data[i] = ga * self.value.data[i];
         }
@@ -185,7 +167,7 @@ impl<C: Cell> Block<C> {
         for i in 0..n * u {
             let dm = d_mixed.data[i];
             d_value.data[i] = dm * self.gate_act.data[i];
-            d_gate.data[i] = dm * self.value.data[i] * silu_prime(self.gate_pre.data[i]);
+            d_gate.data[i] = dm * self.value.data[i] * self.gate_pre.data[i].silu_prime();
         }
         let d_zn_g = self.lin_gate.backward(&d_gate);
         let d_zn_v = self.lin_value.backward(&d_value);

@@ -1,7 +1,7 @@
 //! Device-resident RMSNorm, the GPU counterpart of
 //! [`cpu::rms_norm::RmsNorm`](crate::cpu::rms_norm::RmsNorm).
 
-use super::arena::{self, ParamKind, ParamSlot, TrainingCache};
+use super::arena::{ParamKind, ParamSlot, TrainingCache};
 use super::ops::{self, GpuRmsForward};
 use super::{Frame, GTensor, Gpu};
 use crate::cpu::optim::AdamCfg;
@@ -44,8 +44,8 @@ impl RmsNorm {
         Self {
             gamma: GTensor::from_host(gpu, gamma),
             dgamma: GTensor::zeros(gpu, &[size]),
-            m: arena::unbacked(gpu),
-            v: arena::unbacked(gpu),
+            m: GTensor::unbacked(gpu),
+            v: GTensor::unbacked(gpu),
             size,
             group,
             frozen: false,
@@ -75,7 +75,7 @@ impl RmsNorm {
         saved: &mut GpuRmsForward,
     ) {
         assert_eq!(x.as_2d().1, self.size, "RmsNorm::forward — width mismatch");
-        ops::rms_norm_forward_into(gpu, x, &self.gamma, self.group, EPS, out, saved);
+        gpu.rms().forward_into(x, &self.gamma, self.group, EPS, out, saved);
     }
 
     /// [`forward_saved`](Self::forward_saved) writing a slab, for a caller whose only
@@ -90,7 +90,7 @@ impl RmsNorm {
         saved: &mut GpuRmsForward,
     ) {
         assert_eq!(x.as_2d().1, self.size, "RmsNorm::forward — width mismatch");
-        ops::rms_norm_forward_into_slab(gpu, x, add, &self.gamma, self.group, EPS, out, saved);
+        gpu.rms().forward_into_slab(x, add, &self.gamma, self.group, EPS, out, saved);
     }
 
     /// [`forward_saved`](Self::forward_saved) into this norm's own slot, for a norm
@@ -230,8 +230,7 @@ impl RmsNorm {
         let (_, f) = dy.as_2d();
         assert_eq!(f, self.size, "RmsNorm::backward — width mismatch");
         assert_eq!(y.as_2d(), dy.as_2d(), "RmsNorm::backward — y shape");
-        ops::rms_norm_backward_into(
-            gpu,
+        gpu.rms().backward_into(
             dy,
             saved,
             y,
@@ -292,7 +291,7 @@ impl RmsNorm {
 
     /// AdamW step (norm scale is never decayed). Clears the grad.
     pub fn step(&mut self, gpu: &Gpu, cfg: &AdamCfg) {
-        arena::step_slots(gpu, &mut self.param_slots(), cfg);
+        ParamSlot::step_all(gpu, &mut self.param_slots(), cfg);
     }
 }
 

@@ -10,7 +10,7 @@ fn main() {
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use neural_networks::batches::ChunkedWordDataSet;
+    use neural_networks::data::batches::ChunkedWordDataSet;
     use neural_networks::config::{
         BACKBONE_WEIGHT_DECAY, BATCH_SIZE, CARRY_WINDOW_STATE, GRAD_CLIP_NORM, LR,
         MAX_WINDOW_TOKENS, MIN_WORDS_PER_SEQ, WORDS_PER_SEQ,
@@ -50,7 +50,7 @@ fn main() {
     println!("win   ms  frees | sweep e/c/r/dirty/drop | enc c/dirty/drop | dec c/dirty/drop");
     for (i, b) in chunk_data.iter().filter(|b| b.words.len() >= 2).take(windows).enumerate() {
         let tokens: Vec<usize> = b.tokens.iter().map(|&t| t as usize).collect();
-        let f0 = graph::frees();
+        let f0 = graph::Graphs::frees();
         let t0 = Instant::now();
         model.set_continues(b.continues && ran_prev);
         model.set_doc_starts(&b.doc_starts);
@@ -77,7 +77,7 @@ fn main() {
         let (e, dd, s) = (d(0), d(1), d(2));
         println!(
             "{i:>3} {ms:>6.0} {:>5} | {}/{}/{}/{}/{} | {}/{}/{} | {}/{}/{}",
-            graph::frees() - f0,
+            graph::Graphs::frees() - f0,
             s[0], s[1], s[2], s[3], s[4],
             e[1], e[3], e[4],
             dd[1], dd[3], dd[4],
