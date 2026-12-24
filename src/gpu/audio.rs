@@ -671,6 +671,13 @@ impl AudioEncoder {
         for f in fields.iter_mut().take(stored) {
             *f = r.read_u32()? as usize;
         }
+        if fields[10] % CtcAlphabet::SIZE != 0 {
+            return Err(bad(format!(
+                "character head of {} logits per frame does not fit the {}-symbol alphabet",
+                fields[10],
+                CtcAlphabet::SIZE
+            )));
+        }
         if magic != MAGIC {
             fields[11] = (0..fields[7]).filter(|i| i % 4 == 3).map(|i| 1 << i).sum();
             fields[12] = 0;

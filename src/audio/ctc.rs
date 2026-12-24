@@ -2,23 +2,25 @@
 //! for the audio encoder's character head: the loss and its gradient, greedy
 //! decoding and the character error rate. Host-side; per utterance.
 
-/// Lower-case letters, apostrophe and space, after the blank at id 0 — the
-/// whole of what LibriSpeech transcripts contain.
+/// Lower-case letters, apostrophe and space after the blank at id 0, then the
+/// German umlauts. `ß` is spelled `ss` in a spoken form, which is how it sounds.
 pub struct CtcAlphabet;
 
 impl CtcAlphabet {
     pub const BLANK: u32 = 0;
     pub const SPACE: u32 = 1;
-    pub const SIZE: usize = 29;
+    pub const SIZE: usize = 32;
+    const UMLAUTS: [char; 3] = ['ä', 'ö', 'ü'];
 
     /// Ids of `text`, lower-cased; `None` if it holds anything else.
     pub fn encode(text: &str) -> Option<Vec<u32>> {
         text.chars()
-            .map(|c| match c.to_ascii_lowercase() {
+            .flat_map(char::to_lowercase)
+            .map(|c| match c {
                 ' ' => Some(1),
                 '\'' => Some(2),
                 c @ 'a'..='z' => Some(3 + (c as u32 - 'a' as u32)),
-                _ => None,
+                c => Self::UMLAUTS.iter().position(|&u| u == c).map(|i| 29 + i as u32),
             })
             .collect()
     }
@@ -36,6 +38,7 @@ impl CtcAlphabet {
                 1 => ' ',
                 2 => '\'',
                 i @ 3..=28 => (b'a' + (i - 3) as u8) as char,
+                i @ 29..=31 => Self::UMLAUTS[i as usize - 29],
                 _ => '·',
             })
             .collect()

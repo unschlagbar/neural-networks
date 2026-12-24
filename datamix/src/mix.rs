@@ -682,7 +682,12 @@ fn stage(
             st.read += 1;
             if let Some(gate) = gate {
                 for (index, sentence) in prompts::sentences(&rec).into_iter().enumerate() {
-                    if let Err(reason) = gate.check(&sentence) {
+                    let checked = if prompts::in_language(&sentence, &src.prompt_language) {
+                        gate.check(&sentence)
+                    } else {
+                        Err(Reject::PromptLanguage)
+                    };
+                    if let Err(reason) = checked {
                         *st.rejects.entry(reason).or_insert(0) += 1;
                         continue;
                     }

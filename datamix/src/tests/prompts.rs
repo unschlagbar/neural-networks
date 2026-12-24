@@ -97,9 +97,10 @@ fn the_gate_reports_why() {
         Err(Reject::PromptMarkup)
     );
     assert_eq!(
-        gate.check("das ist schön, oder nicht"),
-        Err(Reject::PromptCharset)
+        gate.check("das ist schön, oder nicht").unwrap(),
+        "das ist schön oder nicht"
     );
+    assert_eq!(gate.check("a naïve plan for today"), Err(Reject::PromptCharset));
     assert_eq!(gate.check("add 1 2 3 4 and 5"), Err(Reject::PromptNumbers));
     assert_eq!(gate.check("turn the lamp on").unwrap(), "turn the lamp on");
     let long = "word ".repeat(30);
@@ -149,4 +150,23 @@ fn json_strings_reads_every_value() {
     let v = json_strings(line);
     assert!(v.contains(&"say \"hi\" now".to_string()));
     assert!(v.contains(&"x".to_string()));
+}
+
+#[test]
+fn german_sentences_are_spoken_with_umlauts() {
+    assert!(is_german("Mach bitte das Licht an."));
+    assert!(is_german("Schöne Grüße"));
+    assert!(!is_german("Turn on the lamp in the kitchen."));
+    assert!(!is_german("Der Spiegel reported on the new law yesterday evening."));
+    assert!(in_language("Mach das Licht an", "de") && !in_language("Mach das Licht an", "en"));
+    assert!(in_language("Turn the light on", "") && in_language("Turn the light on", "en"));
+    assert_eq!(
+        german_spoken("Die Straße ist heute ziemlich voll, oder?").unwrap(),
+        "die strasse ist heute ziemlich voll oder"
+    );
+    assert_eq!(german_spoken("Ein gut-gemeinter Rat").unwrap(), "ein gut gemeinter rat");
+    assert_eq!(german_spoken("Ich habe 3 Äpfel."), None);
+    assert_eq!(german_spoken("Das läuft im ZDF."), None);
+    let line = render("Schöne Grüße aus dem Garten", "de", None).unwrap();
+    assert!(line.contains("\"spoken\": \"schöne grüsse aus dem garten\""), "{line}");
 }

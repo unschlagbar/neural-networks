@@ -138,7 +138,7 @@ impl VoiceDir {
 }
 
 /// One speaker's directory under a [`VoiceDir`].
-struct SpeakerDir<'a>(&'a Path);
+pub struct SpeakerDir<'a>(pub &'a Path);
 
 impl SpeakerDir<'_> {
     /// `id -> word ends` from `<speaker dir>/alignment.jsonl`.
@@ -159,7 +159,7 @@ impl SpeakerDir<'_> {
     }
 
     /// `id -> good` from `<speaker dir>/review.jsonl`.
-    fn reviews(&self) -> HashMap<String, bool> {
+    pub fn reviews(&self) -> HashMap<String, bool> {
         let Ok(text) = fs::read_to_string(self.0.join(REVIEW_FILE)) else {
             return HashMap::new();
         };

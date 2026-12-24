@@ -252,6 +252,9 @@ pub struct Source {
     pub temperature: f32,
     /// Category tag written on SFT records that carry none of their own.
     pub category: String,
+    /// `[output] kind = "prompts"`: keep only sentences in this language,
+    /// `en` or `de` (see `prompts::is_german`). Empty = both.
+    pub prompt_language: String,
     pub filters: Filters,
 }
 
@@ -728,6 +731,13 @@ fn source_from(kv: &Kv, defaults: &Filters, path: &str) -> Result<Source> {
         };
         row_where.push(c);
     }
+    let prompt_language = kv.str("prompt_language", "", path)?;
+    if !matches!(prompt_language.as_str(), "" | "en" | "de") {
+        return Err(format!(
+            "{path}: [source {}] prompt_language {prompt_language:?} is not \"en\" or \"de\"",
+            kv.name
+        ));
+    }
     Ok(Source {
         name: kv.name.clone(),
         kind,
@@ -754,6 +764,7 @@ fn source_from(kv: &Kv, defaults: &Filters, path: &str) -> Result<Source> {
         seeds: kv.num("seeds", 3, path)?.max(1),
         model: kv.str("model", "", path)?,
         temperature: kv.float("temperature", -1.0, path)?,
+        prompt_language,
         filters: filters_from(kv, defaults, path)?,
     })
 }

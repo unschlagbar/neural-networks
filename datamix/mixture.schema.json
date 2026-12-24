@@ -424,6 +424,10 @@
           "type": "string",
           "description": "parquet: the language column used by `languages`."
         },
+        "prompt_language": {
+          "enum": ["", "en", "de"],
+          "description": "prompts output: keep only sentences in this language. Empty = both."
+        },
         "count": {
           "anyOf": [
             {

@@ -37,6 +37,7 @@ pub enum Reject {
     PromptMarkup,
     PromptNumbers,
     Unspeakable,
+    PromptLanguage,
     InCorpus,
 }
 
@@ -68,6 +69,7 @@ impl Reject {
             Reject::PromptMarkup => "code, markup or address",
             Reject::PromptNumbers => "too many numbers",
             Reject::Unspeakable => "no single spoken form",
+            Reject::PromptLanguage => "other language",
             Reject::InCorpus => "already in a training corpus",
         }
     }

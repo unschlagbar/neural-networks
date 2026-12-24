@@ -12,8 +12,18 @@ use crate::filter::Reject;
 use crate::record::Record;
 
 /// Tokens that never end a sentence although they end in a period.
-const ABBREVIATIONS: [&str; 14] = [
+const ABBREVIATIONS: [&str; 23] = [
     "mr", "mrs", "ms", "dr", "st", "vs", "e.g", "i.e", "etc", "approx", "no", "jr", "sr", "prof",
+    "z.b", "d.h", "bzw", "usw", "ca", "nr", "evtl", "vgl", "ggf",
+];
+
+/// German function words that are not also English words: a sentence where
+/// they are at least a fifth of the words is read as German.
+const GERMAN_WORDS: [&str; 44] = [
+    "der", "das", "dem", "den", "des", "und", "ist", "nicht", "ich", "wir", "ihr", "ein", "eine",
+    "einen", "einem", "zu", "mit", "auf", "sich", "von", "für", "es", "im", "auch", "sie", "er",
+    "wie", "noch", "bei", "oder", "aber", "wenn", "kann", "nach", "nur", "sind", "wird", "hat",
+    "haben", "dass", "mir", "mich", "dir", "uns",
 ];
 
 /// Shorthand as it is typed, and what is said for it.
@@ -162,7 +172,9 @@ impl Gate {
         if words > self.long_words && draw >= self.long_keep as f64 {
             return Err(Reject::PromptLong);
         }
-        if !sentence.is_ascii() {
+        let german = is_german(sentence);
+        let letters_ok = |c: char| c.is_ascii() || (german && "äöüÄÖÜß".contains(c));
+        if !sentence.chars().all(letters_ok) {
             return Err(Reject::PromptCharset);
         }
         let lower = sentence.to_lowercase();
@@ -178,8 +190,65 @@ impl Gate {
         if numbers > 3 || digits * 10 > visible * 3 {
             return Err(Reject::PromptNumbers);
         }
-        spoken(sentence).ok_or(Reject::Unspeakable)
+        said(sentence).ok_or(Reject::Unspeakable)
     }
+}
+
+/// The spoken form of `sentence` by the rules of its language.
+pub fn said(sentence: &str) -> Option<String> {
+    if is_german(sentence) { german_spoken(sentence) } else { spoken(sentence) }
+}
+
+/// Whether `sentence` is in `language` (`en`, `de`, or empty for either).
+pub fn in_language(sentence: &str, language: &str) -> bool {
+    match language {
+        "en" => !is_german(sentence),
+        "de" => is_german(sentence),
+        _ => true,
+    }
+}
+
+/// Whether `sentence` is German: an umlaut or `ß`, or [`GERMAN_WORDS`] making
+/// up at least a fifth of its words.
+pub fn is_german(sentence: &str) -> bool {
+    if sentence.chars().any(|c| "äöüÄÖÜß".contains(c)) {
+        return true;
+    }
+    let words: Vec<String> = sentence
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase())
+        .collect();
+    let hits = words.iter().filter(|w| GERMAN_WORDS.contains(&w.as_str())).count();
+    hits > 0 && hits * 5 >= words.len()
+}
+
+/// What is said for a German `sentence`, or `None` when that is not plain:
+/// a number, an acronym or a lone letter, whose German reading the English
+/// rules of [`spoken`] would get wrong. `ß` is said `ss`.
+pub fn german_spoken(sentence: &str) -> Option<String> {
+    let shouting = !sentence.chars().any(|c| c.is_lowercase());
+    let mut out: Vec<String> = Vec::new();
+    for raw in sentence.split_whitespace() {
+        if matches!(raw, "-" | "--") {
+            continue;
+        }
+        let core = raw.trim_start_matches(['"', '\'', '(']);
+        let core = core.trim_end_matches(['.', ',', '!', '?', ';', ':', '"', '\'', ')']);
+        if core.is_empty() {
+            continue;
+        }
+        let letters = core.chars().filter(|c| c.is_alphabetic()).count();
+        if letters < 2 || (!shouting && core.chars().filter(|c| c.is_uppercase()).count() >= 2) {
+            return None;
+        }
+        let word = core.to_lowercase().replace('ß', "ss").replace('-', " ");
+        if !word.chars().all(|c| c.is_ascii_lowercase() || "äöü' ".contains(c)) {
+            return None;
+        }
+        out.push(word);
+    }
+    let said = out.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    (!said.is_empty()).then_some(said)
 }
 
 /// The sentences a record holds that a person could say to the assistant: a
@@ -640,7 +709,7 @@ fn json_strings(line: &str) -> Vec<String> {
 /// One prompt as written to the output. `origin` is its record and its index
 /// among that record's sentences.
 pub fn render(text: &str, source: &str, origin: Option<(u64, usize)>) -> Option<String> {
-    let said = spoken(text)?;
+    let said = said(text)?;
     let origin = match origin {
         Some((doc, index)) => format!(", \"doc\": \"{doc:016x}\", \"index\": {index}"),
         None => String::new(),

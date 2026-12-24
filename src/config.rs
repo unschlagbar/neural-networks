@@ -20,14 +20,14 @@ pub const MAX_WINDOW_TOKENS: usize = WORDS_PER_SEQ * 7;
 
 // Training schedule
 
-pub const LR: f32 = 8e-5;
+pub const LR: f32 = 2e-4;
 // WSD schedule: warmup, then `LR` held until a cooldown is branched off a
 // checkpoint. Warmup counts *windows* (data seen), not optimizer steps, so
 // BATCH_SIZE does not reshape the curve over the corpus.
 pub const WARMUP_WINDOWS: usize = 1000;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
-pub const BATCH_SIZE: usize = 8;
+pub const BATCH_SIZE: usize = 16;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
 pub const RESUME_WARMUP_WINDOWS: usize = 1000;
@@ -284,7 +284,7 @@ pub const AUDIO_NOISE_DIR: &str = "../../training_data/noise";
 pub const AUDIO_BABBLE_SPLIT: &str = "train-other-500";
 /// Takes recorded on the harness VOICE page (`audio::voice`), aligned by mode
 /// `ae2v`.
-pub const AUDIO_VOICE_DIR: &str = "../../training_data/voice";
+pub const AUDIO_VOICE_DIR: &str = "/run/media/erik/Data/training_data/voice";
 /// Sessions of it held out as their own validation line: a new day and setup.
 pub const AUDIO_VOICE_VAL_SESSIONS: &[&str] = &["2026-10-17_1534"];
 /// Of the other takes only the newest this many are trained on (all of

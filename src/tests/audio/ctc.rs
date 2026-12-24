@@ -6,6 +6,10 @@ fn alphabet_round_trips() {
     assert_eq!(CtcAlphabet::decode(&ids), "i'm well");
     assert_eq!(CtcAlphabet::word_ends(&ids), vec![2, 7]);
     assert_eq!(CtcAlphabet::encode("$5"), None);
+    let ids = CtcAlphabet::encode("Grüsse Ärger öl").unwrap();
+    assert_eq!(CtcAlphabet::decode(&ids), "grüsse ärger öl");
+    assert!(ids.iter().all(|&i| (i as usize) < CtcAlphabet::SIZE));
+    assert_eq!(CtcAlphabet::encode("Grüße"), None);
 }
 
 #[test]

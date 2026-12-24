@@ -28,6 +28,7 @@ fn src(path: &str, skip: usize, max: usize) -> Source {
         seeds: 1,
         model: String::new(),
         temperature: -1.0,
+        prompt_language: String::new(),
         filters: Filters::default(),
     }
 }
