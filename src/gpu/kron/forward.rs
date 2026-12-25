@@ -120,7 +120,7 @@ impl KronLstm {
             "KronLstm::forward — output shape"
         );
         let s = self.shape(batch, t);
-        let k = KronKernels::new(gpu, s);
+        let k = KronKernels::new(gpu, s, self.silu);
         let rows = s.rows();
 
         let mut sc = self.scratch(gpu, sv, s, cache);

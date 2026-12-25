@@ -23,8 +23,9 @@ impl tiny::Arch {
                 .map(|c| match c {
                     's' => BlockKind::SLstm,
                     'm' => m,
-                    'k' => BlockKind::KronLstm { heads },
-                    _ => panic!("config::tiny: block '{c}' in \"{spec}\", use 's', 'm' or 'k'"),
+                    'k' => BlockKind::KronLstm { heads, silu: true },
+                    'K' => BlockKind::KronLstm { heads, silu: false },
+                    _ => panic!("config::tiny: block '{c}' in \"{spec}\", use 's', 'm', 'k' or 'K'"),
                 })
                 .collect()
         };

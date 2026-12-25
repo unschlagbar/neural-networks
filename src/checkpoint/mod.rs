@@ -115,8 +115,10 @@ pub const CHAR_HEADS: usize = 16;
 pub enum BlockKind {
     SLstm,
     MLstm { heads: usize, dqk: usize },
-    /// KronLSTM (arXiv 2610.26834), head width `hidden / heads`.
-    KronLstm { heads: usize },
+    /// KronLSTM (arXiv 2610.26834), head width `hidden / heads`. `silu`: q, k, v go
+    /// through SiLU before their L2 norm, as in the reference (tag 3); tag 2 is the
+    /// cell without it.
+    KronLstm { heads: usize, silu: bool },
 }
 
 impl BlockKind {
@@ -124,7 +126,7 @@ impl BlockKind {
         let (tag, args): (u8, &[usize]) = match self {
             BlockKind::SLstm => (0, &[]),
             BlockKind::MLstm { heads, dqk } => (1, &[heads, dqk]),
-            BlockKind::KronLstm { heads } => (2, &[heads]),
+            BlockKind::KronLstm { heads, silu } => (if silu { 3 } else { 2 }, &[heads]),
         };
         w.write_all(&[tag, args.len() as u8])?;
         for &a in args {
@@ -141,7 +143,8 @@ impl BlockKind {
         match (tag, args.as_slice()) {
             (0, []) => Ok(BlockKind::SLstm),
             (1, &[heads, dqk]) => Ok(BlockKind::MLstm { heads, dqk }),
-            (2, &[heads]) => Ok(BlockKind::KronLstm { heads }),
+            (2, &[heads]) => Ok(BlockKind::KronLstm { heads, silu: false }),
+            (3, &[heads]) => Ok(BlockKind::KronLstm { heads, silu: true }),
             _ => Err(format!("unknown block kind {tag} with {n} arguments").malformed()),
         }
     }
@@ -171,7 +174,7 @@ pub struct Layout {
 
 impl Layout {
     /// Each stage's blocks, one letter per block as `config::tiny::Arch` spells
-    /// them: `s` sLSTM, `m` mLSTM, `k` KronLSTM.
+    /// them: `s` sLSTM, `m` mLSTM, `k` KronLSTM, `K` KronLSTM without SiLU.
     pub fn letters(&self) -> [String; 3] {
         let spell = |blocks: &[BlockKind]| -> String {
             blocks
@@ -179,7 +182,8 @@ impl Layout {
                 .map(|k| match k {
                     BlockKind::SLstm => 's',
                     BlockKind::MLstm { .. } => 'm',
-                    BlockKind::KronLstm { .. } => 'k',
+                    BlockKind::KronLstm { silu: true, .. } => 'k',
+                    BlockKind::KronLstm { silu: false, .. } => 'K',
                 })
                 .collect()
         };
@@ -211,7 +215,13 @@ impl Layout {
     /// `standard` with every backbone block a KronLSTM.
     pub fn kron_backbone(cfg: &ModelCfg) -> Self {
         Self {
-            backbone: vec![BlockKind::KronLstm { heads: cfg.heads }; cfg.bb_blocks],
+            backbone: vec![
+                BlockKind::KronLstm {
+                    heads: cfg.heads,
+                    silu: true,
+                };
+                cfg.bb_blocks
+            ],
             ..Self::standard(cfg)
         }
     }
@@ -238,7 +248,7 @@ impl Layout {
                         m.0, m.1
                     ));
                 }
-                if let BlockKind::KronLstm { heads } = *b
+                if let BlockKind::KronLstm { heads, .. } = *b
                     && heads != m.0
                 {
                     return Err(format!(

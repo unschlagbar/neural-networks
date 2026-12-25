@@ -235,8 +235,10 @@ impl Hierarchical {
                 Back::Encoder,
             ),
         };
+        self.run_ahead.mark(gpu);
         let bb = self.backbone_forward(gpu, &sc.word_embeds, dw, &doc_starts, &cache);
         self.record_context(gpu, bb.o());
+        self.run_ahead.mark(gpu);
 
         let bb_rows_max = bb.rows_max;
         let (mut d_o, dec_rows_max) =
@@ -246,6 +248,7 @@ impl Hierarchical {
         self.bb_bufs = match d_o {
             Some(d_o) => {
                 let bufs = self.backbone_backward(gpu, bb, &sc.word_embeds, &d_o, dw, &cache);
+                self.run_ahead.mark(gpu);
                 sc.d_o = Some(d_o);
                 let d_embeds = bufs.d_embeds.expect("backbone backward wrote d_embeds");
                 match d_given {

@@ -27,6 +27,7 @@ pub mod pdl;
 pub mod pool;
 pub mod profile;
 pub mod rms_norm;
+pub mod run_ahead;
 pub mod slstm;
 pub mod temp;
 pub mod word_groups;

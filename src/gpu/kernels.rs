@@ -105,7 +105,9 @@ const NAMES: &[&str] = &[
     "masked_softmax_ce",
     "masked_softmax_ce_block",
     "kron_prep_fwd",
+    "kron_prep_fwd_silu",
     "kron_pack",
+    "kron_pack_silu",
     "kron_vd_dul",
     "kron_scan_fwd",
     "kron_scan_bwd",
@@ -117,12 +119,14 @@ const NAMES: &[&str] = &[
 /// issue `mma.sync`, which does not exist at NVRTC's default target.
 /// [`MMA_NAMES`] kernels launched as programmatic dependents ([`super::pdl`]), whose
 /// driver handles [`Kernels::handle`] gives.
-const PDL_NAMES: &[&str] = &["kron_chunk_out", "kron_bwd_post"];
+const PDL_NAMES: &[&str] = &["kron_chunk_out", "kron_bwd_post", "kron_bwd_post_silu"];
 
 const MMA_NAMES: &[&str] = &[
     "kron_pack_mats",
+    "kron_pack_mats_silu",
     "kron_chunk_out",
     "kron_bwd_post",
+    "kron_bwd_post_silu",
     "mlstm_fw_dC_scan",
     "mlstm_fw_parallel",
     "mlstm_bw_dC_scan",

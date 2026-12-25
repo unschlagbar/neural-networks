@@ -108,7 +108,7 @@ impl<'a> MultipleChoice<'a> {
         if tasks.is_empty() {
             eprintln!(
                 "No task files in '{MC_EVAL_DIR}'. \
-                 Run: ~/training_data/venv/bin/python -I scripts/fetch_mc_evals.py"
+                 Run: /run/media/erik/fine/.venv-dl/bin/python -I scripts/fetch_mc_evals.py /run/media/erik/fine/eval/mc_evals"
             );
             std::process::exit(2);
         }

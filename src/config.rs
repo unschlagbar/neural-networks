@@ -139,9 +139,9 @@ pub const MODEL_DIR: &str = "/run/media/erik/fine/model";
 pub const TRAIN_DATA: &str = "data/mix/pretrain_v2";
 pub const VAL_DATA: &str = "data/mix/val_fineweb/val.txt";
 /// LAMBADA, the OpenAI test split (`EleutherAI/lambada_openai`): one `{"text": …}` per line.
-pub const LAMBADA_DATA: &str = "../../training_data/lambada/lambada_test_en.jsonl";
+pub const LAMBADA_DATA: &str = "/run/media/erik/fine/eval/lambada/lambada_test_en.jsonl";
 /// Multiple-choice task files (`<task>.jsonl`) from `scripts/fetch_mc_evals.py`.
-pub const MC_EVAL_DIR: &str = "../../training_data/mc_evals";
+pub const MC_EVAL_DIR: &str = "/run/media/erik/fine/eval/mc_evals";
 
 /// TinyStories bench settings (mode `hgt`).
 pub mod tiny;

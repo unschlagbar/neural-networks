@@ -216,7 +216,7 @@ impl Hierarchical {
             blocks
                 .iter()
                 .filter_map(|k| match k {
-                    BlockKind::KronLstm { heads } => Some(*heads),
+                    BlockKind::KronLstm { heads, .. } => Some(*heads),
                     _ => None,
                 })
                 .max()

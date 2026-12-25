@@ -22,16 +22,28 @@ const CLUSTER: usize = 4;
 pub struct KronKernels<'g> {
     gpu: &'g Gpu,
     s: KronShape,
+    /// SiLU on the raw q, k, v before their L2 norm: the `_silu` builds of the
+    /// kernels that read them (`KRON_SILU_KERNELS` in `kron.cu`).
+    silu: bool,
 }
 
 impl<'g> KronKernels<'g> {
-    pub fn new(gpu: &'g Gpu, s: KronShape) -> Self {
+    pub fn new(gpu: &'g Gpu, s: KronShape, silu: bool) -> Self {
         assert!(
             s.dh <= KRON_MAX_DH,
             "KronLSTM: head width {} past {KRON_MAX_DH}",
             s.dh
         );
-        Self { gpu, s }
+        Self { gpu, s, silu }
+    }
+
+    /// The build of a `KRON_SILU_KERNELS` kernel this call runs.
+    fn act_name(&self, name: &str) -> String {
+        if self.silu {
+            format!("{name}_silu")
+        } else {
+            name.to_string()
+        }
     }
 
     pub fn gpu(&self) -> &'g Gpu {
@@ -110,7 +122,7 @@ impl<'g> KronKernels<'g> {
     ) {
         let [rows, h, dh] = self.s.row_ints();
         let invn = invn.map_or(0, |t| self.addr(t));
-        let f = self.gpu.kernels.get("kron_prep_fwd");
+        let f = self.gpu.kernels.get(&self.act_name("kron_prep_fwd"));
         let mut lb = self.gpu.stream.launch_builder(&f);
         lb.arg(&xh.buf)
             .arg(&fpre.buf)
@@ -131,7 +143,7 @@ impl<'g> KronKernels<'g> {
         let s = self.s;
         assert!(pack.capacity() >= s.pack_len() && epk.capacity() >= s.epk_len());
         let [b, t, h, dh, ch] = s.ints();
-        let f = self.gpu.kernels.get("kron_pack");
+        let f = self.gpu.kernels.get(&self.act_name("kron_pack"));
         let mut lb = self.gpu.stream.launch_builder(&f);
         let bwd = i32::from(bwd);
         lb.arg(&proj.xh.buf)
@@ -164,7 +176,7 @@ impl<'g> KronKernels<'g> {
         // The staged planes (`[288, 12]` and `[64, 9, 4]`) and the chunk's G, which the
         // inverse's `[2, 64, 65]` and `[3, 16, 17]` reuse.
         let smem = (288 * 12 + 64 * 9 * 4 + 64 * s.dh).max(2 * 64 * 65 + 3 * 16 * 17) * 4;
-        let f = self.function("kron_pack_mats", smem);
+        let f = self.function(&self.act_name("kron_pack_mats"), smem);
         Self::max_carveout(&f, "kron_pack_mats");
         let mut lb = self.gpu.stream.launch_builder(&f);
         let (bwd, full) = (i32::from(bwd), i32::from(full));
@@ -375,8 +387,9 @@ impl<'g> KronKernels<'g> {
         let planes = 7 * 64 * 24;
         let floats = SEG + planes + 64 + slab + 2 * lc * (lc + 1) + 2 * lc + KRON_MAX_DH + 7 * 64;
         let smem = floats * 4;
-        let f = self.gpu.kernels.get("kron_bwd_post");
-        self.opt_in(&f, smem, "kron_bwd_post");
+        let name = self.act_name("kron_bwd_post");
+        let f = self.gpu.kernels.get(&name);
+        self.opt_in(&f, smem, &name);
         let mut r = pdl::RawArgs::default();
         for buf in [a.pack.pack, a.pack.epk, a.proj.g, a.proj.bc, a.mats, a.vd] {
             r.ptr(self.addr(buf));
@@ -385,9 +398,10 @@ impl<'g> KronKernels<'g> {
             .ptr(self.addr_or_null(a.states.chunks))
             .ptr(self.addr_or_null(a.ds.incoming))
             .ptr(self.addr_or_null(a.ds.chunks));
-        for buf in [a.u, a.p, a.dr, a.dytil, a.proj.invn, a.a_log, &*a.dxh] {
+        for buf in [a.u, a.p, a.dr, a.dytil, a.proj.invn, a.a_log, a.proj.xh] {
             r.ptr(self.addr(buf));
         }
+        r.ptr(self.addr(a.dxh));
         let (op, ob) = self.dx_out(a.dxh, a.dxo);
         r.ptr(op).i32(ob);
         for buf in [&*a.dg, &*a.dbc, &*a.da] {
@@ -398,10 +412,10 @@ impl<'g> KronKernels<'g> {
         let f = self
             .gpu
             .kernels
-            .handle("kron_bwd_post")
+            .handle(&name)
             .expect("kron_bwd_post handle");
         // SAFETY: the arguments are `kron_bwd_post`'s, which awaits the scan's tickets.
-        unsafe { self.gpu.launch_pdl(f, cfg, &mut r, tickets != 0, "kron_bwd_post") };
+        unsafe { self.gpu.launch_pdl(f, cfg, &mut r, tickets != 0, &name) };
     }
 
     /// `hc = σ(o) ⊙ headnorm(ytil)`.

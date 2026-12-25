@@ -17,6 +17,7 @@ mod sweep;
 mod window;
 
 use super::offload::SharedOffload;
+use super::run_ahead::RunAhead;
 use super::word_groups::GroupIds;
 use super::{GTensor, Gpu, linear::Linear, rms_norm::RmsNorm};
 pub use crate::checkpoint::ModelCfg;
@@ -102,6 +103,8 @@ pub struct Hierarchical {
     /// Staging for the per-group index lists, so each group's ids go up in one
     /// pinned async transfer rather than one blocking transfer per list.
     ids: GroupIds,
+    /// Parks the host instead of letting it spin on a full launch queue.
+    run_ahead: RunAhead,
     /// Device accumulator for the decode loss, summed across the window's groups and
     /// read back once at the end of the step (a per-group read would block).
     loss_acc: Option<CudaSlice<f32>>,

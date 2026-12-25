@@ -37,7 +37,7 @@ impl KronLstm {
         let (d, inp) = (self.d, self.input_size);
         let (b, t) = (dy.shape[0], dy.shape[1]);
         let s = self.shape(b, t);
-        let k = KronKernels::new(gpu, s);
+        let k = KronKernels::new(gpu, s, self.silu);
         let n = s.rows();
         assert!(
             n * inp <= dx.capacity(),

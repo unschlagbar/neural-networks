@@ -99,6 +99,11 @@ impl Graphs {
         *OFF.get_or_init(|| std::env::var_os("NN_NO_GRAPHS").is_some())
     }
 
+    /// A capture is open on this thread.
+    pub fn capturing() -> bool {
+        CAPTURING.with(|c| c.get())
+    }
+
     /// Count a device free: every stored graph may address the freed memory.
     pub fn freed() {
         FREES.fetch_add(1, Ordering::Relaxed);

@@ -71,7 +71,8 @@ fn main() {
 
     let mut layout = neural_networks::checkpoint::Layout::standard(&cfg);
     if kron {
-        layout.backbone = vec![neural_networks::checkpoint::BlockKind::KronLstm { heads }; cfg.bb_blocks];
+        layout.backbone =
+            vec![neural_networks::checkpoint::BlockKind::KronLstm { heads, silu: true }; cfg.bb_blocks];
     }
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
     let mut opt = AdamCfg::new(3e-4, 0.01);

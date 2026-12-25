@@ -25,6 +25,8 @@ struct Core {
     s0: Vec<f64>,
     /// Rows whose decay is forced to zero.
     resets: Vec<usize>,
+    /// SiLU on q, k, v before their L2 norm.
+    silu: bool,
     /// Loss weights on `hc` and on the final state.
     w_hc: Vec<f64>,
     w_sf: Vec<f64>,
@@ -51,9 +53,14 @@ impl Core {
             dh,
         } = self.s;
         let d = heads * dh;
+        let silu = self.silu;
         let unit = |v: &[f64]| -> Vec<f64> {
-            let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
-            v.iter().map(|x| x * inv).collect()
+            let a: Vec<f64> = v
+                .iter()
+                .map(|&x| if silu { x * sigmoid(x) } else { x })
+                .collect();
+            let inv = 1.0 / (a.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
+            a.iter().map(|x| x * inv).collect()
         };
         let softplus = |x: f64| x.exp().ln_1p();
         let mut ytil = vec![0.0; batch * t * d];
@@ -146,7 +153,7 @@ fn col_sums(v: &[f64], w: usize) -> Vec<f64> {
 /// central differences of [`Core::loss`] at a sample of coordinates. `t` spans three
 /// checkpoint chunks, so the backward replays from saved states; `dh` leaves a
 /// ragged tile; one row restarts its document.
-fn check_core_grads(dh: usize) {
+fn check_core_grads(dh: usize, silu: bool) {
     let Some(gpu) = super::super::test_gpu() else {
         return;
     };
@@ -168,6 +175,7 @@ fn check_core_grads(dh: usize) {
         gamma: rand_vec(d, 0.5, 4).into_iter().map(|g| 1.0 + g).collect(),
         s0: rand_vec(s.bh() * s.state(), 0.3, 5),
         resets: resets.to_vec(),
+        silu,
         w_hc: rand_vec(rows * d, 1.0, 6),
         w_sf: rand_vec(s.bh() * s.state(), 1.0, 7),
     };
@@ -183,7 +191,7 @@ fn check_core_grads(dh: usize) {
 
     let mut invn = GTensor::zeros(&gpu, &[rows, 3 * h]);
     let mut g = GTensor::zeros(&gpu, &[rows, d]);
-    let k = KronKernels::new(&gpu, s);
+    let k = KronKernels::new(&gpu, s, silu);
     k.prep_fwd(&xh, &fpre, &a_log, Some(&mut invn), &mut g, 0);
     gpu.elem()
         .fill_rows(&mut g, &resets, d, 0, d, DOC_RESET_LOGDECAY);
@@ -322,12 +330,14 @@ fn check_core_grads(dh: usize) {
 
 #[test]
 fn kron_grads_match_finite_differences() {
-    check_core_grads(20);
+    check_core_grads(20, false);
+    check_core_grads(20, true);
 }
 
 #[test]
 fn kron_grads_match_finite_differences_wide_head() {
-    check_core_grads(72);
+    check_core_grads(72, false);
+    check_core_grads(72, true);
 }
 
 /// The GPU cell against `infer`'s step-by-step cell built from the same weights.
@@ -338,7 +348,7 @@ fn kron_cell_matches_infer() {
     };
     let tc = test_cache(&gpu);
     let (b, t, d, heads) = (2, 90, 64, 4);
-    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
+    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0, true);
     // fp32 GEMMs, so what is left is the order of the sums.
     for l in cell.linears() {
         l.set_fp32();
@@ -349,7 +359,7 @@ fn kron_cell_matches_infer() {
         .map(|s| s.param.to_host(&gpu))
         .collect();
     let mut it = params.into_iter();
-    let reference = crate::infer::layers::KronLstm::read(d, heads, &mut |dims| {
+    let reference = crate::infer::layers::KronLstm::read(d, heads, cell.silu, &mut |dims| {
         let p = it.next().expect("a tensor per slot");
         assert_eq!(p.dims(), dims, "param order");
         Ok(p.data)
@@ -399,7 +409,7 @@ fn kron_carry_matches_one_call() {
     };
     let tc = test_cache(&gpu);
     let (t, cut, d, heads) = (100, 70, 32, 2);
-    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
+    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0, true);
     let x = Tensor::random_seeded(&[1, t, d], 1.0, 21);
     let dy = Tensor::random_seeded(&[1, t, d], 1.0, 22);
     let rows =
@@ -476,7 +486,7 @@ fn kron_recompute_matches_saved() {
     };
     let tc = test_cache(&gpu);
     let (t, cut, d, heads) = (150, 70, 32, 2);
-    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
+    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0, true);
     let x = Tensor::random_seeded(&[1, t, d], 1.0, 31);
     let dy = Tensor::random_seeded(&[1, t, d], 1.0, 32);
     let rows =
@@ -540,7 +550,7 @@ fn kron_kernel_timing() {
         .unwrap_or_else(|_| vec![1024, 640, 8]);
     let (t, d, heads) = (shape[0], shape[1], shape[2]);
     let tc = TrainingCache::new(&gpu, t * 4 * d, t * 2 * heads, t * 4 * d);
-    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0);
+    let mut cell = KronLstm::new_rand(&gpu, d, d, heads, 1.0, true);
     cell.set_recompute(shape.get(3) == Some(&1));
     let xg = GTensor::from_host(&gpu, &Tensor::random_seeded(&[1, t, d], 1.0, 21));
     let dy = GTensor::from_host(&gpu, &Tensor::random_seeded(&[1, t, d], 1.0, 22));
@@ -565,6 +575,7 @@ fn kron_kernel_resources() {
     };
     for name in [
         "kron_pack_mats",
+        "kron_pack_mats_silu",
         "kron_vd_dul",
         "kron_scan_fwd",
         "kron_scan_bwd",
@@ -572,6 +583,7 @@ fn kron_kernel_resources() {
         "kron_scan_bwd_cl",
         "kron_chunk_out",
         "kron_bwd_post",
+        "kron_bwd_post_silu",
     ] {
         let Some(f) = gpu.kernels.try_get(name) else {
             continue;

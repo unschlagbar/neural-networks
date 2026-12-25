@@ -78,7 +78,7 @@ fn layout_of(cfg: &ModelCfg, kron: bool) -> Layout {
             .chain(&mut layout.decoder)
         {
             if let BlockKind::MLstm { heads, .. } = *b {
-                *b = BlockKind::KronLstm { heads };
+                *b = BlockKind::KronLstm { heads, silu: true };
             }
         }
     }

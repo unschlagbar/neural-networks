@@ -16,6 +16,7 @@ use crate::gpu::block::BlockLike;
 /// `gate_pre` + `value` is about what it exceeds its kernels by at s12.
 use crate::gpu::graph;
 use crate::gpu::offload::{Offload, RING_SLOTS};
+use crate::gpu::run_ahead::RunAhead;
 use crate::gpu::word_groups::GroupIds;
 use crate::gpu::{
     GTensor, Gpu, kron::KronLstm, linear::Linear, mlstm::MLstm, rms_norm::RmsNorm, slstm::SLstm,
@@ -54,13 +55,13 @@ impl StageBuilder<'_> {
                 up,
                 MLstm::new_rand(gpu, width, width, heads, dqk),
             )),
-            (BlockKind::KronLstm { heads }, resid) => {
+            (BlockKind::KronLstm { heads, silu }, resid) => {
                 let scale = resid.unwrap_or(1.0);
                 Box::new(Block::from_cell_scaled(
                     gpu,
                     width,
                     up,
-                    KronLstm::new_rand(gpu, width, width, heads, scale),
+                    KronLstm::new_rand(gpu, width, width, heads, scale, silu),
                     scale,
                 ))
             }
@@ -187,6 +188,7 @@ impl Hierarchical {
             scratch: None,
             cache: None,
             ids: GroupIds::new(gpu),
+            run_ahead: RunAhead::new(gpu),
             loss_acc: None,
             loss_host: None,
             loss_ready: None,

@@ -151,6 +151,7 @@ impl Hierarchical {
             }
 
             self.timer.accum(gpu, "decoder bwd");
+            self.run_ahead.group_queued(gpu, g);
         }
         let host = self.loss_host.get_or_insert_with(|| {
             // SAFETY: written by the copy below before `read_loss` reads it.

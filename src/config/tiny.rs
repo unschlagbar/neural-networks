@@ -67,7 +67,8 @@ pub struct Arch {
     pub word_hidden: usize,
     pub word_heads: usize,
     /// Blocks of each stage, bottom to top: `s` an sLSTM block, `m` an mLSTM block,
-    /// `k` a KronLSTM block (heads as the stage's mLSTM; head width at most 128).
+    /// `k` a KronLSTM block (heads as the stage's mLSTM; head width at most 128), `K`
+    /// one without the SiLU on q, k, v.
     pub encoder: &'static str,
     pub backbone: &'static str,
     pub decoder: &'static str,
@@ -75,9 +76,9 @@ pub struct Arch {
 
 // Training
 
-pub const LR: f32 = 8e-4;
+pub const LR: f32 = 7e-4;
 /// Windows accumulated per optimizer step.
-pub const BATCH_SIZE: usize = 64;
+pub const BATCH_SIZE: usize = 8;
 /// Windows over which the rate ramps up to `LR`; from there it follows a
 /// cosine down to `FINAL_LR_SCALE · LR` at the run's last step.
 pub const WARMUP_WINDOWS: usize = 200;
@@ -85,7 +86,7 @@ pub const FINAL_LR_SCALE: f32 = 0.1;
 /// Adam's second-moment decay: it averages squared gradients over about
 /// `1 / (1 - BETA2)` steps. Keep that window fixed in tokens when changing
 /// `BATCH_SIZE`: `BETA2_new = BETA2_old ^ (BATCH_SIZE_new / BATCH_SIZE_old)`.
-pub const BETA2: f32 = 0.99;
+pub const BETA2: f32 = 0.999;
 /// Words per training window, at most `config::WORDS_PER_SEQ` (the size the
 /// GPU buffers are built for).
 pub const WORDS_PER_SEQ: usize = 1024;

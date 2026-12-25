@@ -4,7 +4,8 @@
 #if !MLSTM_SPEC
 // KronLSTM (NX-AI, arXiv 2610.26834): a matrix memory written by the gated
 // Kronecker delta rule. Per head, with S [dk, dv] (rows are key dims), unit-norm
-// q, k, v, per-key log decay g, erase gate β and write gate c:
+// q, k, v (SiLU'd first in the `_silu` kernels, as the reference does), per-key
+// log decay g, erase gate β and write gate c:
 //   S' = diag(exp g) S,  y = kᵀ S' v,  u = c - β y,  S_next = S' + u k vᵀ,  h = qᵀ S_next
 // (`naive_recurrent_kronlstm` in fla/ops/kronlstm/naive.py with ‖v‖ = 1, decoupled
 // erase, no target scale). No normalizer, no stabilizer.
@@ -35,6 +36,28 @@ __device__ __forceinline__ float kron_softplus(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
+// The activation on the raw q, k, v projections before their L2 norm: SiLU in the
+// `_silu` kernels, none in the others (checkpoints trained without it). SiLU(0) = 0
+// keeps padding 0.
+template <bool SILU>
+__device__ __forceinline__ float kron_act(float x) {
+    return SILU ? x / (1.0f + __expf(-x)) : x;
+}
+
+// d kron_act / dx at the raw projection x.
+template <bool SILU>
+__device__ __forceinline__ float kron_act_grad(float x) {
+    if (!SILU) return 1.0f;
+    float s = 1.0f / (1.0f + __expf(-x));
+    return s * (1.0f + x * (1.0f - s));
+}
+
+// The two entry points of a kernel templated on SILU (`name##_t`): `name` without the
+// activation, `name_silu` with it. `bounds` is its `__launch_bounds__`, or empty.
+#define KRON_SILU_KERNELS(name, bounds, params, args)                                     \
+    extern "C" __global__ void bounds name params { name##_t<false> args; }               \
+    extern "C" __global__ void bounds name##_silu params { name##_t<true> args; }
+
 __device__ __forceinline__ float kron_warp_sum(float x) {
     for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
     return x;
@@ -57,16 +80,15 @@ __device__ __forceinline__ void kron_put4(float* p, long long i, float4 v, int b
         *(float4*)(p + i) = v;
 }
 
-// Inverse L2 norms of q, k, v per (row, head) into `invn [rows, 3H]` (skipped when
+// Inverse L2 norms of the activated q, k, v per (row, head) into `invn [rows, 3H]` (skipped when
 // it is null), and the log decay g = -exp(a_log[h]) · softplus(fpre) into
 // `g [rows, H·dh]`, or `reset_g` on the rows whose `mask` entry is set (a null mask
 // marks none). One warp per (row, head).
-extern "C" __global__ void kron_prep_fwd(const float* __restrict__ xh,
-                                         const float* __restrict__ fpre,
-                                         const float* __restrict__ a_log,
-                                         const int* __restrict__ mask,
-                                         float* __restrict__ invn, float* __restrict__ g,
-                                         int rows, int H, int dh, float reset_g) {
+template <bool SILU>
+__device__ __forceinline__ void kron_prep_fwd_t(
+    const float* __restrict__ xh, const float* __restrict__ fpre, const float* __restrict__ a_log,
+    const int* __restrict__ mask, float* __restrict__ invn, float* __restrict__ g, int rows, int H,
+    int dh, float reset_g) {
     int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (w >= rows * H) return;
     int n = w / H, h = w - n * H, d = H * dh;
@@ -74,7 +96,8 @@ extern "C" __global__ void kron_prep_fwd(const float* __restrict__ xh,
         const float* row = xh + (long long)n * 4 * d + h * dh;
         float sq = 0.0f, sk = 0.0f, sv = 0.0f;
         for (int e = lane; e < dh; e += 32) {
-            float q = row[e], k = row[d + e], v = row[2 * d + e];
+            float q = kron_act<SILU>(row[e]), k = kron_act<SILU>(row[d + e]),
+                  v = kron_act<SILU>(row[2 * d + e]);
             sq += q * q;
             sk += k * k;
             sv += v * v;
@@ -96,6 +119,14 @@ extern "C" __global__ void kron_prep_fwd(const float* __restrict__ xh,
     else
         for (int e = lane; e < dh; e += 32) g[base + e] = -a * kron_softplus(fpre[base + e]);
 }
+
+KRON_SILU_KERNELS(kron_prep_fwd, ,
+                  (const float* __restrict__ xh, const float* __restrict__ fpre,
+                   const float* __restrict__ a_log, const int* __restrict__ mask,
+                   float* __restrict__ invn, float* __restrict__ g, int rows, int H, int dh,
+                   float reset_g),
+                  (xh, fpre, a_log, mask, invn, g, rows, H, dh, reset_g))
+
 
 // Kernels over chunks take 256 threads, and chunks are at most 64 steps.
 #define KRON_TILE 16
@@ -150,10 +181,10 @@ __device__ __forceinline__ const float* kron_plane(const float* m, int p, int BH
 // segment, E2 = γ_L/γ ⊙ k on its last, 0 elsewhere. The plane the scan's bilinear
 // reads (E1 for the forward, E2 for the backward) is stored dims-major within its
 // chunk, `[dh, L]`; the forward has no E3. Grid (B·H, chunks).
-extern "C" __global__ void kron_pack(const float* __restrict__ xh, const float* __restrict__ invn,
-                                     const float* __restrict__ g, float* __restrict__ pk,
-                                     float* __restrict__ epk, int bwd, int B, int T, int H,
-                                     int dh, int C) {
+template <bool SILU>
+__device__ __forceinline__ void kron_pack_t(
+    const float* __restrict__ xh, const float* __restrict__ invn, const float* __restrict__ g,
+    float* __restrict__ pk, float* __restrict__ epk, int bwd, int B, int T, int H, int dh, int C) {
     __shared__ int seg[64];
     __shared__ float Gs[64 * 128];
     int bh = blockIdx.x, b = bh / H, h = bh - b * H, BH = B * H, d = H * dh;
@@ -177,11 +208,12 @@ extern "C" __global__ void kron_pack(const float* __restrict__ xh, const float* 
         long long n = n0 + t;
         const float* row = xh + n * 4 * d + h * dh;
         const float* nr = invn + n * 3 * H;
-        float q = row[e] * nr[h], k = row[d + e] * nr[H + h], gt = Gs[i];
+        float q = kron_act<SILU>(row[e]) * nr[h], k = kron_act<SILU>(row[d + e]) * nr[H + h];
+        float gt = Gs[i];
         long long at = kron_pk(0, BH, bh, T, t0, dh) + i;
         pk[at] = q;
         pk[kron_pk(1, BH, bh, T, t0, dh) + i] = k;
-        pk[kron_pk(2, BH, bh, T, t0, dh) + i] = row[2 * d + e] * nr[2 * H + h];
+        pk[kron_pk(2, BH, bh, T, t0, dh) + i] = kron_act<SILU>(row[2 * d + e]) * nr[2 * H + h];
         pk[kron_pk(3, BH, bh, T, t0, dh) + i] = gt;
         if (!epk) continue;
         bool first = seg[t] == 0, tail = seg[t] == seg[last];
@@ -206,6 +238,12 @@ extern "C" __global__ void kron_pack(const float* __restrict__ xh, const float* 
         out[i] = keep ? __expf(bwd ? Gs[last * dh + e] - gt : gt) * k : 0.0f;
     }
 }
+
+KRON_SILU_KERNELS(kron_pack, ,
+                  (const float* __restrict__ xh, const float* __restrict__ invn,
+                   const float* __restrict__ g, float* __restrict__ pk, float* __restrict__ epk,
+                   int bwd, int B, int T, int H, int dh, int C),
+                  (xh, invn, g, pk, epk, bwd, B, T, H, dh, C))
 
 // The backward's pair matrix Vd_tj = v_j · dout_t (j <= t, 0 above) into
 // `vd [B·H, chunks, Lc, Lc]`, and the readout's share of du,
@@ -1478,7 +1516,8 @@ __device__ __forceinline__ void kron_frag_a(KronTf* a, int r0, int j0, F at) {
 // and Ak take an exp per pair, a 2 x 2 tile per thread. The inverse inverts the
 // diagonal blocks one warp each, then fills the blocks below them one diagonal at a
 // time.
-extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
+template <bool SILU>
+__device__ __forceinline__ void kron_pack_mats_t(
     const float* __restrict__ xh, const float* __restrict__ invn, const float* __restrict__ g,
     const float* __restrict__ bc, float* __restrict__ pk, float* __restrict__ epk, int bwd,
     int full, float* __restrict__ mats, float* __restrict__ tinv, int B, int T, int H, int dh, int C) {
@@ -1503,8 +1542,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
     float* K = pk + kron_pk(1, BH, bh, T, t0, dh);
     float* V = pk + kron_pk(2, BH, bh, T, t0, dh);
     float* G = pk + kron_pk(3, BH, bh, T, t0, dh);
-    // The raw q, k, v of a slab, one ahead and unscaled so the loads stay in flight,
-    // and the norms of the thread's rows.
+    // The raw q, k, v of a slab, one ahead and unscaled so the loads stay in flight
+    // (activated where they are used), and the norms of the thread's rows.
     float fq[PER], fk[PER], fv[PER], nq[PER], nk[PER], nv[PER];
 #pragma unroll
     for (int it = 0; it < PER; it++) {
@@ -1586,9 +1625,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
             bool ok = r < L && e < dh;
             float gt = ok ? Gf[r * dh + e] : 0.0f, gb = ok ? Gf[(r & ~15) * dh + e] : 0.0f;
             float sb = __expf(gt - gb);
-            fq[it] *= nq[it];
-            fk[it] *= nk[it];
-            fv[it] *= nv[it];
+            fq[it] = kron_act<SILU>(fq[it]) * nq[it];
+            fk[it] = kron_act<SILU>(fk[it]) * nk[it];
+            fv[it] = kron_act<SILU>(fv[it]) * nv[it];
             Pq[r * XS + w] = fq[it] * sb;
             Pk[r * XS + w] = fk[it] * sb;
             Pv[r * XS + w] = fv[it];
@@ -1772,9 +1811,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
     }
 }
 
+KRON_SILU_KERNELS(kron_pack_mats, __launch_bounds__(256, 2),
+                  (const float* __restrict__ xh, const float* __restrict__ invn,
+                   const float* __restrict__ g, const float* __restrict__ bc,
+                   float* __restrict__ pk, float* __restrict__ epk, int bwd, int full,
+                   float* __restrict__ mats, float* __restrict__ tinv, int B, int T, int H, int dh,
+                   int C),
+                  (xh, invn, g, bc, pk, epk, bwd, full, mats, tinv, B, T, H, dh, C))
+
+
 // Every gradient of a chunk, given the state it enters with S0, the gradient wrt the
-// one it ends with dS_L, u, p and dr: wrt the raw q, k, v projections into the q/k/v
-// columns of `dxh`, wrt fpre into `dg`, wrt the β and c logits into `dbc`, and each
+// one it ends with dS_L, u, p and dr: wrt the raw q, k, v projections (`xh`, through
+// the activation) into the q/k/v columns of `dxh`, wrt fpre into `dg`, wrt the β and c logits into `dbc`, and each
 // row's share of the a_log gradient into `da [rows, H]`. Grid
 // (B·H, chunks): the pair matrices are staged once, then the dims go 16 at a time,
 // a warp per 16 steps and 8 dims of a slab. The steps split into blocks of 16; a pair
@@ -1787,20 +1835,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
 // `epk` (`kron_pack`).
 #define KRON_YS 20
 #define KRON_PS 24
-extern "C" __global__ void __launch_bounds__(KRON_POST_THREADS) kron_bwd_post(const float* __restrict__ pk, const float* __restrict__ epk, const float* __restrict__ g,
-                                         const float* __restrict__ bc,
-                                         const float* __restrict__ mats,
-                                         const float* __restrict__ vdm, const float* s0,
-                                         const float* states, const float* ds_in,
-                                         const float* dstates, const float* __restrict__ u,
-                                         const float* __restrict__ p,
-                                         const float* dr,
-                                         const float* __restrict__ dytil,
-                                         const float* __restrict__ invn,
-                                         const float* __restrict__ a_log,
-                                         float* dxh, float* dxo, int obf, float* __restrict__ dg,
-                                         float* __restrict__ dbc, float* __restrict__ da,
-                                         const unsigned* ready, int B, int T, int H, int dh, int C) {
+template <bool SILU>
+__device__ __forceinline__ void kron_bwd_post_t(
+    const float* __restrict__ pk, const float* __restrict__ epk, const float* __restrict__ g,
+    const float* __restrict__ bc, const float* __restrict__ mats, const float* __restrict__ vdm,
+    const float* s0, const float* states, const float* ds_in, const float* dstates,
+    const float* __restrict__ u, const float* __restrict__ p, const float* dr,
+    const float* __restrict__ dytil, const float* __restrict__ invn,
+    const float* __restrict__ a_log, const float* __restrict__ xh, float* dxh, float* dxo, int obf,
+    float* __restrict__ dg, float* __restrict__ dbc, float* __restrict__ da, const unsigned* ready,
+    int B, int T, int H, int dh, int C) {
     extern __shared__ float sm[];
     // Chunks from the last, in the order the scan finishes them.
     int nc = gridDim.y, c = nc - 1 - blockIdx.y;
@@ -2297,14 +2341,15 @@ extern "C" __global__ void __launch_bounds__(KRON_POST_THREADS) kron_bwd_post(co
         __syncthreads();
     }
 
-    // The norms' backward, d(x / |x|) = (dx - x̂ (x̂ · dx)) / |x|, on the rows just
-    // written: a warp per NR (step, part) rows, four dims to a lane, every row's loads
-    // issued before the first store.
+    // The norms' backward, d(a / |a|) = (da - â (â · da)) / |a|, on the rows just
+    // written, then through the activation a = act(x) to the raw x in `xh`: a warp per
+    // NR (step, part) rows, four dims to a lane, every row's loads issued before the
+    // first store.
     const int NR = 4;
     bool v4 = (dh & 3) == 0 && dh <= 128 && kron_aligned(pk, 16) && kron_aligned(dxh, 16) &&
-              kron_aligned(dxo, obf ? 8 : 16);
+              kron_aligned(dxo, obf ? 8 : 16) && kron_aligned(xh, 16);
     for (int r0 = warp * NR; r0 < 3 * L; r0 += nwarp * NR) {
-        float4 xv[NR], dv[NR];
+        float4 xv[NR], dv[NR], rv[NR];
         float iv[NR], dt[NR];
         int e4 = 4 * lane;
         bool on = v4 ? e4 < dh : lane < dh;
@@ -2312,12 +2357,15 @@ extern "C" __global__ void __launch_bounds__(KRON_POST_THREADS) kron_bwd_post(co
         for (int u = 0; u < NR; u++) {
             int r = min(r0 + u, 3 * L - 1), t = r / 3, part = r - 3 * t;
             const float* xr = pk + kron_pk(part, BH, bh, T, t0 + t, dh);
-            const float* dx = dxh + (n0 + t) * 4 * d + part * d + h * dh;
+            long long ro = (n0 + t) * 4 * d + part * d + h * dh;
+            const float* dx = dxh + ro;
             iv[u] = invn[(n0 + t) * 3 * H + part * H + h];
             dt[u] = xdot[part * 64 + t] + xdot[(3 + part) * 64 + t];
             if (v4) {
-                xv[u] = on ? *(const float4*)(xr + e4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                dv[u] = on ? *(const float4*)(dx + e4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                xv[u] = on ? *(const float4*)(xr + e4) : z;
+                dv[u] = on ? *(const float4*)(dx + e4) : z;
+                rv[u] = on && SILU ? *(const float4*)(xh + ro + e4) : z;
             }
         }
 #pragma unroll
@@ -2330,18 +2378,36 @@ extern "C" __global__ void __launch_bounds__(KRON_POST_THREADS) kron_bwd_post(co
             // Into `dxo`, at the q/k/v/o GEMM's width (bf16 with `obf`).
             if (v4) {
                 if (on)
-                    kron_put4(dxo, at + e4, make_float4(s * (dv[u].x - xv[u].x * m), s * (dv[u].y - xv[u].y * m),
-                                                        s * (dv[u].z - xv[u].z * m), s * (dv[u].w - xv[u].w * m)),
+                    kron_put4(dxo, at + e4,
+                              make_float4(s * (dv[u].x - xv[u].x * m) * kron_act_grad<SILU>(rv[u].x),
+                                          s * (dv[u].y - xv[u].y * m) * kron_act_grad<SILU>(rv[u].y),
+                                          s * (dv[u].z - xv[u].z * m) * kron_act_grad<SILU>(rv[u].z),
+                                          s * (dv[u].w - xv[u].w * m) * kron_act_grad<SILU>(rv[u].w)),
                               obf);
             } else {
                 const float* xr = pk + kron_pk(part, BH, bh, T, t0 + t, dh);
-                for (int e = lane; e < dh; e += 32) kron_put(dxo, at + e, s * (dx[e] - xr[e] * m), obf);
+                for (int e = lane; e < dh; e += 32)
+                    kron_put(dxo, at + e, s * (dx[e] - xr[e] * m) * kron_act_grad<SILU>(xh[at + e]), obf);
             }
         }
     }
     for (int t = tid; t < L; t += blockDim.x) da[(n0 + t) * H + h] = gsum[t];
     if (ready && bh == BH - 1 && c == 0) kron_pdl_wait();
 }
+
+KRON_SILU_KERNELS(kron_bwd_post, __launch_bounds__(KRON_POST_THREADS),
+                  (const float* __restrict__ pk, const float* __restrict__ epk,
+                   const float* __restrict__ g, const float* __restrict__ bc,
+                   const float* __restrict__ mats, const float* __restrict__ vdm, const float* s0,
+                   const float* states, const float* ds_in, const float* dstates,
+                   const float* __restrict__ u, const float* __restrict__ p, const float* dr,
+                   const float* __restrict__ dytil, const float* __restrict__ invn,
+                   const float* __restrict__ a_log, const float* __restrict__ xh, float* dxh,
+                   float* dxo, int obf, float* __restrict__ dg, float* __restrict__ dbc,
+                   float* __restrict__ da, const unsigned* ready, int B, int T, int H, int dh, int C),
+                  (pk, epk, g, bc, mats, vdm, s0, states, ds_in, dstates, u, p, dr, dytil, invn,
+                   a_log, xh, dxh, dxo, obf, dg, dbc, da, ready, B, T, H, dh, C))
+
 #undef KRON_YS
 #undef KRON_PS
 #endif // MMA_TF32

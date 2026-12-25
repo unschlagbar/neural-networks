@@ -3,8 +3,8 @@
 //! stabilizer. See `cuda/kron.cu` for the recurrence.
 //!
 //! Projections, after the reference layer (`fla/layers/kronlstm.py`): `q ‖ k ‖ v ‖ o`
-//! in one GEMM (`o` gates the output), the erase and write gates `β ‖ c` per head, and
-//! the per-key decay through a rank-`dh` pair, `g = -exp(a_log) · softplus(f2(f1(x)))`
+//! in one GEMM (q, k, v through SiLU and an L2 norm, `o` gating the output), the
+//! erase and write gates `β ‖ c` per head, and the per-key decay through a rank-`dh` pair, `g = -exp(a_log) · softplus(f2(f1(x)))`
 //! with the reference's `dt_bias` as `f2`'s bias. The readout goes through a head-wise
 //! RMSNorm and `σ(o)`, then `lin_out`. The reference's short convolution is left out,
 //! as in this crate's mLSTM.
@@ -59,6 +59,9 @@ pub struct KronLstm {
     pub d: usize,
     pub heads: usize,
     pub dh: usize,
+    /// SiLU on q, k, v before their L2 norm, as the reference layer; off for
+    /// checkpoints trained without it (see `BlockKind::KronLstm`).
+    pub silu: bool,
     pub(in crate::gpu) lin_qkvo: Linear,
     pub(in crate::gpu) lin_bc: Linear,
     pub(in crate::gpu) lin_f1: Linear,
@@ -97,8 +100,16 @@ impl KronLstm {
     /// A freshly initialized cell, after `reset_gate_parameters` in the reference:
     /// `a ~ U(0, 16)`, `dt_bias = softplus⁻¹(dt)` with `dt` log-uniform in
     /// `[1e-3, 1e-1]`, and an output gate starting open (zero weight, bias 3).
-    /// `out_scale` multiplies `lin_out`'s init (the backbone's depth scaling).
-    pub fn new_rand(gpu: &Gpu, input_size: usize, d: usize, heads: usize, out_scale: f32) -> Self {
+    /// `out_scale` multiplies `lin_out`'s init (the backbone's depth scaling); `silu`
+    /// is [`KronLstm::silu`].
+    pub fn new_rand(
+        gpu: &Gpu,
+        input_size: usize,
+        d: usize,
+        heads: usize,
+        out_scale: f32,
+        silu: bool,
+    ) -> Self {
         assert!(
             d.is_multiple_of(heads),
             "KronLSTM: width {d} not divisible by {heads} heads"
@@ -146,6 +157,7 @@ impl KronLstm {
             d,
             heads,
             dh,
+            silu,
             lin_qkvo: Linear::from_parts(gpu, &wqkvo, &bqkvo),
             lin_bc: Linear::from_parts(
                 gpu,
