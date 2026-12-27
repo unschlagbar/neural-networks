@@ -78,7 +78,7 @@ impl<'a> CpuPretrain<'a> {
         state.init_log(model_path, &["word_loss", "grad_norm"]);
         // The log on disk never gets ahead of the checkpoint: rows flush on save.
         state.set_defer_log_flush(true);
-        let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY);
+        let mut opt = AdamCfg::new(LR, crate::config::BACKBONE_WEIGHT_DECAY).for_batch(BATCH_SIZE);
 
         let start = resume.start(&corpus);
         let mut progress = start.progress;

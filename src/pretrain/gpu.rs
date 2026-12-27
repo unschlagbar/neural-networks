@@ -169,7 +169,7 @@ impl<'a> GpuPretrain<'a> {
         let mut state = TrainingState::from_step(model.step_count);
         state.lr = lr;
         state.batch_size = batch_size;
-        let mut opt = AdamCfg::new(lr, crate::config::BACKBONE_WEIGHT_DECAY);
+        let mut opt = AdamCfg::new(lr, crate::config::BACKBONE_WEIGHT_DECAY).for_batch(batch_size);
         if is_tiny {
             opt.beta2 = tiny::BETA2;
         }

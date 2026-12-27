@@ -66,6 +66,18 @@ fn for_stage_changes_the_rate_and_the_decay_only() {
     assert_eq!(scaled.t, base.t);
 }
 
+/// `for_batch` keeps `β₂`'s window fixed in windows: the tuned batch keeps
+/// `BETA2_BASE`, twice the batch squares it, and nothing else moves.
+#[test]
+fn for_batch_rescales_beta2_only() {
+    use crate::config::{BETA2_BASE, BETA2_BASE_BATCH};
+    let base = AdamCfg::new(1e-4, 0.03);
+    assert_eq!(base.for_batch(BETA2_BASE_BATCH).beta2, BETA2_BASE);
+    let doubled = base.for_batch(2 * BETA2_BASE_BATCH);
+    assert!((doubled.beta2 - BETA2_BASE * BETA2_BASE).abs() < 1e-6);
+    assert_eq!((doubled.lr, doubled.beta1, doubled.weight_decay), (base.lr, base.beta1, base.weight_decay));
+}
+
 /// The standard layout, or with `kron` every mLSTM swapped for a KronLSTM of the
 /// same heads.
 fn layout_of(cfg: &ModelCfg, kron: bool) -> Layout {

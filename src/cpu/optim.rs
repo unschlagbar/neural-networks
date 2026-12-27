@@ -1,5 +1,7 @@
 //! AdamW for the `cpu` layers.
 
+use crate::config::{BETA2_BASE, BETA2_BASE_BATCH};
+
 /// Shared optimizer configuration. `t` is the global step count (>= 1 at step
 /// time); the model increments it once per optimizer step.
 #[derive(Clone, Copy)]
@@ -23,7 +25,7 @@ impl AdamCfg {
         Self {
             lr,
             beta1: 0.9,
-            beta2: 0.999,
+            beta2: BETA2_BASE,
             eps: 1e-8,
             weight_decay,
             clip: GRAD_CLIP,
@@ -39,6 +41,16 @@ impl AdamCfg {
             lr: self.lr * lr_scale,
             weight_decay,
             ..*self
+        }
+    }
+
+    /// This config with `β₂` rescaled for `windows` per optimizer step, so the
+    /// second moment keeps averaging over the same number of windows as
+    /// `BETA2_BASE` does at `BETA2_BASE_BATCH`.
+    pub fn for_batch(self, windows: usize) -> Self {
+        Self {
+            beta2: BETA2_BASE.powf(windows as f32 / BETA2_BASE_BATCH as f32),
+            ..self
         }
     }
 }
