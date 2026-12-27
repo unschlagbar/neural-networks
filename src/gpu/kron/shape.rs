@@ -62,12 +62,6 @@ impl KronShape {
         self.bh() * self.t
     }
 
-    /// The stride of a staged row of `dh` floats, as `kron_vs`.
-    pub(super) fn staged_stride(&self) -> usize {
-        let v = self.dh.next_multiple_of(4);
-        if v.is_multiple_of(8) { v + 4 } else { v }
-    }
-
     /// `B, T, H, dh` and the chunk length, as the chunk kernels take them.
     pub(super) fn ints(&self) -> [i32; 5] {
         [

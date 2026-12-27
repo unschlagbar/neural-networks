@@ -3,7 +3,7 @@ use crate::tensor::Tensor;
 
 /// One arena-wide AdamW must leave parameters, moments and gradients exactly
 /// where the per-tensor `Adamw::step` leaves them, and must lay the parameters out
-/// contiguously in kind order.
+/// in kind order, each on its own quantization range.
 #[test]
 fn arena_step_matches_per_tensor_step() {
     let Some(gpu) = super::super::test_gpu() else {
@@ -95,18 +95,74 @@ fn arena_step_matches_per_tensor_step() {
         }
     }
 
-    // Contiguous and in kind order, which is what makes the step one launch.
+    // One buffer in kind order, which is what makes the step one launch, and every
+    // tensor on a range boundary.
     let addr = |t: &GTensor<f32>| {
         use cudarc::driver::DevicePtr;
         t.buf.device_ptr(&gpu.stream).0
     };
     let mut order: Vec<usize> = (0..packed.len()).collect();
     order.sort_by_key(|&i| kinds[i]);
-    let mut want = addr(&packed[order[0]][0]);
+    let base = addr(&packed[order[0]][0]);
+    let mut want = 0;
     for &i in &order {
-        assert_eq!(addr(&packed[i][0]), want, "parameter {i} is out of place");
-        want += (sizes[i] * std::mem::size_of::<f32>()) as u64;
+        let at = (addr(&packed[i][0]) - base) as usize / std::mem::size_of::<f32>();
+        assert_eq!(at, want, "parameter {i} is out of place");
+        want = (want + sizes[i]).next_multiple_of(QBLOCK);
     }
+}
+
+/// A tensor with tiny gradients bound right after one with large gradients must step
+/// like fp32 AdamW. Sharing a quantization range, its `v` would sit on the smallest
+/// code of the neighbour's absmax and its steps would shrink about 50x.
+#[test]
+fn small_tensor_beside_a_large_one_steps_like_fp32() {
+    let Some(gpu) = super::super::test_gpu() else {
+        return;
+    };
+    let sizes = [100usize, 50];
+    let scales = [1.0, 1e-5];
+    let grads: Vec<Vec<f32>> = sizes
+        .iter()
+        .zip(scales)
+        .map(|(&n, sc)| (0..n).map(|i| sc * (1.0 + (i as f32 * 0.37).sin())).collect())
+        .collect();
+    let mk = |d: &[f32]| GTensor::from_host(&gpu, &Tensor::new(&[d.len()], d.to_vec()));
+    let build = || -> Vec<[GTensor<f32>; 4]> {
+        sizes
+            .iter()
+            .map(|&n| {
+                let z = vec![0.0; n];
+                [mk(&z), mk(&z), mk(&z), mk(&z)]
+            })
+            .collect()
+    };
+    fn slots(ts: &mut [[GTensor<f32>; 4]]) -> Vec<ParamSlot<'_>> {
+        ts.iter_mut()
+            .map(|[p, g, m, v]| ParamSlot::new(p, g, m, v, ParamKind::NoDecay))
+            .collect()
+    }
+    let (mut q8, mut fp32) = (build(), build());
+    let mut arena = ParamArena::bind(&gpu, slots(&mut q8));
+    let mut cfg = AdamCfg::new(1e-3, 0.0);
+    cfg.clip = f32::INFINITY;
+    for step in 0..50 {
+        cfg.t = step + 1;
+        for (k, g) in grads.iter().enumerate() {
+            q8[k][1].copy_from(&gpu, &mk(g));
+            fp32[k][1].copy_from(&gpu, &mk(g));
+        }
+        arena.step(&gpu, &cfg);
+        ParamSlot::step_all(&gpu, &mut slots(&mut fp32), &cfg);
+    }
+    let (a, b) = (q8[1][0].to_host(&gpu).data, fp32[1][0].to_host(&gpu).data);
+    let mut ratio: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x / y).collect();
+    ratio.sort_by(f32::total_cmp);
+    let median = ratio[ratio.len() / 2];
+    assert!(
+        (0.9..1.1).contains(&median),
+        "the small tensor stepped {median}x as far as fp32 (median)"
+    );
 }
 /// The quantization map has to fill a byte, stay sorted for the kernel's binary
 /// search, and carry the two values a moment arena needs exactly: 0 (a fresh or

@@ -119,8 +119,6 @@ pub(super) struct MLstm {
 pub(crate) struct KronLstm {
     pub(super) heads: usize,
     pub(super) dh: usize,
-    /// SiLU on q, k, v before their L2 norm (`gpu::kron::KronLstm::silu`).
-    pub(super) silu: bool,
     /// `→ q ‖ k ‖ v ‖ o`
     pub(super) qkvo: Linear,
     /// `→ β ‖ c` logits, one per head
@@ -262,7 +260,6 @@ impl KronLstm {
     pub(crate) fn read(
         h: usize,
         heads: usize,
-        silu: bool,
         next: &mut impl FnMut(&[usize]) -> io::Result<Vec<f32>>,
     ) -> io::Result<Self> {
         let dh = h / heads;
@@ -284,7 +281,6 @@ impl KronLstm {
         Ok(Self {
             heads,
             dh,
-            silu,
             qkvo,
             bc,
             f1,
@@ -312,13 +308,9 @@ impl KronLstm {
         let mut fpre = vec![0.0; rows * d];
         self.f2.forward(&low, rows, &mut fpre);
 
-        let silu = self.silu;
+        // SiLU, then the L2 norm.
         let unit = |v: &[f32]| -> Vec<f32> {
-            let a: Vec<f32> = if silu {
-                v.iter().map(|&x| x * x.sigmoid()).collect()
-            } else {
-                v.to_vec()
-            };
+            let a: Vec<f32> = v.iter().map(|&x| x * x.sigmoid()).collect();
             let inv = 1.0 / (a.sum_sq() + 1e-6).sqrt();
             a.iter().map(|x| x * inv).collect()
         };

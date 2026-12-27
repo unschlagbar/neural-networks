@@ -67,8 +67,7 @@ pub struct Arch {
     pub word_hidden: usize,
     pub word_heads: usize,
     /// Blocks of each stage, bottom to top: `s` an sLSTM block, `m` an mLSTM block,
-    /// `k` a KronLSTM block (heads as the stage's mLSTM; head width at most 128), `K`
-    /// one without the SiLU on q, k, v.
+    /// `k` a KronLSTM block (heads as the stage's mLSTM; head width at most 128).
     pub encoder: &'static str,
     pub backbone: &'static str,
     pub decoder: &'static str,

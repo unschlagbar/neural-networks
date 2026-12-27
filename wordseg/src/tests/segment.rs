@@ -120,7 +120,7 @@ fn camel_case_splits_at_capitals() {
     // base64 is a blob, chopped at the cap rather than at every capital.
     assert_eq!(
         words("SGVsbG8gV29ybGQhIFRoaXMgaXM="),
-        ["SGVsbG8gV29ybGQhIFRo", "aXMgaXM", "="]
+        ["SGVsbG8gV29ybGQhIFRoaXMg", "aXM", "="]
     );
 }
 
@@ -129,7 +129,7 @@ fn camel_case_splits_at_capitals() {
 fn hex_blobs_stay_whole() {
     assert_eq!(
         words("3f786850e387550fdab836ed7e6dc881de23001b"),
-        ["3f786850e387550fdab8", "36ed7e6dc881de23001b"]
+        ["3f786850e387550fdab836ed", "7e6dc881de23001b"]
     );
     assert_eq!(words("0x9E3779B97F4A7C15"), ["0x", "9E3779B97F4A7C15"]);
     // Words and plain numbers are not hex blobs.

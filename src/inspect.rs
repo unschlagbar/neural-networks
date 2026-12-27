@@ -115,9 +115,7 @@ impl Inspect {
                     BlockKind::MLstm { heads, dqk } => {
                         println!("  [{i:>2}] mLSTM  heads={heads} dqk={dqk}")
                     }
-                    BlockKind::KronLstm { heads, silu } => {
-                        println!("  [{i:>2}] KronLSTM  heads={heads} silu={silu}")
-                    }
+                    BlockKind::KronLstm { heads } => println!("  [{i:>2}] KronLSTM  heads={heads}"),
                 }
             }
         }

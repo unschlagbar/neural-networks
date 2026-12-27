@@ -1,11 +1,13 @@
 //! Host side of the chunk kernels in `cuda/kron.cu`: [`KronKernels`] launches each
 //! one for a [`KronShape`], taking its buffers as the structs of [`super::args`].
 
-use cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg, sys};
 
 use super::args::{
-    ChunkPrepBwd, HcBuf, KronProj, KronReadout, PostBwd, ScanBwd, ScanFwd, ScanTickets,
+    ChunkPrepBwd, EntryProds, HcBuf, KronProj, KronReadout, PostBwd, ScanBwd, ScanFwd, ScanStates,
+    ScanTickets,
 };
+use super::cluster::{CLUSTER_SIZES, ClusterTile};
 use super::{DOC_RESET_LOGDECAY, KRON_MAX_DH, KronShape};
 use crate::gpu::{GTensor, Gpu, pdl, rms_norm};
 
@@ -14,36 +16,23 @@ const SEG: usize = 64;
 /// Dims to a block of `kron_bwd_post` (`KRON_SLAB`), and its threads.
 const SLAB: usize = 16;
 const POST_THREADS: u32 = 256;
-/// Blocks a scan splits each head's state over where the device has clusters
-/// (`KRON_CLUSTER` in `kron.cu`).
-const CLUSTER: usize = 4;
+/// Widest head the single-block scans hold in one block's shared memory.
+const SINGLE_BLOCK_MAX_DH: usize = 128;
 
 /// The chunk kernels of one call shape on one device.
 pub struct KronKernels<'g> {
     gpu: &'g Gpu,
     s: KronShape,
-    /// SiLU on the raw q, k, v before their L2 norm: the `_silu` builds of the
-    /// kernels that read them (`KRON_SILU_KERNELS` in `kron.cu`).
-    silu: bool,
 }
 
 impl<'g> KronKernels<'g> {
-    pub fn new(gpu: &'g Gpu, s: KronShape, silu: bool) -> Self {
+    pub fn new(gpu: &'g Gpu, s: KronShape) -> Self {
         assert!(
             s.dh <= KRON_MAX_DH,
             "KronLSTM: head width {} past {KRON_MAX_DH}",
             s.dh
         );
-        Self { gpu, s, silu }
-    }
-
-    /// The build of a `KRON_SILU_KERNELS` kernel this call runs.
-    fn act_name(&self, name: &str) -> String {
-        if self.silu {
-            format!("{name}_silu")
-        } else {
-            name.to_string()
-        }
+        Self { gpu, s }
     }
 
     pub fn gpu(&self) -> &'g Gpu {
@@ -122,7 +111,7 @@ impl<'g> KronKernels<'g> {
     ) {
         let [rows, h, dh] = self.s.row_ints();
         let invn = invn.map_or(0, |t| self.addr(t));
-        let f = self.gpu.kernels.get(&self.act_name("kron_prep_fwd"));
+        let f = self.gpu.kernels.get("kron_prep_fwd");
         let mut lb = self.gpu.stream.launch_builder(&f);
         lb.arg(&xh.buf)
             .arg(&fpre.buf)
@@ -143,7 +132,7 @@ impl<'g> KronKernels<'g> {
         let s = self.s;
         assert!(pack.capacity() >= s.pack_len() && epk.capacity() >= s.epk_len());
         let [b, t, h, dh, ch] = s.ints();
-        let f = self.gpu.kernels.get(&self.act_name("kron_pack"));
+        let f = self.gpu.kernels.get("kron_pack");
         let mut lb = self.gpu.stream.launch_builder(&f);
         let bwd = i32::from(bwd);
         lb.arg(&proj.xh.buf)
@@ -176,7 +165,7 @@ impl<'g> KronKernels<'g> {
         // The staged planes (`[288, 12]` and `[64, 9, 4]`) and the chunk's G, which the
         // inverse's `[2, 64, 65]` and `[3, 16, 17]` reuse.
         let smem = (288 * 12 + 64 * 9 * 4 + 64 * s.dh).max(2 * 64 * 65 + 3 * 16 * 17) * 4;
-        let f = self.function(&self.act_name("kron_pack_mats"), smem);
+        let f = self.function("kron_pack_mats", smem);
         Self::max_carveout(&f, "kron_pack_mats");
         let mut lb = self.gpu.stream.launch_builder(&f);
         let (bwd, full) = (i32::from(bwd), i32::from(full));
@@ -240,40 +229,65 @@ impl<'g> KronKernels<'g> {
     }
 
     /// A scan kernel and how it runs: the cluster variant `{name}_cl` when the device
-    /// has it, else one block per `(b, h)`. See `kron_scan_smem` for the shared memory.
-    /// With the cluster variant also its chunk tickets, zeroed: the kernel after it
-    /// runs beside it as a programmatic dependent (see [`pdl`]); else 0.
-    fn scan_launch(&self, name: &str, bwd: bool) -> (CudaFunction, LaunchConfig, u64) {
+    /// has it, else one block per `(b, h)`. The cluster's size is the one of
+    /// [`CLUSTER_SIZES`] whose clusters all run in the fewest waves, per block; the
+    /// cluster scan also gets its chunk tickets, zeroed, which the kernel after it
+    /// awaits running beside it as a programmatic dependent (see [`pdl`]).
+    fn scan_launch(&self, name: &str, bwd: bool) -> ScanRun {
         let s = self.s;
-        let (dh, lc) = (s.dh, s.lc());
-        // `kron_cluster_smem`: the owned rows, step vectors, exchange buffers, and the
-        // staged chunk (v rows, dout rows, inverse, owned G/k/q rows, gate logits, dul,
-        // reset flags).
-        let rb = dh.div_ceil(CLUSTER);
-        let vs = s.staged_stride();
-        let staged =
-            lc * vs * if bwd { 2 } else { 1 } + lc * lc + lc * rb * if bwd { 3 } else { 2 };
-        let cl_smem = (SEG + rb * dh + 4 * lc + staged + rb + 4 * lc) * 4;
-        let cl = self
-            .gpu
-            .kernels
-            .try_get(&format!("{name}_cl"))
-            .filter(|_| cl_smem <= self.gpu.max_shared_optin);
-        let (f, nb, smem) = match cl {
-            Some(f) => (f, CLUSTER, cl_smem),
-            None => (
-                self.gpu.kernels.get(name),
-                1,
-                (SEG + dh * dh + lc * dh + 2 * lc) * 4,
-            ),
-        };
-        self.opt_in(&f, smem, name);
-        let tickets = if nb > 1 {
-            self.gpu.reset_chunk_tickets(s.bh() * s.chunks())
-        } else {
-            0
-        };
-        (f, s.flat(s.bh() * nb, smem), tickets)
+        let (dh, lc, bh) = (s.dh, s.lc(), s.bh());
+        let cl_name = format!("{name}_cl");
+        let cl = self.gpu.kernels.try_get(&cl_name).zip(self.gpu.kernels.handle(&cl_name));
+        // `KRON_CLUSTER=n` takes only clusters of n.
+        let only: Option<usize> = std::env::var("KRON_CLUSTER").ok().and_then(|v| v.parse().ok());
+        let best = cl.and_then(|(f, h)| {
+            CLUSTER_SIZES
+                .iter()
+                .filter(|&&cl| only.is_none_or(|n| n == cl))
+                .filter_map(|&cl| ClusterTile::new(dh, cl))
+                .filter(|t| t.smem(lc, bwd) <= self.gpu.max_shared_optin)
+                .filter_map(|t| {
+                    let smem = t.smem(lc, bwd);
+                    self.opt_in(&f, smem, name);
+                    let cfg = s.flat(bh * t.cl, smem);
+                    let n = self.gpu.max_active_clusters(h, cfg, t.cl as u32);
+                    // Waves per block, in 24ths: the sizes all divide 24.
+                    (n > 0).then(|| (bh.div_ceil(n) * 24 / t.cl, t, f.clone(), h, cfg))
+                })
+                .min_by_key(|c| c.0)
+        });
+        match best {
+            Some((_, tile, f, h, cfg)) => {
+                self.opt_in(&f, cfg.shared_mem_bytes as usize, name);
+                let tickets = self.gpu.reset_chunk_tickets(bh * s.chunks());
+                ScanRun { f: h, cfg, tickets, tile: Some(tile) }
+            }
+            None => {
+                assert!(
+                    dh <= SINGLE_BLOCK_MAX_DH,
+                    "{name}: a {dh}-wide head needs the cluster scan, which this device lacks"
+                );
+                let smem = (SEG + dh * dh + lc * dh + 2 * lc) * 4;
+                let f = self.gpu.kernels.get(name);
+                self.opt_in(&f, smem, name);
+                let h = self.gpu.kernels.handle(name).expect("scan handle");
+                ScanRun { f: h, cfg: s.flat(bh, smem), tickets: 0, tile: None }
+            }
+        }
+    }
+
+    /// Launches a scan `run` with its kernel's leading arguments `r`: the cluster
+    /// variant takes its tickets and split next, then both the shape.
+    fn scan_go(&self, run: ScanRun, mut r: pdl::RawArgs, name: &str) {
+        let [b, t, h, dh, ch] = self.s.ints();
+        if let Some(tile) = run.tile {
+            r.ptr(run.tickets).i32(tile.cl as i32).i32(tile.cg as i32);
+        }
+        r.i32(b).i32(t).i32(h).i32(dh).i32(ch);
+        let cluster = run.tile.map_or(1, |t| t.cl as u32);
+        // SAFETY: `r` holds the scan's arguments in order; a scan depends on nothing
+        // running beside it.
+        unsafe { self.gpu.launch_pdl(run.f, run.cfg, &mut r, false, cluster, name) };
     }
 
     /// See [`ScanFwd`].
@@ -286,23 +300,16 @@ impl<'g> KronKernels<'g> {
             self.addr_or_null(a.s_final),
         );
 
-        let (f, cfg, tickets) = self.scan_launch("kron_scan_fwd", false);
-        let mut lb = self.gpu.stream.launch_builder(&f);
-        lb.arg(&a.pack.pack.buf)
-            .arg(&a.pack.epk.buf)
-            .arg(&a.proj.g.buf)
-            .arg(&a.proj.bc.buf)
-            .arg(&a.tinv.buf);
-        lb.arg(&s0)
-            .arg(&st)
-            .arg(&sf)
-            .arg(&mut a.u.buf)
-            .arg(&mut a.p.buf);
-        if tickets != 0 {
-            lb.arg(&tickets);
-        }
-        lb.arg(&b).arg(&t).arg(&h).arg(&dh).arg(&ch);
-        unsafe { lb.launch(cfg) }.expect("kron_scan_fwd");
+        let run = self.scan_launch("kron_scan_fwd", false);
+        let tickets = run.tickets;
+        let mut r = pdl::RawArgs::default();
+        r.ptr(self.addr(a.pack.pack))
+            .ptr(self.addr(a.pack.epk))
+            .ptr(self.addr(a.proj.g))
+            .ptr(self.addr(a.proj.bc))
+            .ptr(self.addr(a.tinv));
+        r.ptr(s0).ptr(st).ptr(sf).ptr(self.addr(a.u)).ptr(self.addr(a.p));
+        self.scan_go(run, r, "kron_scan_fwd");
 
         // Segments, u, the `[64, 36]` slab of the left factor, `[32, dh]` of the right
         // and the o gate `[64, dh]`, dh rounded up to 4.
@@ -339,14 +346,71 @@ impl<'g> KronKernels<'g> {
                 s.per_chunk(smem),
                 &mut r,
                 tickets != 0,
+                1,
                 "kron_chunk_out",
             )
         };
     }
 
+    /// Whether [`scan_states`](Self::scan_states) runs here: it needs the cluster scan.
+    pub fn has_state_rebuild(gpu: &Gpu) -> bool {
+        gpu.kernels.try_get("kron_scan_fwd_cl").is_some()
+    }
+
+    /// See [`ScanStates`].
+    pub fn scan_states(&self, a: ScanStates) -> ScanTickets {
+        let run = self.scan_launch("kron_scan_fwd", false);
+        assert!(run.tile.is_some(), "kron_scan_states: needs the cluster scan");
+        let mut r = pdl::RawArgs::default();
+        r.ptr(self.addr(a.pack.pack))
+            .ptr(self.addr(a.pack.epk))
+            .ptr(self.addr(a.proj.g))
+            .ptr(self.addr(a.proj.bc))
+            .ptr(self.addr(a.tinv));
+        r.ptr(self.addr_or_null(a.states.entry))
+            .ptr(self.addr_or_null(a.states.chunks))
+            .ptr(0)
+            .ptr(self.addr(a.u))
+            .ptr(self.addr(a.p));
+        let tickets = run.tickets;
+        self.scan_go(run, r, "kron_scan_fwd");
+        ScanTickets(tickets)
+    }
+
+    /// See [`EntryProds`].
+    pub fn entry_prods(&self, a: EntryProds) {
+        let s = self.s;
+        let [b, t, h, dh, ch] = s.ints();
+        // Tiles of at most 80 dims, in sixteens; slabs of 32 state dims, two of each
+        // of the three row tiles `[64, 36]` and S0's columns and rows `[32, 16 NJ + 4]`.
+        let tiles = s.dh.div_ceil(80);
+        let nj = s.dh.div_ceil(tiles).div_ceil(16);
+        let smem = 2 * (3 * 64 * 36 + 2 * 32 * (16 * nj + 4)) * 4;
+        let f = self.gpu.kernels.get("kron_entry_prods");
+        self.opt_in(&f, smem, "kron_entry_prods");
+        let mut r = pdl::RawArgs::default();
+        r.ptr(self.addr(a.pack.pack))
+            .ptr(self.addr(a.pack.epk))
+            .ptr(self.addr(a.dytil))
+            .ptr(self.addr_or_null(a.states.entry))
+            .ptr(self.addr_or_null(a.states.chunks))
+            .ptr(self.addr(a.ep))
+            .ptr(a.after.0)
+            .i32(nj as i32);
+        r.i32(b).i32(t).i32(h).i32(dh).i32(ch);
+        let mut cfg = s.per_chunk_threads(POST_THREADS, smem);
+        cfg.grid_dim.2 = tiles as u32;
+        let f = self
+            .gpu
+            .kernels
+            .handle("kron_entry_prods")
+            .expect("kron_entry_prods handle");
+        // SAFETY: the arguments are `kron_entry_prods`', which awaits the rebuild's tickets.
+        unsafe { self.gpu.launch_pdl(f, cfg, &mut r, a.after.0 != 0, 1, "kron_entry_prods") };
+    }
+
     /// See [`ScanBwd`].
     pub fn scan_bwd(&self, a: ScanBwd) -> ScanTickets {
-        let [b, t, h, dh, ch] = self.s.ints();
         let (dsi, ds0, dst) = (
             self.addr_or_null(a.ds.incoming),
             self.addr_or_null(a.ds.entry),
@@ -356,21 +420,18 @@ impl<'g> KronKernels<'g> {
             dsi == 0 || dsi != ds0,
             "kron backward: ds_in and ds0 share a buffer"
         );
-        let (f, cfg, tickets) = self.scan_launch("kron_scan_bwd", true);
-        let mut lb = self.gpu.stream.launch_builder(&f);
-        lb.arg(&a.pack.pack.buf)
-            .arg(&a.pack.epk.buf)
-            .arg(&a.proj.g.buf)
-            .arg(&a.proj.bc.buf)
-            .arg(&a.dul.buf)
-            .arg(&a.tinv.buf)
-            .arg(&a.dytil.buf);
-        lb.arg(&dsi).arg(&ds0).arg(&dst).arg(&mut a.dr.buf);
-        if tickets != 0 {
-            lb.arg(&tickets);
-        }
-        lb.arg(&b).arg(&t).arg(&h).arg(&dh).arg(&ch);
-        unsafe { lb.launch(cfg) }.expect("kron_scan_bwd");
+        let run = self.scan_launch("kron_scan_bwd", true);
+        let tickets = run.tickets;
+        let mut r = pdl::RawArgs::default();
+        r.ptr(self.addr(a.pack.pack))
+            .ptr(self.addr(a.pack.epk))
+            .ptr(self.addr(a.proj.g))
+            .ptr(self.addr(a.proj.bc))
+            .ptr(self.addr(a.dul))
+            .ptr(self.addr(a.tinv))
+            .ptr(self.addr(a.dytil));
+        r.ptr(dsi).ptr(ds0).ptr(dst).ptr(self.addr(a.dr));
+        self.scan_go(run, r, "kron_scan_bwd");
         ScanTickets(tickets)
     }
 
@@ -387,11 +448,10 @@ impl<'g> KronKernels<'g> {
         let planes = 7 * 64 * 24;
         let floats = SEG + planes + 64 + slab + 2 * lc * (lc + 1) + 2 * lc + KRON_MAX_DH + 7 * 64;
         let smem = floats * 4;
-        let name = self.act_name("kron_bwd_post");
-        let f = self.gpu.kernels.get(&name);
-        self.opt_in(&f, smem, &name);
+        let f = self.gpu.kernels.get("kron_bwd_post");
+        self.opt_in(&f, smem, "kron_bwd_post");
         let mut r = pdl::RawArgs::default();
-        for buf in [a.pack.pack, a.pack.epk, a.proj.g, a.proj.bc, a.mats, a.vd] {
+        for buf in [a.pack.pack, a.pack.epk, a.proj.g, a.proj.bc, a.mats, a.vd, a.ep] {
             r.ptr(self.addr(buf));
         }
         r.ptr(self.addr_or_null(a.states.entry))
@@ -412,10 +472,10 @@ impl<'g> KronKernels<'g> {
         let f = self
             .gpu
             .kernels
-            .handle(&name)
+            .handle("kron_bwd_post")
             .expect("kron_bwd_post handle");
         // SAFETY: the arguments are `kron_bwd_post`'s, which awaits the scan's tickets.
-        unsafe { self.gpu.launch_pdl(f, cfg, &mut r, tickets != 0, &name) };
+        unsafe { self.gpu.launch_pdl(f, cfg, &mut r, tickets != 0, 1, "kron_bwd_post") };
     }
 
     /// `hc = σ(o) ⊙ headnorm(ytil)`.
@@ -467,4 +527,13 @@ impl<'g> KronKernels<'g> {
             .arg(&eps);
         unsafe { lb.launch(self.s.per_row_head()) }.expect("kron_out_bwd");
     }
+}
+
+/// A scan's kernel handle, launch shape and chunk tickets (0 for none), and the
+/// cluster split of the cluster variant.
+struct ScanRun {
+    f: sys::CUfunction,
+    cfg: LaunchConfig,
+    tickets: u64,
+    tile: Option<ClusterTile>,
 }

@@ -87,6 +87,19 @@ pub struct ChunkPrepBwd<'a> {
     pub dul: &'a mut GTensor<f32>,
 }
 
+/// The forward scan again in the backward, for the chunk-entry states a frame left
+/// out (see [`KronKernels::has_state_rebuild`](super::KronKernels::has_state_rebuild)):
+/// from the backward's pack and `tinv` into `states.chunks`, its `u` and `p` into
+/// scratch.
+pub struct ScanStates<'a> {
+    pub proj: KronProj<'a>,
+    pub pack: KronPack<'a>,
+    pub tinv: &'a GTensor<f32>,
+    pub states: KronStates<'a>,
+    pub u: &'a mut GTensor<f32>,
+    pub p: &'a mut GTensor<f32>,
+}
+
 /// The backward scan, after [`ChunkPrepBwd`] made `dul`: the state gradients into
 /// `ds.entry` and `ds.chunks`, and `dr` ([`KronShape::steps`]). `tinv` is the
 /// forward's. It is the last reader of `epk` and `tinv`.
@@ -100,22 +113,37 @@ pub struct ScanBwd<'a> {
     pub dr: &'a mut GTensor<f32>,
 }
 
-/// What [`KronKernels::scan_bwd`] hands [`PostBwd`], which must come straight after
-/// it: the chunk tickets it raises, or 0 when it runs without them. Until the post
-/// kernel is done the scan may still be reading its inputs.
+/// What a scan hands the kernel that must come straight after it ([`PostBwd`] after
+/// [`KronKernels::scan_bwd`], [`EntryProds`] after [`KronKernels::scan_states`]): the
+/// chunk tickets it raises, or 0 when it runs without them. Until that kernel is done
+/// the scan may still be reading its inputs.
 #[must_use]
 pub struct ScanTickets(pub(super) u64);
+
+/// The products of each chunk's entry state [`PostBwd`] reads, into
+/// `ep [3, B·H, T, dh]`: `dytil` and the v and γ ⊙ k rows of the backward's pack by
+/// the state. With tickets in `after` it runs beside the scan that rebuilds the
+/// states.
+pub struct EntryProds<'a> {
+    pub pack: KronPack<'a>,
+    pub dytil: &'a GTensor<f32>,
+    pub states: KronStates<'a>,
+    pub ep: &'a mut GTensor<f32>,
+    pub after: ScanTickets,
+}
 
 /// The rest of the backward of the recurrence and of [`KronKernels::prep_fwd`], after
 /// [`ScanBwd`]: `dxh`'s q/k/v columns wrt the raw projections (the o columns are left
 /// alone), `dg` wrt `fpre`, `dbc` wrt the β and c logits and each row's share of the
 /// `a_log` gradient into `da [rows, H]`. `mats` is the forward's, `vd` and `pack`
-/// from [`ChunkPrepBwd`]. With `dxo` the final `dxh` goes into that bf16 copy.
+/// from [`ChunkPrepBwd`], `ep` from [`EntryProds`]. With `dxo` the final `dxh` goes
+/// into that bf16 copy.
 pub struct PostBwd<'a> {
     pub proj: KronProj<'a>,
     pub pack: KronPack<'a>,
     pub mats: &'a GTensor<f32>,
     pub vd: &'a GTensor<f32>,
+    pub ep: &'a GTensor<f32>,
     pub states: KronStates<'a>,
     pub u: &'a GTensor<f32>,
     pub p: &'a GTensor<f32>,

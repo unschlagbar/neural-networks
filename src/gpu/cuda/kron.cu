@@ -4,8 +4,8 @@
 #if !MLSTM_SPEC
 // KronLSTM (NX-AI, arXiv 2610.26834): a matrix memory written by the gated
 // Kronecker delta rule. Per head, with S [dk, dv] (rows are key dims), unit-norm
-// q, k, v (SiLU'd first in the `_silu` kernels, as the reference does), per-key
-// log decay g, erase gate β and write gate c:
+// q, k, v (SiLU'd first, as the reference does), per-key log decay g, erase gate β
+// and write gate c:
 //   S' = diag(exp g) S,  y = kᵀ S' v,  u = c - β y,  S_next = S' + u k vᵀ,  h = qᵀ S_next
 // (`naive_recurrent_kronlstm` in fla/ops/kronlstm/naive.py with ‖v‖ = 1, decoupled
 // erase, no target scale). No normalizer, no stabilizer.
@@ -28,7 +28,7 @@
 #define KRON_NORM_EPS 1e-6f
 #define KRON_RESET -1e29f
 // The widest head, `KRON_MAX_DH` in kron.rs.
-#define KRON_MAX_DH 128
+#define KRON_MAX_DH 160
 
 __device__ __forceinline__ float kron_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -36,27 +36,16 @@ __device__ __forceinline__ float kron_softplus(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-// The activation on the raw q, k, v projections before their L2 norm: SiLU in the
-// `_silu` kernels, none in the others (checkpoints trained without it). SiLU(0) = 0
-// keeps padding 0.
-template <bool SILU>
-__device__ __forceinline__ float kron_act(float x) {
-    return SILU ? x / (1.0f + __expf(-x)) : x;
-}
+// SiLU, on the raw q, k, v projections before their L2 norm. SiLU(0) = 0 keeps
+// padding 0.
+__device__ __forceinline__ float kron_silu(float x) { return x / (1.0f + __expf(-x)); }
 
-// d kron_act / dx at the raw projection x.
-template <bool SILU>
-__device__ __forceinline__ float kron_act_grad(float x) {
-    if (!SILU) return 1.0f;
+// d SiLU / dx at the raw projection x.
+__device__ __forceinline__ float kron_silu_grad(float x) {
     float s = 1.0f / (1.0f + __expf(-x));
     return s * (1.0f + x * (1.0f - s));
 }
 
-// The two entry points of a kernel templated on SILU (`name##_t`): `name` without the
-// activation, `name_silu` with it. `bounds` is its `__launch_bounds__`, or empty.
-#define KRON_SILU_KERNELS(name, bounds, params, args)                                     \
-    extern "C" __global__ void bounds name params { name##_t<false> args; }               \
-    extern "C" __global__ void bounds name##_silu params { name##_t<true> args; }
 
 __device__ __forceinline__ float kron_warp_sum(float x) {
     for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
@@ -80,12 +69,11 @@ __device__ __forceinline__ void kron_put4(float* p, long long i, float4 v, int b
         *(float4*)(p + i) = v;
 }
 
-// Inverse L2 norms of the activated q, k, v per (row, head) into `invn [rows, 3H]` (skipped when
-// it is null), and the log decay g = -exp(a_log[h]) · softplus(fpre) into
+// Inverse L2 norms of the SiLU'd q, k, v per (row, head) into `invn [rows, 3H]`
+// (skipped when it is null), and the log decay g = -exp(a_log[h]) · softplus(fpre) into
 // `g [rows, H·dh]`, or `reset_g` on the rows whose `mask` entry is set (a null mask
 // marks none). One warp per (row, head).
-template <bool SILU>
-__device__ __forceinline__ void kron_prep_fwd_t(
+extern "C" __global__ void kron_prep_fwd(
     const float* __restrict__ xh, const float* __restrict__ fpre, const float* __restrict__ a_log,
     const int* __restrict__ mask, float* __restrict__ invn, float* __restrict__ g, int rows, int H,
     int dh, float reset_g) {
@@ -96,8 +84,8 @@ __device__ __forceinline__ void kron_prep_fwd_t(
         const float* row = xh + (long long)n * 4 * d + h * dh;
         float sq = 0.0f, sk = 0.0f, sv = 0.0f;
         for (int e = lane; e < dh; e += 32) {
-            float q = kron_act<SILU>(row[e]), k = kron_act<SILU>(row[d + e]),
-                  v = kron_act<SILU>(row[2 * d + e]);
+            float q = kron_silu(row[e]), k = kron_silu(row[d + e]),
+                  v = kron_silu(row[2 * d + e]);
             sq += q * q;
             sk += k * k;
             sv += v * v;
@@ -120,12 +108,6 @@ __device__ __forceinline__ void kron_prep_fwd_t(
         for (int e = lane; e < dh; e += 32) g[base + e] = -a * kron_softplus(fpre[base + e]);
 }
 
-KRON_SILU_KERNELS(kron_prep_fwd, ,
-                  (const float* __restrict__ xh, const float* __restrict__ fpre,
-                   const float* __restrict__ a_log, const int* __restrict__ mask,
-                   float* __restrict__ invn, float* __restrict__ g, int rows, int H, int dh,
-                   float reset_g),
-                  (xh, fpre, a_log, mask, invn, g, rows, H, dh, reset_g))
 
 
 // Kernels over chunks take 256 threads, and chunks are at most 64 steps.
@@ -178,15 +160,13 @@ __device__ __forceinline__ const float* kron_plane(const float* m, int p, int BH
 // The packed copy: unit q, k, v (from `invn`) and the in-chunk inclusive cumsum of g,
 // a reset row adding 0. With `epk` (`[3, B·H, T, dh]`, the layout of `pk`) also the
 // scans' decayed keys and queries: E1 = γ ⊙ k and E3 = γ ⊙ q on the chunk's first
-// segment, E2 = γ_L/γ ⊙ k on its last, 0 elsewhere. The plane the scan's bilinear
-// reads (E1 for the forward, E2 for the backward) is stored dims-major within its
-// chunk, `[dh, L]`; the forward has no E3. Grid (B·H, chunks).
-template <bool SILU>
-__device__ __forceinline__ void kron_pack_t(
+// segment, E2 = γ_L/γ ⊙ k on its last, 0 elsewhere. E2 is stored dims-major within
+// its chunk, `[dh, L]`; E3 only with `bwd`. Grid (B·H, chunks).
+extern "C" __global__ void kron_pack(
     const float* __restrict__ xh, const float* __restrict__ invn, const float* __restrict__ g,
     float* __restrict__ pk, float* __restrict__ epk, int bwd, int B, int T, int H, int dh, int C) {
     __shared__ int seg[64];
-    __shared__ float Gs[64 * 128];
+    __shared__ float Gs[64 * KRON_MAX_DH];
     int bh = blockIdx.x, b = bh / H, h = bh - b * H, BH = B * H, d = H * dh;
     int t0 = blockIdx.y * C, L = min(C, T - t0);
     long long n0 = (long long)b * T + t0;
@@ -208,42 +188,32 @@ __device__ __forceinline__ void kron_pack_t(
         long long n = n0 + t;
         const float* row = xh + n * 4 * d + h * dh;
         const float* nr = invn + n * 3 * H;
-        float q = kron_act<SILU>(row[e]) * nr[h], k = kron_act<SILU>(row[d + e]) * nr[H + h];
+        float q = kron_silu(row[e]) * nr[h], k = kron_silu(row[d + e]) * nr[H + h];
         float gt = Gs[i];
         long long at = kron_pk(0, BH, bh, T, t0, dh) + i;
         pk[at] = q;
         pk[kron_pk(1, BH, bh, T, t0, dh) + i] = k;
-        pk[kron_pk(2, BH, bh, T, t0, dh) + i] = kron_act<SILU>(row[2 * d + e]) * nr[2 * H + h];
+        pk[kron_pk(2, BH, bh, T, t0, dh) + i] = kron_silu(row[2 * d + e]) * nr[2 * H + h];
         pk[kron_pk(3, BH, bh, T, t0, dh) + i] = gt;
         if (!epk) continue;
-        bool first = seg[t] == 0, tail = seg[t] == seg[last];
+        bool first = seg[t] == 0;
         float gm = __expf(gt);
-        if (bwd) {
-            epk[at] = first ? gm * k : 0.0f;
-            epk[kron_pk(2, BH, bh, T, t0, dh) + i] = first ? gm * q : 0.0f;
-        } else {
-            epk[kron_pk(1, BH, bh, T, t0, dh) + i] = tail ? __expf(Gs[last * dh + e] - gt) * k : 0.0f;
-        }
+        epk[at] = first ? gm * k : 0.0f;
+        if (bwd) epk[kron_pk(2, BH, bh, T, t0, dh) + i] = first ? gm * q : 0.0f;
     }
     if (!epk) return;
     // The dims-major plane, steps fastest so the stores coalesce; k is read back.
     __syncthreads();
     const float* K = pk + kron_pk(1, BH, bh, T, t0, dh);
-    float* out = epk + kron_pk(bwd ? 1 : 0, BH, bh, T, t0, dh);
+    float* out = epk + kron_pk(1, BH, bh, T, t0, dh);
     float rl = 1.0f / L;
     for (int i = threadIdx.x; i < L * dh; i += blockDim.x) {
         int e = (int)(((float)i + 0.5f) * rl), t = i - e * L;
         float k = K[t * dh + e], gt = Gs[t * dh + e];
-        bool keep = bwd ? seg[t] == seg[last] : seg[t] == 0;
-        out[i] = keep ? __expf(bwd ? Gs[last * dh + e] - gt : gt) * k : 0.0f;
+        out[i] = seg[t] == seg[last] ? __expf(Gs[last * dh + e] - gt) * k : 0.0f;
     }
 }
 
-KRON_SILU_KERNELS(kron_pack, ,
-                  (const float* __restrict__ xh, const float* __restrict__ invn,
-                   const float* __restrict__ g, float* __restrict__ pk, float* __restrict__ epk,
-                   int bwd, int B, int T, int H, int dh, int C),
-                  (xh, invn, g, pk, epk, bwd, B, T, H, dh, C))
 
 // The backward's pair matrix Vd_tj = v_j · dout_t (j <= t, 0 above) into
 // `vd [B·H, chunks, Lc, Lc]`, and the readout's share of du,
@@ -348,23 +318,21 @@ extern "C" __global__ void kron_vd_dul(const float* __restrict__ pk,
     }
 }
 
-// Row stride of the scans' staged v and dout rows: dh rounded up to 4 and kept off a
-// multiple of 8, so 16 consecutive rows at one column fall in distinct bank groups.
-__device__ __forceinline__ int kron_vs(int dh) {
-    int v = (dh + 3) & ~3;
-    return v % 8 ? v : v + 4;
-}
-
 // `i / n` for `i < 2^20`, from `rcp = 1 / n` (n <= 2^10).
 __device__ __forceinline__ int kron_div(int i, float rcp) { return (int)(((float)i + 0.5f) * rcp); }
 
-// The scans split a head's state by key rows over a cluster of KRON_CLUSTER blocks
-// where the device has clusters (sm_90 on), else run it in one block. Each block
-// owns rows [e0, e0 + R) of the state; the steps' sums over all rows are the one
-// exchange between them per chunk.
-#define KRON_CLUSTER 4
-// 16-row groups of a cluster block's share of the widest head.
-#define KRON_CL_NR ((128 / KRON_CLUSTER + 15) / 16)
+// The scans split a head's state into tiles over a cluster of blocks where the
+// device has clusters (sm_90 on), else run it in one block (`KronOwn`). The steps'
+// sums over all tiles are the one exchange between them per chunk.
+//
+// A chunk's ticket rises to KRON_TICKETS once every block of its cluster is done
+// with it (`kron_ticket`), whatever the cluster's size.
+#define KRON_TICKETS 8
+// Entries of a block's key planes (`[L, R]`) a thread stages, for R up to 64.
+#define KRON_NP 16
+
+// Columns of a cluster scan's column group (`kron_own`), a multiple of 4.
+__device__ __forceinline__ int kron_cols(int dh, int cg) { return ((dh + cg - 1) / cg + 3) & ~3; }
 
 __device__ __forceinline__ unsigned kron_cluster_rank() {
     unsigned r = 0;
@@ -439,44 +407,6 @@ __device__ __forceinline__ void kron_rows_bilinear(const float* kx, const float*
     __syncthreads();
 }
 
-// `out[t] = Σ_v (Σ_{e<R} kxT[e, t] M[e, v]) w[t, v]` for the chunk's L steps into
-// `out` (shared): this block's share, for `kron_cluster_reduce`, whose barrier
-// orders it. `kxT` is `[R, Lc]`, `M` `[R, dh]`, `w` `[L, ws]`. 16 x 16 threads own
-// steps ty + 16i by dims tx + 16k.
-template <int NE>
-__device__ __forceinline__ void kron_bilinear(const float* kxT, const float* M, const float* w,
-                                              int ws, int L, int Lc, int R, int dh, float* out) {
-    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
-    float acc[KRON_MAXT][NE];
-#pragma unroll
-    for (int i = 0; i < KRON_MAXT; i++)
-#pragma unroll
-        for (int k = 0; k < NE; k++) acc[i][k] = 0.0f;
-#pragma unroll 2
-    for (int e = 0; e < R; e++) {
-        float a[KRON_MAXT], m[NE];
-#pragma unroll
-        for (int i = 0; i < KRON_MAXT; i++) a[i] = ty + 16 * i < L ? kxT[e * Lc + ty + 16 * i] : 0.0f;
-#pragma unroll
-        for (int k = 0; k < NE; k++) m[k] = tx + 16 * k < dh ? M[e * dh + tx + 16 * k] : 0.0f;
-#pragma unroll
-        for (int i = 0; i < KRON_MAXT; i++)
-#pragma unroll
-            for (int k = 0; k < NE; k++) acc[i][k] += a[i] * m[k];
-    }
-#pragma unroll
-    for (int i = 0; i < KRON_MAXT; i++) {
-        int t = ty + 16 * i;
-        float x = 0.0f;
-        if (t < L)
-#pragma unroll
-            for (int k = 0; k < NE; k++)
-                if (tx + 16 * k < dh) x += acc[i][k] * w[t * ws + tx + 16 * k];
-        x = kron_row16_sum(x);
-        if (tx == 0 && t < L) out[t] = x;
-    }
-}
-
 // `acc += Σ_t kx[t, :]ᵀ w[t, :]` over the thread's `[e, v]` entries of an `[R, dh]`
 // matrix (16 x 16 threads, rows ty + 16i, columns tx + 16k). `kx` is `[L, R]`.
 // With `scale`, row t of `kx` counts `scale[t]` times.
@@ -535,146 +465,11 @@ __device__ __forceinline__ void kron_store_tile(const float (&acc)[NR][NE], floa
         }
 }
 
-// A cluster block's `[R, dh]` state tile in pieces of RT rows by 4 columns, one per
-// thread: rows r0 + i, columns c0 + k. Threads past the tile hold none.
-template <int RT>
-struct KronTile {
-    float a[RT][4];
-    int r0, c0;
-};
-
-// Rows per piece for a head of up to 16·NE dims, so the pieces of one block's share
-// fit in 256 threads.
-template <int NE>
-struct KronTileRows {
-    static constexpr int value = NE <= 5 ? 2 : 4;
-};
-
-template <int RT>
-__device__ __forceinline__ KronTile<RT> kron_tile(int dh) {
-    KronTile<RT> q;
-    int nq = (dh + 3) >> 2, id = threadIdx.x / nq;
-    q.r0 = id * RT;
-    q.c0 = (threadIdx.x - id * nq) * 4;
-    return q;
-}
-
-template <int RT>
-__device__ __forceinline__ void kron_ld(float (&x)[RT], const float* p) {
-    if constexpr (RT == 2) {
-        float2 v = *(const float2*)p;
-        x[0] = v.x;
-        x[1] = v.y;
-    } else {
-        float4 v = *(const float4*)p;
-        x[0] = v.x;
-        x[1] = v.y;
-        x[2] = v.z;
-        x[3] = v.w;
-    }
-}
-
-// `q` = diag(γ) M, γ_e = exp(glast[e]), or 0 when `keep` is false.
-template <int RT>
-__device__ __forceinline__ void kron_tile_decayed(KronTile<RT>& q, const float* M,
-                                                  const float* glast, bool keep, int R, int dh) {
-#pragma unroll
-    for (int i = 0; i < RT; i++) {
-        int e = q.r0 + i;
-        float gl = keep && e < R ? __expf(glast[e]) : 0.0f;
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            int v = q.c0 + k;
-            q.a[i][k] = gl != 0.0f && v < dh ? gl * M[e * dh + v] : 0.0f;
-        }
-    }
-}
-
-// `q += Σ_t (s1_t kx1[t, :])ᵀ w1[t, :]`, and with TWO the same for kx2, w2, s2.
-// `kx` is `[L, R]`, `w` `[L, ws]`; a null scale is 1.
-template <int RT, bool TWO>
-__device__ __forceinline__ void kron_tile_rank(KronTile<RT>& q, const float* kx1, const float* w1,
-                                               const float* s1, const float* kx2,
-                                               const float* w2, const float* s2, int ws, int L,
-                                               int R, int dh) {
-    if (q.r0 >= R) return;
-    bool vec = (dh & 3) == 0 && (ws & 3) == 0 && R % RT == 0 && kron_aligned(kx1, 4 * RT) && kron_aligned(w1, 16) &&
-               (!TWO || (kron_aligned(kx2, 4 * RT) && kron_aligned(w2, 16)));
-    if (vec) {
-        const float* a1 = kx1 + q.r0;
-        const float* b1 = w1 + q.c0;
-        const float* a2 = TWO ? kx2 + q.r0 : nullptr;
-        const float* b2 = TWO ? w2 + q.c0 : nullptr;
-#pragma unroll 4
-        for (int t = 0; t < L; t++) {
-            float a[RT], w[4];
-            kron_ld<RT>(a, a1 + t * R);
-            kron_ld<4>(w, b1 + t * ws);
-            float sc = s1 ? s1[t] : 1.0f;
-#pragma unroll
-            for (int i = 0; i < RT; i++)
-#pragma unroll
-                for (int k = 0; k < 4; k++) q.a[i][k] += a[i] * sc * w[k];
-            if constexpr (TWO) {
-                kron_ld<RT>(a, a2 + t * R);
-                kron_ld<4>(w, b2 + t * ws);
-                sc = s2 ? s2[t] : 1.0f;
-#pragma unroll
-                for (int i = 0; i < RT; i++)
-#pragma unroll
-                    for (int k = 0; k < 4; k++) q.a[i][k] += a[i] * sc * w[k];
-            }
-        }
-        return;
-    }
-    for (int t = 0; t < L; t++)
-#pragma unroll
-        for (int pass = 0; pass < (TWO ? 2 : 1); pass++) {
-            const float* kx = pass ? kx2 : kx1;
-            const float* w = pass ? w2 : w1;
-            const float* sp = pass ? s2 : s1;
-            float sc = sp ? sp[t] : 1.0f;
-#pragma unroll
-            for (int i = 0; i < RT; i++) {
-                int e = q.r0 + i;
-                float a = e < R ? kx[t * R + e] * sc : 0.0f;
-#pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    int v = q.c0 + k;
-                    if (v < dh) q.a[i][k] += a * w[t * ws + v];
-                }
-            }
-        }
-}
-
-template <int RT>
-__device__ __forceinline__ void kron_tile_store(const KronTile<RT>& q, float* M, int R, int dh) {
-#pragma unroll
-    for (int i = 0; i < RT; i++)
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            int e = q.r0 + i, v = q.c0 + k;
-            if (e < R && v < dh) M[e * dh + v] = q.a[i][k];
-        }
-}
-
-// The step sums of a chunk, `out[t] = Σ_blocks part[t]` over the cluster; `part`
-// is this block's. Ends with a barrier.
-__device__ __forceinline__ void kron_cluster_reduce(const float* part, float* out, int L) {
-    kron_cluster_sync();
-    for (int t = threadIdx.x; t < L; t += blockDim.x) {
-        float x = 0.0f;
-        for (int r = 0; r < KRON_CLUSTER; r++) x += kron_ld_cluster(part + t, r);
-        out[t] = x;
-    }
-    __syncthreads();
-}
-
 #if MMA_TF32
 // A scan and the per-chunk kernel after it overlap as a programmatic dependent
 // launch (`pdl.rs`): the scan lets its dependent start at once, raises chunk i's
 // ticket in `ready` from each cluster block once the chunk's outputs are written,
-// and the dependent's block for chunk i waits for KRON_CLUSTER of them. One
+// and the dependent's block for chunk i waits for it to reach KRON_TICKETS. One
 // dependent block waits for the whole scan before it exits, so what follows the
 // pair sees everything the scan wrote. Without `ready` none of it happens.
 __device__ __forceinline__ void kron_pdl_trigger() {
@@ -691,10 +486,10 @@ __device__ __forceinline__ void kron_pdl_wait() {
 
 // Raises ticket i for the block's writes before the barrier just passed. The last
 // thread does it: the state tile leaves it idle at most head widths.
-__device__ __forceinline__ void kron_signal(unsigned* ready, int i) {
+__device__ __forceinline__ void kron_signal(unsigned* ready, int i, unsigned n) {
     if (ready && threadIdx.x == blockDim.x - 1) {
         __threadfence();
-        atomicAdd(ready + i, 1u);
+        atomicAdd(ready + i, n);
     }
 }
 
@@ -819,25 +614,173 @@ extern "C" __global__ void kron_scan_fwd(const float* __restrict__ pk,
 #undef KRON_SCAN_FWD
 }
 
+#if MMA_TF32
+__device__ __forceinline__ unsigned kron_head(float x) { return __float_as_uint(x) & 0xffffe000u; }
+
+__device__ __forceinline__ unsigned kron_tail(float x) {
+    return __float_as_uint(x - __uint_as_float(kron_head(x)));
+}
+
+__device__ __forceinline__ void kron_mma1(float* d, unsigned a0, unsigned a1, unsigned a2,
+                                          unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+__device__ __forceinline__ void kron_f4(float* r, float4 x) {
+    r[0] = x.x, r[1] = x.y, r[2] = x.z, r[3] = x.w;
+}
+
+__device__ __forceinline__ float4 kron_4f(const float* r) { return make_float4(r[0], r[1], r[2], r[3]); }
+
+// The column slot j of thread tx holds: four-column runs at 64 q + 4 tx for the first
+// 4 (NJ / 4) slots, then tx + 16 r, so a row's slots load in NJ / 4 + NJ % 4 reads.
+template <int NJ>
+__device__ __forceinline__ int kron_col(int j, int tx) {
+    constexpr int NQ = NJ / 4;
+    return j < 4 * NQ ? 64 * (j >> 2) + 4 * tx + (j & 3) : 64 * NQ + 16 * (j - 4 * NQ) + tx;
+}
+
+// Thread tx's slots of a staged row.
+template <int NJ>
+__device__ __forceinline__ void kron_row_ld(float* m, const float* row, int tx) {
+    constexpr int NQ = NJ / 4;
+#pragma unroll
+    for (int q = 0; q < NQ; q++) kron_f4(m + 4 * q, *(const float4*)(row + 64 * q + 4 * tx));
+#pragma unroll
+    for (int r = 0; r < NJ - 4 * NQ; r++) m[4 * NQ + r] = row[64 * NQ + 16 * r + tx];
+}
+
+// Component s of a.
+__device__ __forceinline__ float kron_lane4(float4 a, int s) {
+    return s == 0 ? a.x : s == 1 ? a.y : s == 2 ? a.z : a.w;
+}
+
+#if MMA_TF32
+// Asynchronous copies of `rows` rows of `cols` floats from `src` (row stride ss) to
+// shared `dst` (row stride ds) by the block, four floats to a copy with `vec` (the
+// strides and `cols` multiples of four).
+__device__ __forceinline__ void kron_copy_rows(float* dst, int ds, const float* src, int ss, int rows,
+                                               int cols, bool vec) {
+    int u = vec ? 4 : 1, w = cols / u;
+    float rw = 1.0f / max(w, 1);
+    for (int q = threadIdx.x; q < rows * w; q += blockDim.x) {
+        int r = kron_div(q, rw), c = u * (q - r * w);
+        if (vec) cp_async16(dst + r * ds + c, src + (long long)r * ss + c, 16);
+        else cp_async4(dst + r * ds + c, src + (long long)r * ss + c, 4);
+    }
+}
+#endif
+
+// Zeroes the first n floats of shared memory. Ends with a barrier.
+__device__ __forceinline__ void kron_zero_smem(float* sm, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sm[i] = 0.0f;
+    __syncthreads();
+}
+
+#if MMA_TF32 && __CUDA_ARCH__ >= 900
+// The state tile a cluster block owns: rows [e0, e0 + R) and columns [v0, v0 + W)
+// of its head. A cluster's `cl` blocks are cl / cg row groups of RB rows by cg
+// column groups of CB columns (both multiples of 4, RB at most 64); blocks past the
+// head's edge own nothing. Every block carves its shared memory from the group
+// sizes, so the exchange buffers sit at one offset in all of them.
+//
+// Thread (ty, tx) = (tid / 16, tid % 16) of a block works on rows (or steps)
+// 4 ty + i and the columns `kron_col` gives its NJ = ceil(CB / 16) slots: staged
+// rows have the stride ms = 16 NJ + 4, so the two row groups of a warp fall in
+// distinct banks; for
+// the same reason rows-major key planes have the stride rs (RB, or RB + 4 when that
+// is a multiple of 8) and dims-major ones KRON_DP.
+struct KronOwn {
+    int e0, R, v0, W, RB, CB, ms, rs;
+};
+
+// Row stride of a dims-major key plane: 64 steps and a pad.
+#define KRON_DP 68
+
+__device__ __forceinline__ KronOwn kron_own(int rank, int cl, int dh, int cg) {
+    KronOwn o;
+    int rg = cl / cg, rr = rank / cg, cc = rank - rr * cg;
+    o.RB = ((dh + rg - 1) / rg + 3) & ~3;
+    o.CB = kron_cols(dh, cg);
+    o.e0 = min(rr * o.RB, dh);
+    o.R = min(o.RB, dh - o.e0);
+    o.v0 = min(cc * o.CB, dh);
+    o.W = min(o.CB, dh - o.v0);
+    o.ms = 16 * ((o.CB + 15) >> 4) + 4;
+    o.rs = o.RB + (o.RB & 7 ? 0 : 4);
+    return o;
+}
+
+// Copies the block's tile between `M` (shared, `[·, ms]`) and its place in a head's
+// `[dh, dh]` state `S` (global, nullable for zeros on the way in).
+__device__ __forceinline__ void kron_tile_io(float* M, float* S, const KronOwn& o, int dh,
+                                             bool in) {
+    int tid = threadIdx.x;
+    if (((dh | o.e0 | o.v0 | o.W) & 3) == 0) {
+        int w4 = o.W >> 2, n = o.R * w4;
+        float rw = 1.0f / max(w4, 1);
+        for (int q = tid; q < n; q += blockDim.x) {
+            int e = kron_div(q, rw), c = 4 * (q - e * w4);
+            float4* m = (float4*)(M + e * o.ms + c);
+            float4* s = (float4*)(S + (long long)(o.e0 + e) * dh + o.v0 + c);
+            if (in) *m = S ? *s : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            else *s = *m;
+        }
+    } else {
+        int n = o.R * o.W;
+        float rw = 1.0f / max(o.W, 1);
+        for (int q = tid; q < n; q += blockDim.x) {
+            int e = kron_div(q, rw), c = q - e * o.W;
+            float* m = M + e * o.ms + c;
+            float* s = S + (long long)(o.e0 + e) * dh + o.v0 + c;
+            if (in) *m = S ? *s : 0.0f;
+            else *s = *m;
+        }
+    }
+}
+
 // What a cluster scan block reads of one chunk, loaded into registers a chunk ahead
-// and stored to shared memory once the current chunk is done: the chunk's v rows
-// (and dout rows, backward), its inverse, the owned key rows of the decayed planes
-// of `kron_pack` (E1 γ ⊙ k, E2 γ_L/γ ⊙ k, and backward E3 γ ⊙ q) and of the chunk's
-// last G row, the reset flags, the gate logits (and dul).
+// and stored to shared memory once the current chunk is done: its columns of the
+// chunk's v rows (and dout rows, backward), the inverse, its rows of the decayed
+// planes of `kron_pack` (E1 γ ⊙ k, E2 γ_L/γ ⊙ k, and backward E3 γ ⊙ q) and of the
+// chunk's last G row, the reset flags, the gate logits (and dul). Four floats to a
+// load where the shapes allow (`kron_vec`), else one.
 template <int NE, bool BWD>
 struct KronAhead {
-    float v[4 * NE], dd[BWD ? 4 * NE : 1], ts[16], e1[4 * KRON_CL_NR], e2[4 * KRON_CL_NR],
-        e3[BWD ? 4 * KRON_CL_NR : 1];
+    float v[4 * NE], dd[BWD ? 4 * NE : 1], ts[16], e1[KRON_NP], e2[KRON_NP],
+        e3[BWD ? KRON_NP : 1];
     float bb, bcv, du, gl, fl;
 };
 
-// Shared copies of one chunk's `KronAhead`.
+// The halves of a `KronAhead` the backward cluster scan loads and stores apart: what
+// the chunk's solve reads, and what its state update reads (dout rows, E1, E3). The
+// forward moves both at once.
+#define KRON_SOLVE 1
+#define KRON_UPDATE 2
+#define KRON_WHOLE 3
+
+// Shared copies of one chunk's `KronAhead`: v (and dout) rows `[64, ms]`, the
+// inverse `[Lc, Lc]`, the bilinear's plane (E1 forward, E2 backward) dims-major
+// `[RB, KRON_DP]`, the update's (E2 forward, E1 and E3 backward) `[64, rs]`, exp of
+// the last G row, σ of the gate logits, dul.
 struct KronStage {
-    float *Vs, *Ds, *Ts, *E1, *E2, *E3, *gl, *bb, *bcv, *du;
-    int* fl;
+    float *Vs, *Ds, *Ts, *E1, *E2, *E3, *gl, *sb, *sc, *du;
 };
 
-template <int NE, bool BWD>
+
+// Whether a chunk of L steps stages four floats at a time for the tile `o`.
+__device__ __forceinline__ bool kron_vec(const KronOwn& o, int dh, int L) {
+    return ((dh | L | o.e0 | o.v0 | o.R | o.W) & 3) == 0;
+}
+
+// Loads `PART` of chunk c's `KronAhead` for the tile `o`. Every load is
+// unconditional, from an address clamped into the chunk and the head: what lies past
+// the tile is never stored, and no select waits on a load before the next chunk.
+template <int NE, bool BWD, int PART = KRON_WHOLE>
 __device__ __forceinline__ void kron_ahead_load(KronAhead<NE, BWD>& a, const float* __restrict__ pk,
                                                 const float* __restrict__ epk,
                                                 const float* __restrict__ g,
@@ -846,44 +789,70 @@ __device__ __forceinline__ void kron_ahead_load(KronAhead<NE, BWD>& a, const flo
                                                 const float* __restrict__ dytil,
                                                 const float* __restrict__ dul, int bh, int b,
                                                 int h, int c, int B, int T, int H, int dh, int C,
-                                                int e0, int R) {
-    static_assert(4 * KRON_CL_NR == 8, "the key planes load 8 per thread");
+                                                const KronOwn& o) {
+    constexpr bool SO = PART & KRON_SOLVE, UP = PART & KRON_UPDATE;
     int tid = threadIdx.x, BH = B * H, d = H * dh, nc = (T + C - 1) / C, Lc = min(C, T);
-    int t0 = c * C, L = min(C, T - t0), lane = tid & 31, warp = tid >> 5;
+    int t0 = c * C, L = min(C, T - t0);
     long long n0 = (long long)b * T + t0;
-    float rdh = 1.0f / dh;
+    bool vec = kron_vec(o, dh, L);
+    int u4 = vec ? 4 : 1, R = max(o.R, u4), W = max(o.W, u4);
+    int e0 = min(o.e0, dh - u4), v0 = min(o.v0, dh - u4);
     const float* V = pk + kron_pk(2, BH, bh, T, t0, dh);
     const float* G = pk + kron_pk(3, BH, bh, T, t0, dh);
     const float* E1 = epk + kron_pk(0, BH, bh, T, t0, dh);
     const float* E2 = epk + kron_pk(1, BH, bh, T, t0, dh);
     const float* E3 = epk + kron_pk(2, BH, bh, T, t0, dh);
     const float* ti = tinv + ((long long)bh * nc + c) * Lc * Lc;
-    // Every load is unconditional, from an address clamped into the chunk: what lies
-    // past it is never stored, and no select waits on a load before the next chunk.
-    int nv = L * dh - 1, nt = L * Lc - 1, rm = max(R - 1, 0);
+    const float* dy = dytil + n0 * d + h * dh;
+    if (vec) {
+        int w4 = W >> 2, r4 = R >> 2, l4 = L >> 2, nv = L * w4 - 1, np = L * r4 - 1;
+        float rw = 1.0f / w4, rr = 1.0f / r4, rl = 1.0f / l4;
 #pragma unroll
-    for (int k = 0; k < 4 * NE; k++) {
-        int i = min(tid + 256 * k, nv);
-        a.v[k] = V[i];
-        if constexpr (BWD) {
-            int t = kron_div(i, rdh);
-            a.dd[k] = dytil[(n0 + t) * d + h * dh + i - t * dh];
+        for (int k = 0; k < NE; k++) {
+            int q = min(tid + 256 * k, nv), t = kron_div(q, rw), col = v0 + 4 * (q - t * w4);
+            if constexpr (SO) kron_f4(a.v + 4 * k, *(const float4*)(V + t * dh + col));
+            if constexpr (BWD && UP) kron_f4(a.dd + 4 * k, *(const float4*)(dy + (long long)t * d + col));
+        }
+#pragma unroll
+        for (int k = 0; k < KRON_NP / 4; k++) {
+            int q = min(tid + 256 * k, np);
+            int tr = kron_div(q, rr), er = 4 * (q - tr * r4), ec = kron_div(q, rl), tc = 4 * (q - ec * l4);
+            int iar = tr * dh + e0 + er, iac = (e0 + ec) * L + tc;
+            if constexpr (BWD ? UP : SO)
+                kron_f4(a.e1 + 4 * k, *(const float4*)(E1 + (BWD ? iar : iac)));
+            if constexpr (SO) kron_f4(a.e2 + 4 * k, *(const float4*)(E2 + (BWD ? iac : iar)));
+            if constexpr (BWD && UP) kron_f4(a.e3 + 4 * k, *(const float4*)(E3 + iar));
+        }
+    } else {
+        int nv = L * W - 1, np = L * R - 1;
+        float rw = 1.0f / W, rr = 1.0f / R, rl = 1.0f / L;
+#pragma unroll
+        for (int k = 0; k < 4 * NE; k++) {
+            int i = min(tid + 256 * k, nv), t = kron_div(i, rw), col = v0 + i - t * W;
+            if constexpr (SO) a.v[k] = V[t * dh + col];
+            if constexpr (BWD && UP) a.dd[k] = dy[(long long)t * d + col];
+        }
+#pragma unroll
+        for (int k = 0; k < KRON_NP; k++) {
+            int i = min(tid + 256 * k, np);
+            int tr = kron_div(i, rr), er = i - tr * R, ec = kron_div(i, rl), tc = i - ec * L;
+            int iar = tr * dh + e0 + er, iac = (e0 + ec) * L + tc;
+            if constexpr (BWD ? UP : SO) a.e1[k] = E1[BWD ? iar : iac];
+            if constexpr (SO) a.e2[k] = E2[BWD ? iac : iar];
+            if constexpr (BWD && UP) a.e3[k] = E3[iar];
         }
     }
+    if constexpr (!SO) return;
+    if ((Lc & 3) == 0) {
+        int nt = L * Lc / 4 - 1;
 #pragma unroll
-    for (int k = 0; k < 16; k++) a.ts[k] = ti[min(tid + 256 * k, nt)];
-    // Rows: dim lane, step warp + 8k. The bilinear's plane (`[dh, L]` in `epk`): step
-    // lane + 32 (k % 2), dim warp + 8 (k / 2).
+        for (int k = 0; k < 4; k++) kron_f4(a.ts + 4 * k, ((const float4*)ti)[min(tid + 256 * k, nt)]);
+    } else {
+        int nt = L * Lc - 1;
 #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        int er = min(lane, rm), tr = min(warp + 8 * k, L - 1);
-        int ec = min(warp + 8 * (k >> 1), rm), tc = min(lane + 32 * (k & 1), L - 1);
-        int ar = tr * dh + e0 + er, ac = (e0 + ec) * L + tc;
-        a.e1[k] = BWD ? E1[ar] : E1[ac];
-        a.e2[k] = BWD ? E2[ac] : E2[ar];
-        if constexpr (BWD) a.e3[k] = E3[ar];
+        for (int k = 0; k < 16; k++) a.ts[k] = ti[min(tid + 256 * k, nt)];
     }
-    int tg = min(tid, rm), tl = min(tid, L - 1);
+    int tg = min(tid, R - 1), tl = min(tid, L - 1);
     long long n = n0 + tl;
     a.gl = G[(L - 1) * dh + e0 + tg];
     a.fl = g[n * d];
@@ -892,169 +861,479 @@ __device__ __forceinline__ void kron_ahead_load(KronAhead<NE, BWD>& a, const flo
     a.du = BWD ? dul[(long long)bh * T + t0 + tl] : 0.0f;
 }
 
-// Stores a chunk's `KronAhead` and its segment indices: v and dout rows `kron_vs`
-// apart, the bilinear's plane (E1 forward, E2 backward) `[R, Lc]`, the others
-// `[L, R]`. Ends with a barrier.
-template <int NE, bool BWD>
-__device__ __forceinline__ void kron_ahead_store(const KronAhead<NE, BWD>& a, const KronStage& st,
-                                                 int* seg, int L, int Lc, int dh, int R) {
-    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, vs = kron_vs(dh);
-    float rdh = 1.0f / dh;
+// Stores `PART` of a chunk's `KronAhead` (see `KronStage`). With the solve's half it
+// returns whether no row of the chunk starts a document. Ends with a barrier.
+template <int NE, bool BWD, int PART = KRON_WHOLE>
+__device__ __forceinline__ bool kron_ahead_store(const KronAhead<NE, BWD>& a, const KronStage& st,
+                                                 int L, int Lc, int dh, const KronOwn& o) {
+    constexpr bool SO = PART & KRON_SOLVE, UP = PART & KRON_UPDATE;
+    int tid = threadIdx.x, R = o.R, W = o.W, ms = o.ms, rs = o.rs;
+    float* rp = BWD ? st.E1 : st.E2;
+    float* cp = BWD ? st.E2 : st.E1;
+    if (kron_vec(o, dh, L)) {
+        int w4 = W >> 2, r4 = R >> 2, l4 = L >> 2;
+        float rw = 1.0f / max(w4, 1), rr = 1.0f / max(r4, 1), rl = 1.0f / l4;
 #pragma unroll
-    for (int k = 0; k < 4 * NE; k++) {
-        int i = tid + 256 * k;
-        if (i < L * dh) {
-            int t = kron_div(i, rdh), at = t * vs + i - t * dh;
-            st.Vs[at] = a.v[k];
-            if constexpr (BWD) st.Ds[at] = a.dd[k];
+        for (int k = 0; k < NE; k++) {
+            int q = tid + 256 * k;
+            if (q >= L * w4) continue;
+            int t = kron_div(q, rw), at = t * ms + 4 * (q - t * w4);
+            if constexpr (SO) *(float4*)(st.Vs + at) = kron_4f(a.v + 4 * k);
+            if constexpr (BWD && UP) *(float4*)(st.Ds + at) = kron_4f(a.dd + 4 * k);
+        }
+#pragma unroll
+        for (int k = 0; k < KRON_NP / 4; k++) {
+            int q = tid + 256 * k;
+            if (q >= L * r4) continue;
+            int tr = kron_div(q, rr), ec = kron_div(q, rl);
+            int ar = tr * rs + 4 * (q - tr * r4), ac = ec * KRON_DP + 4 * (q - ec * l4);
+            if constexpr (BWD ? UP : SO) *(float4*)(rp + ar) = kron_4f(BWD ? a.e1 + 4 * k : a.e2 + 4 * k);
+            if constexpr (SO) *(float4*)(cp + ac) = kron_4f(BWD ? a.e2 + 4 * k : a.e1 + 4 * k);
+            if constexpr (BWD && UP) *(float4*)(st.E3 + ar) = kron_4f(a.e3 + 4 * k);
+        }
+    } else {
+        float rw = 1.0f / max(W, 1), rr = 1.0f / max(R, 1), rl = 1.0f / L;
+#pragma unroll
+        for (int k = 0; k < 4 * NE; k++) {
+            int i = tid + 256 * k;
+            if (i >= L * W) continue;
+            int t = kron_div(i, rw), at = t * ms + i - t * W;
+            if constexpr (SO) st.Vs[at] = a.v[k];
+            if constexpr (BWD && UP) st.Ds[at] = a.dd[k];
+        }
+#pragma unroll
+        for (int k = 0; k < KRON_NP; k++) {
+            int i = tid + 256 * k;
+            if (i >= L * R) continue;
+            int tr = kron_div(i, rr), ec = kron_div(i, rl);
+            int ar = tr * rs + i - tr * R, ac = ec * KRON_DP + i - ec * L;
+            if constexpr (BWD ? UP : SO) rp[ar] = BWD ? a.e1[k] : a.e2[k];
+            if constexpr (SO) cp[ac] = BWD ? a.e2[k] : a.e1[k];
+            if constexpr (BWD && UP) st.E3[ar] = a.e3[k];
         }
     }
+    if constexpr (SO) {
+        if ((Lc & 3) == 0) {
 #pragma unroll
-    for (int k = 0; k < 16; k++) {
-        int i = tid + 256 * k;
-        if (i < L * Lc) st.Ts[i] = a.ts[k];
-    }
+            for (int k = 0; k < 4; k++) {
+                int q = tid + 256 * k;
+                if (q < L * Lc / 4) ((float4*)st.Ts)[q] = kron_4f(a.ts + 4 * k);
+            }
+        } else {
 #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        int er = lane, tr = warp + 8 * k, ec = warp + 8 * (k >> 1), tc = lane + 32 * (k & 1);
-        bool okr = er < R && tr < L, okc = ec < R && tc < L;
-        float* rp = BWD ? st.E1 : st.E2;
-        float* cp = BWD ? st.E2 : st.E1;
-        if (okr) rp[tr * R + er] = BWD ? a.e1[k] : a.e2[k];
-        if (okc) cp[ec * Lc + tc] = BWD ? a.e2[k] : a.e1[k];
-        if constexpr (BWD)
-            if (okr) st.E3[tr * R + er] = a.e3[k];
+            for (int k = 0; k < 16; k++) {
+                int i = tid + 256 * k;
+                if (i < L * Lc) st.Ts[i] = a.ts[k];
+            }
+        }
+        if (tid < R) st.gl[tid] = __expf(a.gl);
+        if (tid < L) {
+            st.sb[tid] = kron_sigmoid(a.bb);
+            if constexpr (!BWD) st.sc[tid] = kron_sigmoid(a.bcv);
+            else st.du[tid] = a.du;
+        }
     }
-    if (tid < R) st.gl[tid] = a.gl;
-    if (tid < L) {
-        st.fl[tid] = a.fl <= KRON_RESET;
-        st.bb[tid] = a.bb;
-        st.bcv[tid] = a.bcv;
-        st.du[tid] = a.du;
+    return !__syncthreads_or(SO && tid < L && a.fl <= KRON_RESET);
+}
+
+// The step sums of a chunk over the cluster's `cl` blocks into `out[t]`, t < L, and
+// 0 past it; `part` is this block's. Ends with a barrier.
+__device__ __forceinline__ void kron_cluster_reduce(const float* part, float* out, int L, int cl) {
+    kron_cluster_sync();
+    int t = threadIdx.x;
+    if (t < 64) {
+        float x = 0.0f;
+        if (t < L)
+            for (int r = 0; r < cl; r++) x += kron_ld_cluster(part + t, r);
+        out[t] = x;
     }
     __syncthreads();
-    kron_segments_sh(st.fl, L, seg);
 }
 
-// Carves a cluster scan's shared memory after the 64 segment slots: the owned
-// state rows, two step vectors, the exchange buffers, then
-// the staged chunk (`scan_launch` in kron.rs sizes it).
-__device__ __forceinline__ KronStage kron_cluster_smem(float* sm, int RB, int dh, int Lc, bool bwd,
-                                                       float** M, float** s1, float** s2,
-                                                       float** part) {
-    KronStage st;
-    int vs = kron_vs(dh);
-    *M = sm + 64;
-    *s1 = *M + RB * dh;
-    *s2 = *s1 + Lc;
-    *part = *s2 + Lc;
-    st.Vs = *part + 2 * Lc;
-    st.Ds = st.Vs + Lc * vs;
-    st.Ts = st.Ds + (bwd ? Lc * vs : 0);
-    st.E1 = st.Ts + Lc * Lc;
-    st.E2 = st.E1 + Lc * RB;
-    st.E3 = st.E2 + Lc * RB;
-    st.gl = st.E3 + (bwd ? Lc * RB : 0);
-    st.bb = st.gl + RB;
-    st.bcv = st.bb + Lc;
-    st.du = st.bcv + Lc;
-    st.fl = (int*)(st.du + Lc);
-    return st;
+
+// A cluster block's state tile in registers: rows 4 ty + i, columns `kron_col`.
+template <int NJ>
+struct KronAcc {
+    float c[4][NJ];
+};
+
+
+// `x[t, v] = Σ_{e<R} A[e, t] M[e, v]` for the 64 step rows, A the rows-major plane
+// `[64, rs]` (ROWS) or the dims-major `[RB, KRON_DP]`, M the tile `[RB, ms]`, which
+// is zero past its rows.
+template <int NJ, bool ROWS>
+__device__ __forceinline__ void kron_bilinear_left(KronAcc<NJ>& x, const float* A, const float* M,
+                                                   const KronOwn& o) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15, ms = o.ms;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) x.c[i][j] = 0.0f;
+    if constexpr (ROWS) {
+        const float* ap = A + 4 * ty * o.rs;
+#pragma unroll 4
+        for (int e = 0; e < o.R; e += 4) {
+            float4 a[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) a[i] = *(const float4*)(ap + i * o.rs + e);
+#pragma unroll
+            for (int s = 0; s < 4; s++) {
+                float m[NJ];
+                kron_row_ld<NJ>(m, M + (e + s) * ms, tx);
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < NJ; j++) x.c[i][j] += kron_lane4(a[i], s) * m[j];
+            }
+        }
+    } else {
+        const float* ap = A + 4 * ty;
+#pragma unroll 4
+        for (int e = 0; e < o.R; e++) {
+            float4 a = *(const float4*)(ap + e * KRON_DP);
+            float m[NJ];
+            kron_row_ld<NJ>(m, M + e * ms, tx);
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                x.c[0][j] += a.x * m[j];
+                x.c[1][j] += a.y * m[j];
+                x.c[2][j] += a.z * m[j];
+                x.c[3][j] += a.w * m[j];
+            }
+        }
+    }
 }
 
-#if MMA_TF32 && __CUDA_ARCH__ >= 900
-// `kron_scan_fwd` over a cluster of KRON_CLUSTER blocks per (b, h), each owning at
-// most 128 / KRON_CLUSTER rows of the state. Grid (B·H·KRON_CLUSTER).
-template <int NE>
+// `part[t] = Σ_v x[t, v] w[t, v]`, w the v rows `[64, ms]`, zero past the tile's
+// columns: each step's sum is whole within the block.
+template <int NJ>
+__device__ __forceinline__ void kron_bilinear_right(const KronAcc<NJ>& x, const float* w,
+                                                    const KronOwn& o, float* part) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15, ms = o.ms;
+    float p[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float m[NJ];
+        kron_row_ld<NJ>(m, w + (4 * ty + i) * ms, tx);
+        p[i] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < NJ; j++) p[i] += x.c[i][j] * m[j];
+    }
+    // The four sums over the 16 lanes of tx, two of them after the first exchange,
+    // one after the second: lane tx ends with step 4 ty + (tx >> 2) & 3.
+    bool h8 = tx & 8, h4 = tx & 4;
+    float k0 = (h8 ? p[2] : p[0]) + __shfl_xor_sync(0xffffffffu, h8 ? p[0] : p[2], 8);
+    float k1 = (h8 ? p[3] : p[1]) + __shfl_xor_sync(0xffffffffu, h8 ? p[1] : p[3], 8);
+    float k = (h4 ? k1 : k0) + __shfl_xor_sync(0xffffffffu, h4 ? k0 : k1, 4);
+    k = kron_quad_sum(k);
+    if ((tx & 3) == 0) part[4 * ty + (tx >> 2)] = k;
+}
+
+template <int NJ>
+__device__ __forceinline__ void kron_acc_load(KronAcc<NJ>& q, const float* M, const KronOwn& o) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+            q.c[i][j] = 4 * ty < o.RB ? M[(4 * ty + i) * o.ms + kron_col<NJ>(j, tx)] : 0.0f;
+}
+
+// Stores the tile into `M`, keeping zeros (in both) past its rows and columns: there
+// the backward's update reads what its shared region held before.
+template <int NJ>
+__device__ __forceinline__ void kron_acc_store(KronAcc<NJ>& q, float* M, const KronOwn& o) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    if (4 * ty >= o.RB) return;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+            int v = kron_col<NJ>(j, tx);
+            q.c[i][j] = 4 * ty + i < o.R && v < o.W ? q.c[i][j] : 0.0f;
+            M[(4 * ty + i) * o.ms + v] = q.c[i][j];
+        }
+}
+
+// `q = diag(γ_L) q + Σ_{t<L} kx1[t, :]ᵀ w1[t, :]` (+ the same for kx2, w2 with TWO):
+// kx `[64, rs]`, w `[64, ms]`; γ_L is `gl` (exp'd) where `keep`, else 0.
+template <int NJ, bool TWO>
+__device__ __forceinline__ void kron_acc_update(KronAcc<NJ>& q, const float* gl, bool keep,
+                                                const float* kx1, const float* w1,
+                                                const float* kx2, const float* w2, int L,
+                                                const KronOwn& o) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15, ms = o.ms, rs = o.rs;
+    if (4 * ty >= o.RB) return;
+    float4 f = keep ? *(const float4*)(gl + 4 * ty) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < NJ; j++) q.c[0][j] *= f.x, q.c[1][j] *= f.y, q.c[2][j] *= f.z, q.c[3][j] *= f.w;
+#pragma unroll
+    for (int pass = 0; pass < (TWO ? 2 : 1); pass++) {
+        const float* ap = (pass ? kx2 : kx1) + 4 * ty;
+#pragma unroll 4
+        for (int t = 0; t < L; t++) {
+            float4 a = *(const float4*)(ap + t * rs);
+            float m[NJ];
+            kron_row_ld<NJ>(m, (pass ? w2 : w1) + t * ms, tx);
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                q.c[0][j] += a.x * m[j];
+                q.c[1][j] += a.y * m[j];
+                q.c[2][j] += a.z * m[j];
+                q.c[3][j] += a.w * m[j];
+            }
+        }
+    }
+}
+
+// `q = diag(γ_L) q + Σ_{t<L} kx[t, :]ᵀ w[t, :]` with kx the dims-major plane
+// `[RB, KRON_DP]`, w `[64, ms]` zero from row L to the next multiple of 4.
+template <int NJ>
+__device__ __forceinline__ void kron_acc_update_dims(KronAcc<NJ>& q, const float* gl, bool keep,
+                                                     const float* kx, const float* w, int L,
+                                                     const KronOwn& o) {
+    int ty = threadIdx.x >> 4, tx = threadIdx.x & 15, ms = o.ms;
+    if (4 * ty >= o.RB) return;
+    float4 f = keep ? *(const float4*)(gl + 4 * ty) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < NJ; j++) q.c[0][j] *= f.x, q.c[1][j] *= f.y, q.c[2][j] *= f.z, q.c[3][j] *= f.w;
+    const float* ap = kx + 4 * ty * KRON_DP;
+#pragma unroll 4
+    for (int t = 0; t < L; t += 4) {
+        float4 a[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) a[i] = *(const float4*)(ap + i * KRON_DP + t);
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            float m[NJ];
+            kron_row_ld<NJ>(m, w + (t + s) * ms, tx);
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < NJ; j++) q.c[i][j] += kron_lane4(a[i], s) * m[j];
+        }
+    }
+}
+
+
+
+// Carves a cluster scan's shared memory: the tile `[RB, ms]`, the exchange buffers
+// (two, alternating by chunk), two step vectors, a `[4, 64]` scratch, the v rows,
+// exp of the last G row `[RB]`, then the staged chunk. The forward stages Ts, its E1
+// rows `[64, rs]`, its dims-major E2 and σ of both gate logits; the backward one
+// region its chunk's halves take in turn: Ts, the dims-major E2, σ(β) and dul while
+// it solves, the dout rows and the E3 and E1 rows while it updates. `ClusterTile` in
+// kron/cluster.rs repeats the sum. Returns the floats carved.
+__device__ __forceinline__ int kron_cluster_smem(float* sm, const KronOwn& o, int Lc, bool bwd,
+                                                 KronStage& st, float** M, float** part,
+                                                 float** s1, float** s2, float** red) {
+    int ts = (Lc * Lc + 3) & ~3;
+    *M = sm;
+    *part = *M + o.RB * o.ms;
+    *s1 = *part + 128;
+    *s2 = *s1 + 64;
+    *red = *s2 + 64;
+    st.Vs = *red + 256;
+    st.gl = st.Vs + 64 * o.ms;
+    float* f = st.gl + o.RB;
+    if (!bwd) {
+        st.Ts = f;
+        st.E1 = st.Ts + ts;
+        st.E2 = st.E1 + 64 * o.rs;
+        st.sb = st.E2 + o.RB * KRON_DP;
+        st.sc = st.sb + 64;
+        st.du = nullptr, st.Ds = nullptr, st.E3 = nullptr;
+        return (int)(st.sc + 64 - sm);
+    }
+    st.Ts = f;
+    st.E2 = st.Ts + ts;
+    st.sb = st.E2 + o.RB * KRON_DP;
+    st.du = st.sb + 64;
+    st.sc = nullptr;
+    st.Ds = f;
+    st.E3 = st.Ds + 64 * o.ms;
+    st.E1 = st.E3 + 64 * o.rs;
+    int solve = ts + o.RB * KRON_DP + 128, update = 64 * o.ms + 128 * o.rs;
+    return (int)(f - sm) + max(solve, update);
+}
+
+// Ticket raise of a cluster block for its chunk: KRON_TICKETS over the cluster.
+__device__ __forceinline__ unsigned kron_ticket(int rank, int cl) {
+    return rank == 0 ? KRON_TICKETS + 1 - cl : 1;
+}
+
+// The scalars of a chunk a forward cluster scan block loads a chunk ahead: its row
+// of the chunk's last G row, the reset flag, both gate logits of its step.
+struct KronFwdNext {
+    float gl, fl, bb, bcv;
+};
+
+__device__ __forceinline__ void kron_fwd_next_load(KronFwdNext& a, const float* __restrict__ pk,
+                                                   const float* __restrict__ g,
+                                                   const float* __restrict__ bc, int bh, int b,
+                                                   int h, int c, int B, int T, int H, int dh,
+                                                   int C, const KronOwn& o) {
+    int tid = threadIdx.x, t0 = c * C, L = min(C, T - t0), tl = min(tid, L - 1);
+    long long n = (long long)b * T + t0 + tl;
+    a.gl = pk[kron_pk(3, B * H, bh, T, t0, dh) + (L - 1) * dh + min(o.e0 + tid, dh - 1)];
+    a.fl = g[n * H * dh];
+    a.bb = bc[n * 2 * H + h];
+    a.bcv = bc[n * 2 * H + H + h];
+}
+
+// Stores a chunk's `KronFwdNext` (exp of the G row, σ of the logits) once the
+// `cp.async` groups but the latest N have landed. Returns whether no row of the
+// chunk starts a document. Ends with a barrier.
+template <int N>
+__device__ __forceinline__ bool kron_fwd_next_store(const KronFwdNext& a, const KronStage& st, int L,
+                                                    const KronOwn& o) {
+    int tid = threadIdx.x;
+    if (tid < o.R) st.gl[tid] = __expf(a.gl);
+    if (tid < L) {
+        st.sb[tid] = kron_sigmoid(a.bb);
+        st.sc[tid] = kron_sigmoid(a.bcv);
+    }
+    cp_async_wait<N>();
+    return !__syncthreads_or(tid < L && a.fl <= KRON_RESET);
+}
+
+// The chunk's planes a forward cluster scan block copies into shared memory: its E1
+// columns, its E2 rows (dims-major), the inverse and its v columns, each into a
+// buffer the chunk before has done with, as one `cp.async` group.
+#define KRON_CP_E1 1
+#define KRON_CP_TS 2
+#define KRON_CP_E2V 4
+
+template <int PART>
+__device__ __forceinline__ void kron_fwd_copy(const KronStage& st, const float* __restrict__ pk,
+                                              const float* __restrict__ epk,
+                                              const float* __restrict__ tinv, int bh, int c, int B,
+                                              int T, int H, int dh, int C, const KronOwn& o) {
+    int BH = B * H, nc = (T + C - 1) / C, Lc = min(C, T), t0 = c * C, L = min(C, T - t0);
+    bool v4 = (dh & 3) == 0;
+    if constexpr (PART & KRON_CP_E1)
+        kron_copy_rows(st.E1, o.rs, epk + kron_pk(0, BH, bh, T, t0, dh) + o.e0, dh, L, o.R, v4);
+    if constexpr (PART & KRON_CP_TS)
+        kron_copy_rows(st.Ts, Lc, tinv + ((long long)bh * nc + c) * Lc * Lc, Lc, Lc, Lc, (Lc & 3) == 0);
+    if constexpr (PART & KRON_CP_E2V) {
+        kron_copy_rows(st.E2, KRON_DP, epk + kron_pk(1, BH, bh, T, t0, dh) + o.e0 * L, L, o.R, L,
+                       v4 && (L & 3) == 0);
+        kron_copy_rows(st.Vs, o.ms, pk + kron_pk(2, BH, bh, T, t0, dh) + o.v0, dh, L, o.W, v4);
+    }
+    cp_async_commit();
+}
+
+// `kron_scan_fwd` over a cluster of `cl` blocks per (b, h), each owning a tile of
+// the state (`KronOwn`). The next chunk's planes land by `cp.async` while the
+// current one runs (`kron_fwd_copy`). Grid (B·H·cl), launched with clusters of cl.
+template <int NJ>
 __device__ void kron_scan_fwd_cl_t(const float* __restrict__ pk, const float* __restrict__ epk,
                                    const float* __restrict__ g,
                                    const float* __restrict__ bc, const float* __restrict__ tinv,
                                    const float* s0, float* states, float* s_final,
                                    float* __restrict__ u, float* __restrict__ p,
-                                   unsigned* ready, int B, int T, int H, int dh, int C) {
-    extern __shared__ float sm[];
+                                   unsigned* ready, int cl, int cg, int B, int T, int H, int dh,
+                                   int C) {
+    extern __shared__ __align__(16) float sm[];
     kron_pdl_trigger();
     int rank = kron_cluster_rank();
-    int bh = blockIdx.x / KRON_CLUSTER, b = bh / H, h = bh - b * H;
+    int bh = blockIdx.x / cl, b = bh / H, h = bh - b * H;
     int nc = (T + C - 1) / C, Lc = min(C, T), tid = threadIdx.x;
-    int RB = (dh + KRON_CLUSTER - 1) / KRON_CLUSTER, e0 = min(rank * RB, dh), R = min(RB, dh - e0);
-    long long sz = (long long)dh * dh, own = (long long)e0 * dh;
-    int rn = R * dh;
-    int* seg = (int*)sm;
-    float *S, *sr, *su, *part0;
-    KronStage st = kron_cluster_smem(sm, RB, dh, Lc, false, &S, &sr, &su, &part0);
-    KronAhead<NE, false> ah;
+    KronOwn o = kron_own(rank, cl, dh, cg);
+    long long sz = (long long)dh * dh;
+    KronStage st;
+    float *S, *part, *sr, *y, *red;
+    int n = kron_cluster_smem(sm, o, Lc, false, st, &S, &part, &sr, &y, &red);
+    kron_zero_smem(sm, n);
+    KronFwdNext nx;
+    KronAcc<NJ> acc, bl;
 
-    for (int el = tid; el < rn; el += blockDim.x) S[el] = s0 ? s0[bh * sz + own + el] : 0.0f;
-    kron_ahead_load<NE, false>(ah, pk, epk, g, bc, tinv, nullptr, nullptr, bh, b, h, 0, B, T, H,
-                               dh, C, e0, R);
-    kron_ahead_store<NE, false>(ah, st, seg, min(C, T), Lc, dh, R);
+    kron_tile_io(S, s0 ? (float*)s0 + bh * sz : nullptr, o, dh, true);
+    kron_fwd_copy<KRON_CP_E1 | KRON_CP_TS | KRON_CP_E2V>(st, pk, epk, tinv, bh, 0, B, T, H, dh, C, o);
+    kron_fwd_next_load(nx, pk, g, bc, bh, b, h, 0, B, T, H, dh, C, o);
+    bool keep = kron_fwd_next_store<0>(nx, st, Lc, o);
+    kron_acc_load<NJ>(acc, S, o);
     for (int c = 0; c < nc; c++) {
-        int t0 = c * C, L = min(C, T - t0), last = L - 1;
-        if (c > 0 && states)
-            for (int el = tid; el < rn; el += blockDim.x)
-                states[((long long)bh * (nc - 1) + c - 1) * sz + own + el] = S[el];
-        if (c + 1 < nc)
-            kron_ahead_load<NE, false>(ah, pk, epk, g, bc, tinv, nullptr, nullptr, bh, b, h, c + 1,
-                                       B, T, H, dh, C, e0, R);
+        int t0 = c * C, L = min(C, T - t0);
+        bool more = c + 1 < nc;
+        if (c > 0 && states) kron_tile_io(S, states + ((long long)bh * (nc - 1) + c - 1) * sz, o, dh, false);
+        if (more) kron_fwd_next_load(nx, pk, g, bc, bh, b, h, c + 1, B, T, H, dh, C, o);
 
-        // p_t = (γ_t ⊙ k_t)ᵀ S0 v_t
-        float* part = part0 + (c & 1) * Lc;
-        kron_bilinear<NE>(st.E1, S, st.Vs, kron_vs(dh), L, Lc, R, dh, part);
-        kron_cluster_reduce(part, sr, L);
-        if (tid < L) {
+        // p_t = (γ_t ⊙ k_t)ᵀ S0 v_t, and y = σ(c) - σ(β) ⊙ p
+        float* pc = part + (c & 1) * 64;
+        kron_bilinear_left<NJ, true>(bl, st.E1, S, o);
+        cp_async_wait<0>();
+        __syncthreads();
+        kron_bilinear_right<NJ>(bl, st.Vs, o, pc);
+        kron_cluster_reduce(pc, sr, L, cl);
+        if (more) kron_fwd_copy<KRON_CP_E1>(st, pk, epk, tinv, bh, c + 1, B, T, H, dh, C, o);
+        if (tid < 64) {
             float pv = sr[tid];
-            if (rank == 0) p[(long long)bh * T + t0 + tid] = pv;
-            sr[tid] = kron_sigmoid(st.bcv[tid]) - kron_sigmoid(st.bb[tid]) * pv;
+            if (rank == 0 && tid < L) p[(long long)bh * T + t0 + tid] = pv;
+            y[tid] = tid < L ? st.sc[tid] - st.sb[tid] * pv : 0.0f;
         }
         __syncthreads();
+        // u = Tinv y, and the v rows scaled by it (0 past L)
         {
             int t = tid >> 2, q4 = tid & 3;
             float x = 0.0f;
-            if (t < L)
-                for (int j = q4; j <= t; j += 4) x += st.Ts[t * Lc + j] * sr[j];
+            if ((Lc & 3) == 0) {
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    int j = 4 * (q4 + 4 * k);
+                    if (j < Lc && t < Lc) {
+                        float4 a = *(const float4*)(st.Ts + t * Lc + j), z = *(const float4*)(y + j);
+                        x += a.x * z.x + a.y * z.y + a.z * z.z + a.w * z.w;
+                    }
+                }
+            } else if (t < Lc) {
+                for (int j = q4; j < Lc; j += 4) x += st.Ts[t * Lc + j] * y[j];
+            }
             x = kron_quad_sum(x);
-            if (q4 == 0 && t < L) {
-                su[t] = x;
-                if (rank == 0) u[(long long)bh * T + t0 + t] = x;
+            if (rank == 0 && q4 == 0 && t < L) u[(long long)bh * T + t0 + t] = x;
+            x = t < L ? x : 0.0f;
+            for (int v = 4 * q4; v < o.ms; v += 16) {
+                float4* r = (float4*)(st.Vs + t * o.ms + v);
+                float4 a = *r;
+                *r = make_float4(a.x * x, a.y * x, a.z * x, a.w * x);
             }
         }
         __syncthreads();
-        kron_signal(ready, bh * nc + c);
+        if (more) kron_fwd_copy<KRON_CP_TS>(st, pk, epk, tinv, bh, c + 1, B, T, H, dh, C, o);
+        kron_signal(ready, bh * nc + c, kron_ticket(rank, cl));
 
         // S <- diag(γ_L) S + Σ_t (γ_L/γ_t ⊙ k_t)(u_t v_t)ᵀ
-        constexpr int RT = KronTileRows<NE>::value;
-        KronTile<RT> q = kron_tile<RT>(dh);
-        kron_tile_decayed<RT>(q, S, st.gl, seg[last] == 0, R, dh);
-        kron_tile_rank<RT, false>(q, st.E2, st.Vs, su, nullptr, nullptr, nullptr, kron_vs(dh), L,
-                                  R, dh);
-        kron_tile_store<RT>(q, S, R, dh);
+        kron_acc_update_dims<NJ>(acc, st.gl, keep, st.E2, st.Vs, L, o);
         __syncthreads();
-        if (c + 1 < nc) kron_ahead_store<NE, false>(ah, st, seg, min(C, T - t0 - C), Lc, dh, R);
+        if (more) kron_fwd_copy<KRON_CP_E2V>(st, pk, epk, tinv, bh, c + 1, B, T, H, dh, C, o);
+        kron_acc_store<NJ>(acc, S, o);
+        if (more) keep = kron_fwd_next_store<2>(nx, st, min(C, T - t0 - C), o);
+        else __syncthreads();
     }
-    if (s_final)
-        for (int el = tid; el < rn; el += blockDim.x) s_final[bh * sz + own + el] = S[el];
+    if (s_final) kron_tile_io(S, s_final + bh * sz, o, dh, false);
     kron_cluster_sync();
 }
 
-extern "C" __global__ void __cluster_dims__(KRON_CLUSTER, 1, 1) __launch_bounds__(256)
+// By ceil(CB / 16), the width of a column group.
+extern "C" __global__ void __launch_bounds__(256)
     kron_scan_fwd_cl(const float* __restrict__ pk, const float* __restrict__ epk,
                      const float* __restrict__ g,
                      const float* __restrict__ bc, const float* __restrict__ tinv,
                      const float* s0, float* states, float* s_final, float* __restrict__ u,
-                     float* __restrict__ p, unsigned* ready, int B, int T, int H, int dh, int C) {
-#define KRON_SCAN_FWD(n)                                                                    \
-    case n:                                                                                 \
-        kron_scan_fwd_cl_t<n>(pk, epk, g, bc, tinv, s0, states, s_final, u, p, ready, B, T, H, dh, C); \
+                     float* __restrict__ p, unsigned* ready, int cl, int cg, int B, int T, int H,
+                     int dh, int C) {
+#define KRON_SCAN_FWD(n)                                                                     \
+    case n:                                                                                  \
+        kron_scan_fwd_cl_t<n>(pk, epk, g, bc, tinv, s0, states, s_final, u, p, ready, cl, cg, B, T, \
+                              H, dh, C);                                                     \
         break;
-    switch ((dh + 15) / 16) {
-        KRON_SCAN_FWD(1) KRON_SCAN_FWD(2) KRON_SCAN_FWD(3) KRON_SCAN_FWD(4)
-        KRON_SCAN_FWD(5) KRON_SCAN_FWD(6) KRON_SCAN_FWD(7) KRON_SCAN_FWD(8)
+    switch ((kron_cols(dh, cg) + 15) / 16) {
+        KRON_SCAN_FWD(1) KRON_SCAN_FWD(2) KRON_SCAN_FWD(3) KRON_SCAN_FWD(4) KRON_SCAN_FWD(5)
+        KRON_SCAN_FWD(6) KRON_SCAN_FWD(7) KRON_SCAN_FWD(8) KRON_SCAN_FWD(9) KRON_SCAN_FWD(10)
     }
 #undef KRON_SCAN_FWD
 }
 #endif
-
 
 // The state a chunk starts from: `s0` for the first, else its slot of `states`.
 // Null when it is zero.
@@ -1114,7 +1393,7 @@ __device__ void kron_chunk_out_t(const float* __restrict__ pk, const float* __re
     }
     kron_segments(g, n0, d, L, seg);
     // The scan's u and entry states from here on.
-    kron_await(ready, bh * nc + c, KRON_CLUSTER);
+    kron_await(ready, bh * nc + c, KRON_TICKETS);
     if (tid < 64) su[tid] = tid < L ? u[(long long)bh * T + t0 + tid] : 0.0f;
     __syncthreads();
 
@@ -1236,6 +1515,7 @@ extern "C" __global__ void kron_chunk_out(const float* __restrict__ pk, const fl
     switch ((dh + 15) / 16) {
         KRON_CHUNK_OUT(1) KRON_CHUNK_OUT(2) KRON_CHUNK_OUT(3) KRON_CHUNK_OUT(4)
         KRON_CHUNK_OUT(5) KRON_CHUNK_OUT(6) KRON_CHUNK_OUT(7) KRON_CHUNK_OUT(8)
+        KRON_CHUNK_OUT(9) KRON_CHUNK_OUT(10)
     }
 #undef KRON_CHUNK_OUT
 }
@@ -1344,96 +1624,269 @@ extern "C" __global__ void kron_scan_bwd(const float* __restrict__ pk,
 }
 
 #if MMA_TF32 && __CUDA_ARCH__ >= 900
-// `kron_scan_bwd` over a cluster of KRON_CLUSTER blocks per (b, h), each owning at
-// most 128 / KRON_CLUSTER rows of the state gradient. Grid (B·H·KRON_CLUSTER).
-template <int NE>
+// `kron_scan_bwd` over a cluster of `cl` blocks per (b, h), each owning a tile of
+// the state gradient (`KronOwn`). Grid (B·H·cl), launched with clusters of cl.
+template <int NJ>
 __device__ void kron_scan_bwd_cl_t(const float* __restrict__ pk, const float* __restrict__ epk,
                                    const float* __restrict__ g,
                                    const float* __restrict__ bc, const float* __restrict__ dul,
                                    const float* __restrict__ tinv,
                                    const float* __restrict__ dytil, const float* ds_in,
                                    float* ds0, float* dstates, float* __restrict__ dr,
-                                   unsigned* ready, int B, int T, int H, int dh, int C) {
-    extern __shared__ float sm[];
+                                   unsigned* ready, int cl, int cg, int B, int T, int H, int dh,
+                                   int C) {
+    extern __shared__ __align__(16) float sm[];
     kron_pdl_trigger();
     int rank = kron_cluster_rank();
-    int bh = blockIdx.x / KRON_CLUSTER, b = bh / H, h = bh - b * H;
+    int bh = blockIdx.x / cl, b = bh / H, h = bh - b * H;
     int nc = (T + C - 1) / C, Lc = min(C, T), tid = threadIdx.x;
-    int RB = (dh + KRON_CLUSTER - 1) / KRON_CLUSTER, e0 = min(rank * RB, dh), R = min(RB, dh - e0);
-    long long sz = (long long)dh * dh, own = (long long)e0 * dh;
-    int rn = R * dh;
-    int* seg = (int*)sm;
-    float *dS, *sdu, *sdp, *part0;
-    KronStage st = kron_cluster_smem(sm, RB, dh, Lc, true, &dS, &sdu, &sdp, &part0);
-    KronAhead<NE, true> ah;
+    KronOwn o = kron_own(rank, cl, dh, cg);
+    long long sz = (long long)dh * dh;
+    KronStage st;
+    float *dS, *part, *sdu, *z, *red;
+    int n = kron_cluster_smem(sm, o, Lc, true, st, &dS, &part, &sdu, &z, &red);
+    kron_zero_smem(sm, n);
+    KronAhead<NJ, true> ah;
+    KronAcc<NJ> acc, bl;
 
-    for (int el = tid; el < rn; el += blockDim.x)
-        dS[el] = ds_in ? ds_in[bh * sz + own + el] : 0.0f;
-    kron_ahead_load<NE, true>(ah, pk, epk, g, bc, tinv, dytil, dul, bh, b, h, nc - 1, B, T, H, dh,
-                              C, e0, R);
-    kron_ahead_store<NE, true>(ah, st, seg, T - (nc - 1) * C, Lc, dh, R);
+    kron_tile_io(dS, ds_in ? (float*)ds_in + bh * sz : nullptr, o, dh, true);
+    kron_ahead_load<NJ, true>(ah, pk, epk, g, bc, tinv, dytil, dul, bh, b, h, nc - 1, B, T, H, dh,
+                              C, o);
+    bool keep = kron_ahead_store<NJ, true, KRON_SOLVE>(ah, st, T - (nc - 1) * C, Lc, dh, o);
+    kron_acc_load<NJ>(acc, dS, o);
     for (int c = nc - 1; c >= 0; c--) {
-        int t0 = c * C, L = min(C, T - t0), last = L - 1;
-        if (c < nc - 1)
-            for (int el = tid; el < rn; el += blockDim.x)
-                dstates[((long long)bh * (nc - 1) + c) * sz + own + el] = dS[el];
+        int t0 = c * C, L = min(C, T - t0);
+        if (c < nc - 1) kron_tile_io(dS, dstates + ((long long)bh * (nc - 1) + c) * sz, o, dh, false);
         if (c > 0)
-            kron_ahead_load<NE, true>(ah, pk, epk, g, bc, tinv, dytil, dul, bh, b, h, c - 1, B, T,
-                                      H, dh, C, e0, R);
+            kron_ahead_load<NJ, true, KRON_SOLVE>(ah, pk, epk, g, bc, tinv, dytil, dul, bh, b, h,
+                                                  c - 1, B, T, H, dh, C, o);
 
         // du_t = dul_t + (γ_L/γ_t ⊙ k_t)ᵀ dS v_t
-        float* part = part0 + (c & 1) * Lc;
-        kron_bilinear<NE>(st.E2, dS, st.Vs, kron_vs(dh), L, Lc, R, dh, part);
-        kron_cluster_reduce(part, sdu, L);
+        float* pc = part + (c & 1) * 64;
+        kron_bilinear_left<NJ, false>(bl, st.E2, dS, o);
+        kron_bilinear_right<NJ>(bl, st.Vs, o, pc);
+        kron_cluster_reduce(pc, sdu, L, cl);
+        if (tid < 64) z[tid] = tid < L ? sdu[tid] + st.du[tid] : 0.0f;
+        __syncthreads();
+        // dr = Tinvᵀ du in four parts of 16 steps, then the v rows scaled by
+        // dp = -σ(β) ⊙ dr
         {
-            int t = tid >> 2, q4 = tid & 3;
+            int t = tid & 63, q = tid >> 6;
             float x = 0.0f;
-            if (t < L)
-                for (int s = t + q4; s < L; s += 4) x += st.Ts[s * Lc + t] * (sdu[s] + st.du[s]);
-            x = kron_quad_sum(x);
-            if (q4 == 0 && t < L) {
-                if (rank == 0) dr[(long long)bh * T + t0 + t] = x;
-                sdp[t] = -kron_sigmoid(st.bb[t]) * x;
+            if (t < Lc)
+#pragma unroll 4
+                for (int s = 16 * q; s < min(16 * q + 16, Lc); s++) x += st.Ts[s * Lc + t] * z[s];
+            red[tid] = x;
+            __syncthreads();
+            x = red[t] + red[64 + t] + red[128 + t] + red[192 + t];
+            if (t < L) {
+                if (rank == 0 && q == 0) dr[(long long)bh * T + t0 + t] = x;
+                float dp = -st.sb[t] * x;
+                for (int v = 4 * q; v < o.ms - 4; v += 16) {
+                    float4* r = (float4*)(st.Vs + t * o.ms + v);
+                    float4 a = *r;
+                    *r = make_float4(a.x * dp, a.y * dp, a.z * dp, a.w * dp);
+                }
             }
         }
         __syncthreads();
-        kron_signal(ready, bh * nc + c);
+        kron_signal(ready, bh * nc + c, kron_ticket(rank, cl));
         if (c == 0 && !ds0) break;
+        // The solve's half is read; the update's takes its place.
+        kron_ahead_store<NJ, true, KRON_UPDATE>(ah, st, L, Lc, dh, o);
+        if (c > 0)
+            kron_ahead_load<NJ, true, KRON_UPDATE>(ah, pk, epk, g, bc, tinv, dytil, dul, bh, b, h,
+                                                   c - 1, B, T, H, dh, C, o);
 
         // dS0 = diag(γ_L) dS + Σ_t γ_t ⊙ (q_t dout_tᵀ + dp_t k_t v_tᵀ)
-        constexpr int RT = KronTileRows<NE>::value;
-        KronTile<RT> q = kron_tile<RT>(dh);
-        kron_tile_decayed<RT>(q, dS, st.gl, seg[last] == 0, R, dh);
-        kron_tile_rank<RT, true>(q, st.E3, st.Ds, nullptr, st.E1, st.Vs, sdp, kron_vs(dh), L, R,
-                                 dh);
-        kron_tile_store<RT>(q, dS, R, dh);
+        kron_acc_update<NJ, true>(acc, st.gl, keep, st.E3, st.Ds, st.E1, st.Vs, L, o);
         __syncthreads();
-        if (c > 0) kron_ahead_store<NE, true>(ah, st, seg, C, Lc, dh, R);
+        kron_acc_store<NJ>(acc, dS, o);
+        if (c > 0) keep = kron_ahead_store<NJ, true, KRON_SOLVE>(ah, st, C, Lc, dh, o);
+        else __syncthreads();
     }
-    if (ds0)
-        for (int el = tid; el < rn; el += blockDim.x) ds0[bh * sz + own + el] = dS[el];
+    if (ds0) kron_tile_io(dS, ds0 + bh * sz, o, dh, false);
     kron_cluster_sync();
 }
 
-extern "C" __global__ void __cluster_dims__(KRON_CLUSTER, 1, 1) __launch_bounds__(256)
+// By ceil(CB / 16), the width of a column group.
+extern "C" __global__ void __launch_bounds__(256)
     kron_scan_bwd_cl(const float* __restrict__ pk, const float* __restrict__ epk,
                      const float* __restrict__ g,
                      const float* __restrict__ bc, const float* __restrict__ dul,
                      const float* __restrict__ tinv, const float* __restrict__ dytil,
                      const float* ds_in, float* ds0, float* dstates, float* __restrict__ dr,
-                     unsigned* ready, int B, int T, int H, int dh, int C) {
+                     unsigned* ready, int cl, int cg, int B, int T, int H, int dh, int C) {
 #define KRON_SCAN_BWD(n)                                                                        \
     case n:                                                                                     \
-        kron_scan_bwd_cl_t<n>(pk, epk, g, bc, dul, tinv, dytil, ds_in, ds0, dstates, dr, ready, B, T, \
-                              H, dh, C);                                                        \
+        kron_scan_bwd_cl_t<n>(pk, epk, g, bc, dul, tinv, dytil, ds_in, ds0, dstates, dr, ready, cl, cg, \
+                              B, T, H, dh, C);                                                  \
         break;
-    switch ((dh + 15) / 16) {
-        KRON_SCAN_BWD(1) KRON_SCAN_BWD(2) KRON_SCAN_BWD(3) KRON_SCAN_BWD(4)
-        KRON_SCAN_BWD(5) KRON_SCAN_BWD(6) KRON_SCAN_BWD(7) KRON_SCAN_BWD(8)
+    switch ((kron_cols(dh, cg) + 15) / 16) {
+        KRON_SCAN_BWD(1) KRON_SCAN_BWD(2) KRON_SCAN_BWD(3) KRON_SCAN_BWD(4) KRON_SCAN_BWD(5)
+        KRON_SCAN_BWD(6) KRON_SCAN_BWD(7) KRON_SCAN_BWD(8) KRON_SCAN_BWD(9) KRON_SCAN_BWD(10)
     }
 #undef KRON_SCAN_BWD
 }
 #endif
+
+#if MMA_TF32
+// Dims of the state a slab of `kron_entry_prods` contracts.
+#define KRON_EPV 32
+
+// The products of a chunk's entry state S0 that `kron_bwd_post` reads, for steps t
+// and key dims e: P0[t, e] = Σ_v dout_tv S0[e, v], P1 the same with v_t and
+// P2[t, e] = Σ_v (γ ⊙ k)_tv S0[v, e], γ ⊙ k from the backward's `epk`, into
+// `ep [3, B·H, T, dh]`, zeros where the chunk has no entry state. Grid (B·H, chunks,
+// tiles of 16 NJ dims), 256 threads: thread (ty, tx) owns steps 4 ty + i and the
+// columns `kron_col` of the tile. The state goes by slabs of KRON_EPV dims v,
+// double-buffered: the three row tiles by `cp.async`, S0's columns and rows through
+// registers, zero past the head. With `ready` a chunk waits for its ticket.
+template <int NJ>
+__device__ void kron_entry_prods_t(const float* __restrict__ pk, const float* __restrict__ epk,
+                                   const float* __restrict__ dytil, const float* s0,
+                                   const float* states, float* __restrict__ ep,
+                                   const unsigned* ready, int B, int T, int H, int dh, int C) {
+    extern __shared__ __align__(16) float sm[];
+    const int AS = KRON_EPV + 4, MS = 16 * NJ + 4, KV = KRON_EPV;
+    const int ABUF = 3 * 64 * AS, BBUF = 2 * KV * MS;
+    int nc = gridDim.y, c = blockIdx.y, bh = blockIdx.x, b = bh / H, h = bh - b * H, BH = B * H;
+    int d = H * dh, t0 = c * C, L = min(C, T - t0), tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    int e0 = blockIdx.z * 16 * NJ, W = min(16 * NJ, dh - e0);
+    long long sz = (long long)dh * dh, n0 = (long long)b * T + t0;
+    const float* S = kron_entry(s0, states, bh, c, nc, sz);
+    // Row tiles dout, v, γ ⊙ k, each `[64, AS]`; then S0ᵀ and S0 on the slab, `[KV, MS]`.
+    const float* A[3] = {dytil + n0 * d + h * dh, pk + kron_pk(2, BH, bh, T, t0, dh),
+                         epk + kron_pk(0, BH, bh, T, t0, dh)};
+    const int AST[3] = {d, dh, dh};
+    bool vec = (dh & 3) == 0;
+    int ns = S ? (dh + KV - 1) / KV : 0;
+    float acc[3][4][NJ];
+#pragma unroll
+    for (int p = 0; p < 3; p++)
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < NJ; j++) acc[p][i][j] = 0.0f;
+
+    // S0's slab, four dims a slot q = tid + 256 k: of its columns (S0[e, v] by v) and
+    // rows (S0[v, e] by e) as `put` places them.
+    float bt[3][4], bn[3][4];
+    auto fetch = [&](int v0) {
+        float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < 3; k++) {
+            int q = tid + 256 * k, e = q >> 3, v4 = 4 * (q & 7);
+            int rv = q / (4 * NJ), rc = 4 * (q - rv * (4 * NJ)), vr = v0 + rv;
+            const float* ct = S + (long long)(e0 + e) * dh + v0 + v4;
+            const float* rt = S + (long long)vr * dh + e0 + rc;
+            bool okt = e < W && v0 + v4 < dh, okr = rv < KV && vr < dh && rc < W;
+            if (vec) {
+                kron_f4(bt[k], okt ? *(const float4*)ct : z);
+                kron_f4(bn[k], okr ? *(const float4*)rt : z);
+            } else
+#pragma unroll
+                for (int x = 0; x < 4; x++) {
+                    bt[k][x] = okt && v0 + v4 + x < dh ? ct[x] : 0.0f;
+                    bn[k][x] = okr && rc + x < W ? rt[x] : 0.0f;
+                }
+        }
+    };
+    auto put = [&](float* Bt) {
+        float* Bn = Bt + KV * MS;
+#pragma unroll
+        for (int k = 0; k < 3; k++) {
+            int q = tid + 256 * k, e = q >> 3, v4 = 4 * (q & 7);
+            int rv = q / (4 * NJ), rc = 4 * (q - rv * (4 * NJ));
+            if (e < 16 * NJ)
+#pragma unroll
+                for (int x = 0; x < 4; x++) Bt[(v4 + x) * MS + e] = bt[k][x];
+            if (rv < KV) *(float4*)(Bn + rv * MS + rc) = kron_4f(bn[k]);
+        }
+    };
+    auto copy = [&](float* As, int v0) {
+        int w = min(KV, dh - v0);
+#pragma unroll
+        for (int p = 0; p < 3; p++)
+            kron_copy_rows(As + p * 64 * AS, AS, A[p] + v0, AST[p], L, w, vec && (AST[p] & 3) == 0);
+        cp_async_commit();
+    };
+    float* Ab = sm;
+    float* Bb = sm + 2 * ABUF;
+    // Zeros where the row tiles stop short of a slab: S0's are zero there.
+    kron_zero_smem(sm, 2 * (ABUF + BBUF));
+    kron_await(ready, bh * nc + c, KRON_TICKETS);
+    if (ns > 0) {
+        copy(Ab, 0);
+        fetch(0);
+        put(Bb);
+    }
+    for (int k = 0; k < ns; k++) {
+        cp_async_wait<0>();
+        __syncthreads();
+        float* As = Ab + (k & 1) * ABUF;
+        float* Bt = Bb + (k & 1) * BBUF;
+        float* Bn = Bt + KV * MS;
+        bool more = k + 1 < ns;
+        if (more) {
+            copy(Ab + ((k + 1) & 1) * ABUF, (k + 1) * KV);
+            fetch((k + 1) * KV);
+        }
+        int vk = min(KV, dh - k * KV);
+#pragma unroll 2
+        for (int v = 0; v < vk; v += 4) {
+            float4 a[3][4];
+#pragma unroll
+            for (int p = 0; p < 3; p++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) a[p][i] = *(const float4*)(As + p * 64 * AS + (4 * ty + i) * AS + v);
+#pragma unroll
+            for (int x = 0; x < 4; x++) {
+                float mt[NJ], mn[NJ];
+                kron_row_ld<NJ>(mt, Bt + (v + x) * MS, tx);
+                kron_row_ld<NJ>(mn, Bn + (v + x) * MS, tx);
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < NJ; j++) {
+                        acc[0][i][j] += kron_lane4(a[0][i], x) * mt[j];
+                        acc[1][i][j] += kron_lane4(a[1][i], x) * mt[j];
+                        acc[2][i][j] += kron_lane4(a[2][i], x) * mn[j];
+                    }
+            }
+        }
+        if (more) put(Bb + ((k + 1) & 1) * BBUF);
+    }
+#pragma unroll
+    for (int p = 0; p < 3; p++) {
+        float* o = ep + kron_pk(p, BH, bh, T, t0, dh) + e0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int t = 4 * ty + i;
+            if (t >= L) continue;
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                int e = kron_col<NJ>(j, tx);
+                if (e < W) o[t * dh + e] = acc[p][i][j];
+            }
+        }
+    }
+    if (ready && bh == BH - 1 && c == nc - 1 && blockIdx.z == gridDim.z - 1) kron_pdl_wait();
+}
+
+// By NJ, the width of a tile in sixteens.
+extern "C" __global__ void __launch_bounds__(256)
+    kron_entry_prods(const float* __restrict__ pk, const float* __restrict__ epk,
+                     const float* __restrict__ dytil, const float* s0, const float* states,
+                     float* __restrict__ ep, const unsigned* ready, int nj, int B, int T, int H,
+                     int dh, int C) {
+    kron_pdl_trigger();
+#define KRON_ENTRY_PRODS(n) \
+    case n: kron_entry_prods_t<n>(pk, epk, dytil, s0, states, ep, ready, B, T, H, dh, C); break;
+    switch (nj) { KRON_ENTRY_PRODS(1) KRON_ENTRY_PRODS(2) KRON_ENTRY_PRODS(3) KRON_ENTRY_PRODS(4) KRON_ENTRY_PRODS(5) }
+#undef KRON_ENTRY_PRODS
+}
+#endif // MMA_TF32
 
 // Dims to a block of `kron_bwd_post`, and its threads, one per (step, dim).
 #define KRON_SLAB 16
@@ -1457,20 +1910,6 @@ struct KronTf {
 };
 
 __device__ __forceinline__ KronTf kron_split(float x) { return {x}; }
-
-__device__ __forceinline__ unsigned kron_head(float x) { return __float_as_uint(x) & 0xffffe000u; }
-
-__device__ __forceinline__ unsigned kron_tail(float x) {
-    return __float_as_uint(x - __uint_as_float(kron_head(x)));
-}
-
-__device__ __forceinline__ void kron_mma1(float* d, unsigned a0, unsigned a1, unsigned a2,
-                                          unsigned a3, unsigned b0, unsigned b1) {
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
 
 // d += a·b on a 16x8 tile, contracting 8: a [16, 8] row-major, b [8, 8]. With X3
 // the cross terms of the splits go first, else only the roundings multiply.
@@ -1516,8 +1955,7 @@ __device__ __forceinline__ void kron_frag_a(KronTf* a, int r0, int j0, F at) {
 // and Ak take an exp per pair, a 2 x 2 tile per thread. The inverse inverts the
 // diagonal blocks one warp each, then fills the blocks below them one diagonal at a
 // time.
-template <bool SILU>
-__device__ __forceinline__ void kron_pack_mats_t(
+extern "C" __global__ void __launch_bounds__(256, 2) kron_pack_mats(
     const float* __restrict__ xh, const float* __restrict__ invn, const float* __restrict__ g,
     const float* __restrict__ bc, float* __restrict__ pk, float* __restrict__ epk, int bwd,
     int full, float* __restrict__ mats, float* __restrict__ tinv, int B, int T, int H, int dh, int C) {
@@ -1625,9 +2063,9 @@ __device__ __forceinline__ void kron_pack_mats_t(
             bool ok = r < L && e < dh;
             float gt = ok ? Gf[r * dh + e] : 0.0f, gb = ok ? Gf[(r & ~15) * dh + e] : 0.0f;
             float sb = __expf(gt - gb);
-            fq[it] = kron_act<SILU>(fq[it]) * nq[it];
-            fk[it] = kron_act<SILU>(fk[it]) * nk[it];
-            fv[it] = kron_act<SILU>(fv[it]) * nv[it];
+            fq[it] = kron_silu(fq[it]) * nq[it];
+            fk[it] = kron_silu(fk[it]) * nk[it];
+            fv[it] = kron_silu(fv[it]) * nv[it];
             Pq[r * XS + w] = fq[it] * sb;
             Pk[r * XS + w] = fk[it] * sb;
             Pv[r * XS + w] = fv[it];
@@ -1644,25 +2082,19 @@ __device__ __forceinline__ void kron_pack_mats_t(
             K[at] = fk[it];
             V[at] = fv[it];
             G[at] = gt;
-            bool first = seg[r] == 0, tail = seg[r] == seg[last];
-            if (bwd) {
-                epk[kron_pk(0, BH, bh, T, t0, dh) + at] = first ? __expf(gt) * fk[it] : 0.0f;
-                epk[kron_pk(2, BH, bh, T, t0, dh) + at] = first ? __expf(gt) * fq[it] : 0.0f;
-            } else {
-                epk[kron_pk(1, BH, bh, T, t0, dh) + at] =
-                    tail ? __expf(Gf[last * dh + e] - gt) * fk[it] : 0.0f;
-            }
+            bool first = seg[r] == 0;
+            epk[kron_pk(0, BH, bh, T, t0, dh) + at] = first ? __expf(gt) * fk[it] : 0.0f;
+            if (bwd) epk[kron_pk(2, BH, bh, T, t0, dh) + at] = first ? __expf(gt) * fq[it] : 0.0f;
         }
         __syncthreads();
         // The dims-major plane of `epk`, steps fastest so the stores coalesce.
         {
-            float* out = epk + kron_pk(bwd ? 1 : 0, BH, bh, T, t0, dh);
+            float* out = epk + kron_pk(1, BH, bh, T, t0, dh);
             for (int i = tid; i < ES * 64; i += blockDim.x) {
                 int w = i >> 6, r = i & 63, e = e0 + w;
                 if (r >= L || e >= dh) continue;
                 float4 rd = Rd[r * RS + w];
-                bool keep = bwd ? seg[r] == seg[last] : seg[r] == 0;
-                out[e * L + r] = keep ? __expf(bwd ? Gf[last * dh + e] - rd.z : rd.z) * rd.y : 0.0f;
+                out[e * L + r] = seg[r] == seg[last] ? __expf(Gf[last * dh + e] - rd.z) * rd.y : 0.0f;
             }
         }
         if (e0 + ES < dh) fetch(e0 + ES);
@@ -1805,41 +2237,35 @@ __device__ __forceinline__ void kron_pack_mats_t(
         __syncthreads();
     }
     float* out = tinv + at0;
-    for (int i = tid; i < L * L; i += blockDim.x) {
-        int t = i / L, j = i - t * L;
-        out[t * Lc + j] = (j >> 4) > (t >> 4) ? 0.0f : X[t * W + j];
+    // Zero above the diagonal and past the chunk: the scans sum whole rows.
+    for (int i = tid; i < Lc * Lc; i += blockDim.x) {
+        int t = i / Lc, j = i - t * Lc;
+        out[i] = j > t || t >= L ? 0.0f : X[t * W + j];
     }
 }
 
-KRON_SILU_KERNELS(kron_pack_mats, __launch_bounds__(256, 2),
-                  (const float* __restrict__ xh, const float* __restrict__ invn,
-                   const float* __restrict__ g, const float* __restrict__ bc,
-                   float* __restrict__ pk, float* __restrict__ epk, int bwd, int full,
-                   float* __restrict__ mats, float* __restrict__ tinv, int B, int T, int H, int dh,
-                   int C),
-                  (xh, invn, g, bc, pk, epk, bwd, full, mats, tinv, B, T, H, dh, C))
 
 
 // Every gradient of a chunk, given the state it enters with S0, the gradient wrt the
 // one it ends with dS_L, u, p and dr: wrt the raw q, k, v projections (`xh`, through
-// the activation) into the q/k/v columns of `dxh`, wrt fpre into `dg`, wrt the β and c logits into `dbc`, and each
-// row's share of the a_log gradient into `da [rows, H]`. Grid
-// (B·H, chunks): the pair matrices are staged once, then the dims go 16 at a time,
+// the SiLU) into the q/k/v columns of `dxh`, wrt fpre into `dg`, wrt the β and c
+// logits into `dbc`, and each row's share of the a_log gradient into `da [rows, H]`.
+// Grid (B·H, chunks): the pair matrices are staged once, then the dims go 16 at a time,
 // a warp per 16 steps and 8 dims of a slab. The steps split into blocks of 16; a pair
 // of steps in different blocks factors its decay through the earlier block's last
 // row or the later block's first, exp(G_t - G_j) = exp(G_t - G_r) exp(G_r - G_j)
 // with both factors <= 1, so those pairs are tf32 matrix products. Pairs inside a
-// block take their decay one by one. The state products (S0 dout_t)_e, (S0 v_t)_e,
-// (S0ᵀ (γ_t ⊙ k_t))_e, (dS_L v_t)_e and (dS_Lᵀ (γ_L/γ_t ⊙ k_t))_e are products too,
-// over 16-dim tiles of v loaded one ahead, γ ⊙ k and γ_L/γ ⊙ k from the backward's
-// `epk` (`kron_pack`).
+// block take their decay one by one. The entry state's products (S0 dout_t)_e,
+// (S0 v_t)_e and (S0ᵀ (γ_t ⊙ k_t))_e come from `ep` (`kron_entry_prods`); the final
+// state's (dS_L v_t)_e and (dS_Lᵀ (γ_L/γ_t ⊙ k_t))_e are products here, over 16-dim
+// tiles of v loaded one ahead, γ_L/γ ⊙ k from the backward's `epk` (`kron_pack`).
 #define KRON_YS 20
 #define KRON_PS 24
-template <bool SILU>
-__device__ __forceinline__ void kron_bwd_post_t(
+extern "C" __global__ void __launch_bounds__(KRON_POST_THREADS) kron_bwd_post(
     const float* __restrict__ pk, const float* __restrict__ epk, const float* __restrict__ g,
     const float* __restrict__ bc, const float* __restrict__ mats, const float* __restrict__ vdm,
-    const float* s0, const float* states, const float* ds_in, const float* dstates,
+    const float* __restrict__ ep, const float* s0, const float* states, const float* ds_in,
+    const float* dstates,
     const float* __restrict__ u, const float* __restrict__ p, const float* dr,
     const float* __restrict__ dytil, const float* __restrict__ invn,
     const float* __restrict__ a_log, const float* __restrict__ xh, float* dxh, float* dxo, int obf,
@@ -1862,13 +2288,9 @@ __device__ __forceinline__ void kron_bwd_post_t(
     float* Gp = Dp + PL;
     float* Ej = Gp + PL;          // exp(G_l - G_j), l the last row of j's block
     float* Es = Ej + PL;          // exp(G_s - G_r), r the first row of s's block
-    float* Yd = Qp;               // over the planes: a tile of dout, v, γ ⊙ k,
-    float* Yv = Yd + 64 * YS;     // γ_L/γ ⊙ k, [64, YS], and of S0 and dS_L's rows
-    float* Yg = Yv + 64 * YS;     // and columns on the slab, [16 v, PS]
-    float* Yl = Yg + 64 * YS;
-    float* M0r = Yl + 64 * YS;
-    float* M0c = M0r + 16 * PS;
-    float* M1r = M0c + 16 * PS;
+    float* Yv = Qp;               // over the planes: a tile of v and γ_L/γ ⊙ k,
+    float* Yl = Yv + 64 * YS;     // [64, YS], and of dS_L's rows and columns on the
+    float* M1r = Yl + 64 * YS;    // slab, [16 v, PS]
     float* M1c = M1r + 16 * PS;
     float* xs = Es + PL;          // [4, 16]: the last row's extra G terms per block of rows
     float* dGs = xs + 64;         // dG of the slab, [Lc, 16]
@@ -1938,7 +2360,7 @@ __device__ __forceinline__ void kron_bwd_post_t(
                 Vd[k] = same ? M3[at] : 0.0f;
             }
     // The scan's dr and chunk-end gradients from here on.
-    kron_await(ready, bh * nc + c, KRON_CLUSTER);
+    kron_await(ready, bh * nc + c, KRON_TICKETS);
     for (int t = tid; t < L; t += blockDim.x) {
         su[t] = u[sb + t];
         sdp[t] = -kron_sigmoid(bc[(n0 + t) * 2 * H + h]) * dr[sb + t];
@@ -1958,51 +2380,42 @@ __device__ __forceinline__ void kron_bwd_post_t(
         dbc[i + H] = r * cg * (1.0f - cg);
     }
 
-    // The tile loads: four steps (tid / 16 + 16i) of one dim (tid % 16) of dout, v
-    // and γ ⊙ k, the transposed for γ_L/γ ⊙ k (dims-major in `epk`), and one element
-    // of each state slice.
+    // The tile loads: four steps (tid / 16 + 16i) of one dim (tid % 16) of v, the
+    // transposed for γ_L/γ ⊙ k (dims-major in `epk`), and one element of each slice
+    // of dS_L and of S0's rows (for dS_L · S0).
     int yw = tid & 15, yt = tid >> 4;
-    const float* Eg = epk + kron_pk(0, BH, bh, T, t0, dh);
     const float* El = epk + kron_pk(1, BH, bh, T, t0, dh);
     // With vq the step-major tiles go as float4 over four dims of step tid / 4, and
     // the dims-major one over four steps of dim tid / 16.
     bool vq = (dh & 3) == 0 && (L & 3) == 0 && kron_aligned(pk, 16) && kron_aligned(epk, 16) &&
               kron_aligned(dytil, 16);
     int ft = tid >> 2, fw = (tid & 3) * 4, lv = tid >> 4, lt = (tid & 15) * 4;
-    float pd[4], pv[4], pg[4], pl[4], pm[4];
+    float pv[4], pl[4], pm[3];
     auto fetch = [&](int v0, int e0) {
         if (vq) {
             int v = v0 + fw, at = ft * dh + v;
             bool ok = v < dh && ft < L, okl = v0 + lv < dh && lt < L;
             float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 a = ok ? *(const float4*)(Dy + (long long)ft * d + v) : z;
             float4 b = ok ? *(const float4*)(V + at) : z;
-            float4 c = ok ? *(const float4*)(Eg + at) : z;
             float4 e = okl ? *(const float4*)(El + (v0 + lv) * L + lt) : z;
-            pd[0] = a.x, pd[1] = a.y, pd[2] = a.z, pd[3] = a.w;
             pv[0] = b.x, pv[1] = b.y, pv[2] = b.z, pv[3] = b.w;
-            pg[0] = c.x, pg[1] = c.y, pg[2] = c.z, pg[3] = c.w;
             pl[0] = e.x, pl[1] = e.y, pl[2] = e.z, pl[3] = e.w;
         } else {
             int v = v0 + yw, vt = v0 + yt;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 int t = yt + 16 * i, at = t * dh + v, tw = yw + 16 * i;
-                bool ok = v < dh && t < L;
-                pd[i] = ok ? Dy[(long long)t * d + v] : 0.0f;
-                pv[i] = ok ? V[at] : 0.0f;
-                pg[i] = ok ? Eg[at] : 0.0f;
+                pv[i] = v < dh && t < L ? V[at] : 0.0f;
                 pl[i] = vt < dh && tw < L ? El[vt * L + tw] : 0.0f;
             }
         }
         bool row = v0 + yw < dh && e0 + yt < dh, col = v0 + yt < dh && e0 + yw < dh;
         int ra = (e0 + yt) * dh + v0 + yw, ca = (v0 + yt) * dh + e0 + yw;
         pm[0] = S0 && row ? S0[ra] : 0.0f;
-        pm[1] = S0 && col ? S0[ca] : 0.0f;
-        pm[2] = dSC && row ? dSC[ra] : 0.0f;
-        pm[3] = dSC && col ? dSC[ca] : 0.0f;
+        pm[1] = row ? dSC[ra] : 0.0f;
+        pm[2] = col ? dSC[ca] : 0.0f;
     };
-    bool any = S0 || dSC;
+    bool any = dSC != nullptr;
     if (any) fetch(0, 0);
 
     // The warp's tile: rows r0, r0 + 8 and columns c0, c0 + 1 of its accumulators,
@@ -2017,26 +2430,20 @@ __device__ __forceinline__ void kron_bwd_post_t(
 
         float s0d[4] = {}, s0v[4] = {}, s0k[4] = {}, s1v[4] = {}, s1k[4] = {}, sdot = 0.0f;
         for (int v0 = 0; any && v0 < dh; v0 += 16) {
-            sdot += pm[0] * pm[2];
+            sdot += pm[0] * pm[1];
             if (vq) {
-                *(float4*)(Yd + ft * YS + fw) = make_float4(pd[0], pd[1], pd[2], pd[3]);
                 *(float4*)(Yv + ft * YS + fw) = make_float4(pv[0], pv[1], pv[2], pv[3]);
-                *(float4*)(Yg + ft * YS + fw) = make_float4(pg[0], pg[1], pg[2], pg[3]);
 #pragma unroll
                 for (int i = 0; i < 4; i++) Yl[(lt + i) * YS + lv] = pl[i];
             } else
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
                     int ti = yt + 16 * i, tw = yw + 16 * i;
-                    Yd[ti * YS + yw] = pd[i];
                     Yv[ti * YS + yw] = pv[i];
-                    Yg[ti * YS + yw] = pg[i];
                     Yl[tw * YS + yt] = pl[i];
                 }
-            M0r[yw * PS + yt] = pm[0];
-            M0c[yt * PS + yw] = pm[1];
-            M1r[yw * PS + yt] = pm[2];
-            M1c[yt * PS + yw] = pm[3];
+            M1r[yw * PS + yt] = pm[1];
+            M1c[yt * PS + yw] = pm[2];
             __syncthreads();
             // The next tile, or the next slab's first.
             if (v0 + 16 < dh) fetch(v0 + 16, e0);
@@ -2044,20 +2451,13 @@ __device__ __forceinline__ void kron_bwd_post_t(
             if (live)
 #pragma unroll
                 for (int kk = 0; kk < 16; kk += 8) {
-                    KronTf ad[4], av[4], ag[4], al[4], b0r[2], b0c[2], b1r[2], b1c[2];
+                    KronTf av[4], al[4], b1r[2], b1c[2];
                     auto y = [&](const float* Y) { return [=](int r, int k) { return Y[r * YS + kk + k]; }; };
-                    kron_frag_a(ad, r0, t4, y(Yd));
                     kron_frag_a(av, r0, t4, y(Yv));
-                    kron_frag_a(ag, r0, t4, y(Yg));
                     kron_frag_a(al, r0, t4, y(Yl));
                     int k0 = (kk + t4) * PS + bn, k1 = k0 + 4 * PS;
-                    b0r[0] = kron_split(M0r[k0]), b0r[1] = kron_split(M0r[k1]);
-                    b0c[0] = kron_split(M0c[k0]), b0c[1] = kron_split(M0c[k1]);
                     b1r[0] = kron_split(M1r[k0]), b1r[1] = kron_split(M1r[k1]);
                     b1c[0] = kron_split(M1c[k0]), b1c[1] = kron_split(M1c[k1]);
-                    kron_mma<false>(s0d, ad, b0r);
-                    kron_mma<false>(s0v, av, b0r);
-                    kron_mma<false>(s0k, ag, b0c);
                     kron_mma<false>(s1v, av, b1r);
                     kron_mma<false>(s1k, al, b1c);
                 }
@@ -2066,6 +2466,16 @@ __device__ __forceinline__ void kron_bwd_post_t(
         // dS_L · S0 on the slab's key rows, for the last row's G term.
         sdot = kron_row16_sum(sdot);
         if (any && yw == 0 && e0 + yt < dh) dot[e0 + yt] = sdot;
+        if (S0)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int t = i < 2 ? r0 : r1, e = c0 + (i & 1);
+                if (t >= L || e >= E) continue;
+                long long at = (long long)t * dh + e0 + e;
+                s0d[i] = ep[kron_pk(0, BH, bh, T, t0, dh) + at];
+                s0v[i] = ep[kron_pk(1, BH, bh, T, t0, dh) + at];
+                s0k[i] = ep[kron_pk(2, BH, bh, T, t0, dh) + at];
+            }
 
         // The slab's planes, over the tiles: with vq four dims of step tid / 4.
         if (vq) {
@@ -2342,16 +2752,18 @@ __device__ __forceinline__ void kron_bwd_post_t(
     }
 
     // The norms' backward, d(a / |a|) = (da - â (â · da)) / |a|, on the rows just
-    // written, then through the activation a = act(x) to the raw x in `xh`: a warp per
-    // NR (step, part) rows, four dims to a lane, every row's loads issued before the
-    // first store.
+    // written, then through a = SiLU(x) to the raw x in `xh`: a warp per
+    // NR (step, part) rows, four dims to a lane in passes of 128, every row's loads
+    // issued before the first store.
     const int NR = 4;
-    bool v4 = (dh & 3) == 0 && dh <= 128 && kron_aligned(pk, 16) && kron_aligned(dxh, 16) &&
+    bool v4 = (dh & 3) == 0 && kron_aligned(pk, 16) && kron_aligned(dxh, 16) &&
               kron_aligned(dxo, obf ? 8 : 16) && kron_aligned(xh, 16);
-    for (int r0 = warp * NR; r0 < 3 * L; r0 += nwarp * NR) {
+    int npass = v4 ? (dh + 127) / 128 : 1;
+    for (int r0 = warp * NR; r0 < 3 * L; r0 += nwarp * NR)
+    for (int cp = 0; cp < npass; cp++) {
         float4 xv[NR], dv[NR], rv[NR];
         float iv[NR], dt[NR];
-        int e4 = 4 * lane;
+        int e4 = 128 * cp + 4 * lane;
         bool on = v4 ? e4 < dh : lane < dh;
 #pragma unroll
         for (int u = 0; u < NR; u++) {
@@ -2365,7 +2777,7 @@ __device__ __forceinline__ void kron_bwd_post_t(
                 float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 xv[u] = on ? *(const float4*)(xr + e4) : z;
                 dv[u] = on ? *(const float4*)(dx + e4) : z;
-                rv[u] = on && SILU ? *(const float4*)(xh + ro + e4) : z;
+                rv[u] = on ? *(const float4*)(xh + ro + e4) : z;
             }
         }
 #pragma unroll
@@ -2379,15 +2791,15 @@ __device__ __forceinline__ void kron_bwd_post_t(
             if (v4) {
                 if (on)
                     kron_put4(dxo, at + e4,
-                              make_float4(s * (dv[u].x - xv[u].x * m) * kron_act_grad<SILU>(rv[u].x),
-                                          s * (dv[u].y - xv[u].y * m) * kron_act_grad<SILU>(rv[u].y),
-                                          s * (dv[u].z - xv[u].z * m) * kron_act_grad<SILU>(rv[u].z),
-                                          s * (dv[u].w - xv[u].w * m) * kron_act_grad<SILU>(rv[u].w)),
+                              make_float4(s * (dv[u].x - xv[u].x * m) * kron_silu_grad(rv[u].x),
+                                          s * (dv[u].y - xv[u].y * m) * kron_silu_grad(rv[u].y),
+                                          s * (dv[u].z - xv[u].z * m) * kron_silu_grad(rv[u].z),
+                                          s * (dv[u].w - xv[u].w * m) * kron_silu_grad(rv[u].w)),
                               obf);
             } else {
                 const float* xr = pk + kron_pk(part, BH, bh, T, t0 + t, dh);
                 for (int e = lane; e < dh; e += 32)
-                    kron_put(dxo, at + e, s * (dx[e] - xr[e] * m) * kron_act_grad<SILU>(xh[at + e]), obf);
+                    kron_put(dxo, at + e, s * (dx[e] - xr[e] * m) * kron_silu_grad(xh[at + e]), obf);
             }
         }
     }
@@ -2395,18 +2807,6 @@ __device__ __forceinline__ void kron_bwd_post_t(
     if (ready && bh == BH - 1 && c == 0) kron_pdl_wait();
 }
 
-KRON_SILU_KERNELS(kron_bwd_post, __launch_bounds__(KRON_POST_THREADS),
-                  (const float* __restrict__ pk, const float* __restrict__ epk,
-                   const float* __restrict__ g, const float* __restrict__ bc,
-                   const float* __restrict__ mats, const float* __restrict__ vdm, const float* s0,
-                   const float* states, const float* ds_in, const float* dstates,
-                   const float* __restrict__ u, const float* __restrict__ p, const float* dr,
-                   const float* __restrict__ dytil, const float* __restrict__ invn,
-                   const float* __restrict__ a_log, const float* __restrict__ xh, float* dxh,
-                   float* dxo, int obf, float* __restrict__ dg, float* __restrict__ dbc,
-                   float* __restrict__ da, const unsigned* ready, int B, int T, int H, int dh, int C),
-                  (pk, epk, g, bc, mats, vdm, s0, states, ds_in, dstates, u, p, dr, dytil, invn,
-                   a_log, xh, dxh, dxo, obf, dg, dbc, da, ready, B, T, H, dh, C))
 
 #undef KRON_YS
 #undef KRON_PS

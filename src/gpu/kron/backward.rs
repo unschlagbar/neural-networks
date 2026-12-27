@@ -1,5 +1,6 @@
 use super::args::{
-    ChunkPrepBwd, HcBuf, KronDStates, KronPack, KronProj, KronReadout, KronStates, PostBwd, ScanBwd,
+    ChunkPrepBwd, EntryProds, HcBuf, KronDStates, KronPack, KronProj, KronReadout, KronStates,
+    PostBwd, ScanBwd, ScanStates, ScanTickets,
 };
 use super::saved::KronSaved;
 use super::{KronKernels, KronLstm};
@@ -37,7 +38,7 @@ impl KronLstm {
         let (d, inp) = (self.d, self.input_size);
         let (b, t) = (dy.shape[0], dy.shape[1]);
         let s = self.shape(b, t);
-        let k = KronKernels::new(gpu, s, self.silu);
+        let k = KronKernels::new(gpu, s);
         let n = s.rows();
         assert!(
             n * inp <= dx.capacity(),
@@ -155,6 +156,40 @@ impl KronLstm {
             pack: &pack,
             epk: &epk,
         };
+        // The entry state's products, beside the scan that rebuilds the chunk states
+        // when the frame left them out.
+        let mut ep = cache.temps.get::<f32>(gpu, &[3 * n * d]);
+        let mut rebuilt = ScanTickets(0);
+        let states_t = (dl > 0 && sv.states.is_none()).then(|| {
+            let st = cache.temps.get_chunk::<f32>(gpu, &[dl]);
+            // Its u and p, which the frame has, share one small slot.
+            let up = cache.temps.get_small::<f32>(gpu, &[2 * s.steps()]);
+            let mut u = GTensor::view(gpu, &up.buf, 0, &[s.steps()]);
+            let mut p = GTensor::view(gpu, &up.buf, s.steps(), &[s.steps()]);
+            rebuilt = k.scan_states(ScanStates {
+                proj,
+                pack: packed,
+                tinv,
+                states: KronStates {
+                    entry: sv.s_entry.as_ref(),
+                    chunks: Some(&st),
+                },
+                u: &mut u,
+                p: &mut p,
+            });
+            drop(up);
+            st
+        });
+        k.entry_prods(EntryProds {
+            pack: packed,
+            dytil: &dytil,
+            states: KronStates {
+                entry: sv.s_entry.as_ref(),
+                chunks: sv.states.as_ref().or(states_t.as_deref()),
+            },
+            ep: &mut ep,
+            after: rebuilt,
+        });
         let scanned = k.scan_bwd(ScanBwd {
             proj,
             pack: packed,
@@ -170,9 +205,10 @@ impl KronLstm {
             pack: packed,
             mats,
             vd: &vd,
+            ep: &ep,
             states: KronStates {
                 entry: sv.s_entry.as_ref(),
-                chunks: sv.states.as_ref(),
+                chunks: sv.states.as_ref().or(states_t.as_deref()),
             },
             u: &sv.u,
             p: &sv.p,
@@ -190,7 +226,7 @@ impl KronLstm {
         // The post kernel runs beside the scan, the last reader of dul and the
         // inverses, and is ordered before whatever takes their slots next.
         drop((dul, sc.tinv.take()));
-        drop((pack, epk, vd, dstates, dr));
+        drop((pack, epk, vd, ep, dstates, dr, states_t));
         drop(dytil);
         drop(sc.mats.take());
         self.advance_dstate();

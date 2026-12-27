@@ -6,9 +6,11 @@
 //! producer to finish before exiting, so whatever follows the pair still sees all the
 //! producer wrote. cudarc sets no launch attributes, so these go through
 //! `cuLaunchKernelEx` with the handle [`Kernels::handle`](super::kernels::Kernels::handle)
-//! gives.
+//! gives. The cluster scans go through it too, for their cluster size.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{LazyLock, Mutex};
 
 use cudarc::driver::{DevicePtr, LaunchConfig, sys};
 
@@ -57,7 +59,8 @@ impl Gpu {
     }
 
     /// Launch `f` on the stream, with `dependent` as a programmatic dependent of the
-    /// kernel before it, else in plain stream order.
+    /// kernel before it, else in plain stream order; with `cluster` above 1 in
+    /// clusters of that many blocks.
     ///
     /// # Safety
     /// `args` must match `f`'s parameters in number and type, as for any raw launch,
@@ -69,14 +72,22 @@ impl Gpu {
         cfg: LaunchConfig,
         args: &mut RawArgs,
         dependent: bool,
+        cluster: u32,
         what: &str,
     ) {
         let mut ptrs: Vec<*mut c_void> =
             args.0.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
-        // SAFETY: a zeroed attribute is a valid value of the plain-data union.
-        let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
-        attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-        attr.value.programmaticStreamSerializationAllowed = 1;
+        let mut attrs = Vec::with_capacity(2);
+        if dependent && *ENABLED {
+            // SAFETY: a zeroed attribute is a valid value of the plain-data union.
+            let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+            attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+            attr.value.programmaticStreamSerializationAllowed = 1;
+            attrs.push(attr);
+        }
+        if cluster > 1 {
+            attrs.push(Self::cluster_attr(cluster));
+        }
         let lc = sys::CUlaunchConfig {
             gridDimX: cfg.grid_dim.0,
             gridDimY: cfg.grid_dim.1,
@@ -86,11 +97,51 @@ impl Gpu {
             blockDimZ: cfg.block_dim.2,
             sharedMemBytes: cfg.shared_mem_bytes,
             hStream: self.stream.cu_stream(),
-            attrs: &mut attr,
-            numAttrs: u32::from(dependent && *ENABLED),
+            attrs: attrs.as_mut_ptr(),
+            numAttrs: attrs.len() as u32,
         };
-        // SAFETY: the caller's contract; `ptrs` and `attr` outlive the call.
+        // SAFETY: the caller's contract; `ptrs` and `attrs` outlive the call.
         let r = unsafe { sys::cuLaunchKernelEx(&lc, f, ptrs.as_mut_ptr(), std::ptr::null_mut()) };
         assert_eq!(r, sys::CUresult::CUDA_SUCCESS, "pdl: launching {what}: {r:?}");
+    }
+
+    /// Clusters of `cluster` blocks of `cfg` that can run on the device at once.
+    /// Cached by kernel and launch shape.
+    pub fn max_active_clusters(&self, f: sys::CUfunction, cfg: LaunchConfig, cluster: u32) -> usize {
+        static CACHE: LazyLock<Mutex<HashMap<(usize, u32, u32, u32), usize>>> =
+            LazyLock::new(Default::default);
+        let key = (f as usize, cluster, cfg.block_dim.0, cfg.shared_mem_bytes);
+        if let Some(&n) = CACHE.lock().unwrap().get(&key) {
+            return n;
+        }
+        let mut attr = Self::cluster_attr(cluster);
+        let lc = sys::CUlaunchConfig {
+            gridDimX: cfg.grid_dim.0,
+            gridDimY: 1,
+            gridDimZ: 1,
+            blockDimX: cfg.block_dim.0,
+            blockDimY: cfg.block_dim.1,
+            blockDimZ: cfg.block_dim.2,
+            sharedMemBytes: cfg.shared_mem_bytes,
+            hStream: self.stream.cu_stream(),
+            attrs: &mut attr,
+            numAttrs: 1,
+        };
+        let mut n = 0;
+        // SAFETY: `lc` and `attr` outlive the call, which only reads them.
+        let r = unsafe { sys::cuOccupancyMaxActiveClusters(&mut n, f, &lc) };
+        let n = if r == sys::CUresult::CUDA_SUCCESS { n.max(0) as usize } else { 0 };
+        CACHE.lock().unwrap().insert(key, n);
+        n
+    }
+
+    fn cluster_attr(cluster: u32) -> sys::CUlaunchAttribute {
+        // SAFETY: a zeroed attribute is a valid value of the plain-data union.
+        let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+        attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+        attr.value.clusterDim.x = cluster;
+        attr.value.clusterDim.y = 1;
+        attr.value.clusterDim.z = 1;
+        attr
     }
 }

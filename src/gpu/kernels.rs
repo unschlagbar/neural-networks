@@ -105,9 +105,7 @@ const NAMES: &[&str] = &[
     "masked_softmax_ce",
     "masked_softmax_ce_block",
     "kron_prep_fwd",
-    "kron_prep_fwd_silu",
     "kron_pack",
-    "kron_pack_silu",
     "kron_vd_dul",
     "kron_scan_fwd",
     "kron_scan_bwd",
@@ -115,18 +113,25 @@ const NAMES: &[&str] = &[
     "kron_out_bwd",
 ];
 
+/// Kernels launched through `cuLaunchKernelEx` ([`super::pdl`]), whose driver
+/// handles [`Kernels::handle`] gives: the programmatic dependents and the scans
+/// (the [`CLUSTER_NAMES`] too where they load).
+const PDL_NAMES: &[&str] = &[
+    "kron_chunk_out",
+    "kron_bwd_post",
+    "kron_entry_prods",
+    "kron_scan_fwd",
+    "kron_scan_bwd",
+];
+
 /// Kernels compiled with `MMA_TF32` against the real device arch — the ones that
-/// issue `mma.sync`, which does not exist at NVRTC's default target.
-/// [`MMA_NAMES`] kernels launched as programmatic dependents ([`super::pdl`]), whose
-/// driver handles [`Kernels::handle`] gives.
-const PDL_NAMES: &[&str] = &["kron_chunk_out", "kron_bwd_post", "kron_bwd_post_silu"];
+/// issue `mma.sync` or `cp.async`, which do not exist at NVRTC's default target.
 
 const MMA_NAMES: &[&str] = &[
     "kron_pack_mats",
-    "kron_pack_mats_silu",
     "kron_chunk_out",
     "kron_bwd_post",
-    "kron_bwd_post_silu",
+    "kron_entry_prods",
     "mlstm_fw_dC_scan",
     "mlstm_fw_parallel",
     "mlstm_bw_dC_scan",
@@ -394,6 +399,10 @@ impl Kernels {
                 format!("--gpu-architecture=compute_{major}{minor}"),
                 "-DMMA_TF32=1".to_string(),
             ];
+            // Source lines for a profiler's per-line counters.
+            if std::env::var_os("KERNEL_LINEINFO").is_some() {
+                options.push("--generate-line-info".to_string());
+            }
             if slab_bf16 {
                 let inc = inc.as_ref().expect("slab_bf16 implies an include dir");
                 options.push("-DSLAB_BF16=1".to_string());
@@ -422,6 +431,7 @@ impl Kernels {
                     let f = module
                         .load_function(name)
                         .map_err(|e| format!("load_function {name} failed: {e:?}"))?;
+                    handles.insert(name, Handle::of(ctx, &f)?);
                     funcs.insert(name, f);
                 }
             }

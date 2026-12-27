@@ -55,13 +55,13 @@ impl StageBuilder<'_> {
                 up,
                 MLstm::new_rand(gpu, width, width, heads, dqk),
             )),
-            (BlockKind::KronLstm { heads, silu }, resid) => {
+            (BlockKind::KronLstm { heads }, resid) => {
                 let scale = resid.unwrap_or(1.0);
                 Box::new(Block::from_cell_scaled(
                     gpu,
                     width,
                     up,
-                    KronLstm::new_rand(gpu, width, width, heads, scale, silu),
+                    KronLstm::new_rand(gpu, width, width, heads, scale),
                     scale,
                 ))
             }

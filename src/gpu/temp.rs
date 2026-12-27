@@ -9,9 +9,9 @@ use super::{GTensor, Gpu};
 
 /// How many slots the cache holds. The deepest nesting is a recomputing KronLSTM
 /// backward's scan (`KronLstm::backward_saved`): the rebuilt `xh`, pair matrices and
-/// inverses, `g`, `dxh`, `dytil`, `dg`, `vd`, `pack` and `epk`, under the two its
-/// block holds.
-pub const SLOTS: usize = 12;
+/// inverses, `g`, `dxh`, `dytil`, `dg`, `vd`, `pack`, `epk` and the entry state's
+/// products `ep`, under the two its block holds.
+pub const SLOTS: usize = 13;
 
 /// How many **small** slots the cache holds.
 pub const SMALL_SLOTS: usize = 4;

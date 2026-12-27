@@ -120,7 +120,7 @@ impl KronLstm {
             "KronLstm::forward — output shape"
         );
         let s = self.shape(batch, t);
-        let k = KronKernels::new(gpu, s, self.silu);
+        let k = KronKernels::new(gpu, s);
         let rows = s.rows();
 
         let mut sc = self.scratch(gpu, sv, s, cache);
@@ -159,6 +159,9 @@ impl KronLstm {
             None
         };
         let mut hc = HcBuf::new(gpu, &cache.temps, rows, d, self.lin_out.is_bf16());
+        // The chunk states the readout reads, when the frame leaves them out.
+        let dl = s.saved_states();
+        let states_t = (dl > 0 && sv.states.is_none()).then(|| cache.temps.get_chunk::<f32>(gpu, &[dl]));
         let proj = KronProj {
             xh,
             invn: &sv.invn,
@@ -168,7 +171,7 @@ impl KronLstm {
         let r = Recurrence {
             states: KronStates {
                 entry: sv.s_entry.as_ref(),
-                chunks: sv.states.as_ref(),
+                chunks: sv.states.as_ref().or(states_t.as_deref()),
             },
             fin: fin.as_ref(),
             mats: sv.mats.or_scratch(sc.mats.as_deref_mut()),
@@ -179,7 +182,7 @@ impl KronLstm {
             hc: &mut hc,
         };
         self.recurrence(&k, proj, r, cache);
-        drop(g);
+        drop((g, states_t));
         if self.carry {
             self.carry_state = fin;
         }

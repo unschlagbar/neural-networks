@@ -25,6 +25,7 @@
 pub mod args;
 mod backward;
 mod cell;
+mod cluster;
 mod forward;
 pub mod launch;
 pub mod saved;
@@ -45,9 +46,9 @@ use crate::tensor::Tensor;
 /// Steps per chunk of the chunkwise kernels; a sequence's only serial work is the
 /// hand-over between its chunks.
 pub const KRON_CHUNK: usize = 64;
-/// Widest head the kernels take: the scan holds a `dh x dh` state and a chunk of
-/// keys in shared memory.
-pub const KRON_MAX_DH: usize = 128;
+/// Widest head the kernels take (`KRON_MAX_DH` in `kron.cu`): `kron_chunk_out` is
+/// specialized up to it, and a cluster scan block holds at most 160 columns.
+pub const KRON_MAX_DH: usize = 160;
 /// The log decay marking a document's first row (`KRON_RESET` in `kron.cu` is the
 /// test): the kernels cut the chunk into segments there.
 const DOC_RESET_LOGDECAY: f32 = -1e30;
@@ -59,9 +60,6 @@ pub struct KronLstm {
     pub d: usize,
     pub heads: usize,
     pub dh: usize,
-    /// SiLU on q, k, v before their L2 norm, as the reference layer; off for
-    /// checkpoints trained without it (see `BlockKind::KronLstm`).
-    pub silu: bool,
     pub(in crate::gpu) lin_qkvo: Linear,
     pub(in crate::gpu) lin_bc: Linear,
     pub(in crate::gpu) lin_f1: Linear,
@@ -100,16 +98,8 @@ impl KronLstm {
     /// A freshly initialized cell, after `reset_gate_parameters` in the reference:
     /// `a ~ U(0, 16)`, `dt_bias = softplus⁻¹(dt)` with `dt` log-uniform in
     /// `[1e-3, 1e-1]`, and an output gate starting open (zero weight, bias 3).
-    /// `out_scale` multiplies `lin_out`'s init (the backbone's depth scaling); `silu`
-    /// is [`KronLstm::silu`].
-    pub fn new_rand(
-        gpu: &Gpu,
-        input_size: usize,
-        d: usize,
-        heads: usize,
-        out_scale: f32,
-        silu: bool,
-    ) -> Self {
+    /// `out_scale` multiplies `lin_out`'s init (the backbone's depth scaling).
+    pub fn new_rand(gpu: &Gpu, input_size: usize, d: usize, heads: usize, out_scale: f32) -> Self {
         assert!(
             d.is_multiple_of(heads),
             "KronLSTM: width {d} not divisible by {heads} heads"
@@ -157,7 +147,6 @@ impl KronLstm {
             d,
             heads,
             dh,
-            silu,
             lin_qkvo: Linear::from_parts(gpu, &wqkvo, &bqkvo),
             lin_bc: Linear::from_parts(
                 gpu,

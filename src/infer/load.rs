@@ -50,9 +50,7 @@ impl Load {
                 out: self.linear(h, h)?,
                 gamma: self.next(&[h])?,
             }),
-            BlockKind::KronLstm { heads, silu } => {
-                Cell::K(KronLstm::read(h, heads, silu, &mut |d| self.next(d))?)
-            }
+            BlockKind::KronLstm { heads } => Cell::K(KronLstm::read(h, heads, &mut |d| self.next(d))?),
         };
         Ok(Block {
             norm1,

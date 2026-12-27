@@ -224,38 +224,28 @@ impl ParamArena {
         }
         // Stable sort: the layout is a function of the traversal order alone.
         slots.sort_by_key(|s| s.kind);
-        let count = |k: ParamKind| -> usize {
-            slots
-                .iter()
-                .filter(|s| s.kind == k)
-                .map(|s| s.param.len())
-                .sum()
-        };
-        let total = count(ParamKind::Decay) + count(ParamKind::NoDecay) + count(ParamKind::Frozen);
+        let layout = ArenaLayout::of(&slots);
+        assert!(layout.total > 0, "ParamArena::bind on a model with no parameters");
         let (decay_end, step_end) = match train {
-            true => {
-                let decay_end = count(ParamKind::Decay);
-                (decay_end, decay_end + count(ParamKind::NoDecay))
-            }
+            true => (layout.decay_end, layout.step_end),
             false => (0, 0),
         };
-        assert!(total > 0, "ParamArena::bind on a model with no parameters");
 
         for s in slots.iter_mut() {
             *s.grad = GTensor::unbacked(gpu);
         }
-        let param = Self::pack(gpu, &mut slots, total, 0);
+        let param = Self::pack(gpu, &mut slots, &layout, 0);
         gpu.trim_pool();
         let grad = match train {
-            true => Self::pack(gpu, &mut slots, total, 1),
+            true => Self::pack(gpu, &mut slots, &layout, 1),
             false => gpu.stream.alloc_zeros::<f32>(1).expect("param arena alloc"),
         };
         // SAFETY: written before any read — every slot is repointed into it below.
         let dummy = unsafe { gpu.stream.alloc::<f32>(1) }.expect("arena dummy alloc");
         let signed_map = Moments::upload_map(gpu, true);
         let unsigned_map = Moments::upload_map(gpu, false);
-        let (m, m_scale) = Self::pack_q8(gpu, &mut slots, step_end, 2, &signed_map, &dummy);
-        let (v, v_scale) = Self::pack_q8(gpu, &mut slots, step_end, 3, &unsigned_map, &dummy);
+        let (m, m_scale) = Self::pack_q8(gpu, &mut slots, &layout, step_end, 2, &signed_map, &dummy);
+        let (v, v_scale) = Self::pack_q8(gpu, &mut slots, &layout, step_end, 3, &unsigned_map, &dummy);
         let moments = Moments {
             m,
             v,
@@ -513,21 +503,153 @@ impl GradNorm {
     }
 }
 
+/// Where each slot's tensor sits in the arena buffers. Every tensor starts on a
+/// [`QBLOCK`] boundary, so no 8-bit moment range spans two tensors: each is quantized
+/// against its own absmax, not a neighbour's. The gaps are zero in every buffer and
+/// stay zero under AdamW (no gradient, so no moment and no step, and decay of 0).
+struct ArenaLayout {
+    /// Element offset of each slot's tensor, in slot order.
+    offsets: Vec<usize>,
+    /// Where the first slot that is not weight-decayed starts.
+    decay_end: usize,
+    /// Where the first frozen slot starts.
+    step_end: usize,
+    /// Elements every buffer holds.
+    total: usize,
+}
+
+impl ArenaLayout {
+    /// The layout of `slots`, already sorted by kind.
+    fn of(slots: &[ParamSlot<'_>]) -> Self {
+        let mut offsets = Vec::with_capacity(slots.len());
+        let mut end: usize = 0;
+        let (mut decay_end, mut step_end) = (None, None);
+        for s in slots {
+            let at = end.next_multiple_of(QBLOCK);
+            if s.kind != ParamKind::Decay {
+                decay_end.get_or_insert(at);
+            }
+            if s.kind == ParamKind::Frozen {
+                step_end.get_or_insert(at);
+            }
+            offsets.push(at);
+            end = at + s.param.len();
+        }
+        Self {
+            offsets,
+            decay_end: decay_end.unwrap_or(end),
+            step_end: step_end.unwrap_or(end),
+            total: end,
+        }
+    }
+}
+
+/// Streams one moment role, in arena order, into its byte arena: elements are staged
+/// as f32 and each full window quantized in one launch.
+struct MomentStager<'g> {
+    gpu: &'g Gpu,
+    map: &'g CudaSlice<f32>,
+    q: CudaSlice<u8>,
+    scale: CudaSlice<f32>,
+    stage: CudaSlice<f32>,
+    /// Arena offset of `stage[0]`.
+    base: usize,
+    filled: usize,
+    /// Elements the byte arena holds.
+    upto: usize,
+}
+
+impl<'g> MomentStager<'g> {
+    /// Staging window, 8 MB of f32. A whole number of quantization ranges, so a
+    /// window boundary is never a range boundary.
+    const STAGE: usize = 1 << 21;
+
+    fn new(gpu: &'g Gpu, map: &'g CudaSlice<f32>, upto: usize) -> Self {
+        // SAFETY: every element below `upto` is written by the quantize launches; the
+        // partial tail of the last range is never read (the kernel bounds on `n`).
+        let q = unsafe { gpu.stream.alloc::<u8>(upto.max(1)) }.expect("moment arena alloc");
+        let scale = gpu
+            .stream
+            .alloc_zeros::<f32>(upto.div_ceil(QBLOCK).max(1))
+            .expect("moment scale alloc");
+        // SAFETY: only the `filled` prefix each launch reads is ever copied into.
+        let stage = unsafe { gpu.stream.alloc::<f32>(upto.clamp(1, Self::STAGE)) }
+            .expect("moment staging alloc");
+        Self {
+            gpu,
+            map,
+            q,
+            scale,
+            stage,
+            base: 0,
+            filled: 0,
+            upto,
+        }
+    }
+
+    /// Arena offset of the next element.
+    fn pos(&self) -> usize {
+        self.base + self.filled
+    }
+
+    /// Append `len` elements: the start of `src`, or zeros without one.
+    fn push(&mut self, src: Option<&GTensor<f32>>, len: usize) {
+        let mut done = 0;
+        while done < len {
+            let take = (self.stage.len() - self.filled).min(len - done);
+            let mut dst = self.stage.slice_mut(self.filled..self.filled + take);
+            match src {
+                Some(t) => self.gpu.stream.memcpy_dtod(&t.buf.slice(done..done + take), &mut dst),
+                None => self.gpu.stream.memset_zeros(&mut dst),
+            }
+            .expect("moment staging copy");
+            self.filled += take;
+            done += take;
+            if self.filled == self.stage.len() {
+                self.flush();
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let f = self.gpu.kernels.get("quantize_blockwise");
+        let (base, filled) = (self.base, self.filled);
+        let n = filled as i32;
+        let mut qw = self.q.slice_mut(base..base + filled);
+        let mut sw = self.scale.slice_mut(base / QBLOCK..(base + filled).div_ceil(QBLOCK));
+        let mut lb = self.gpu.stream.launch_builder(&f);
+        lb.arg(&self.stage).arg(&mut qw).arg(&mut sw).arg(self.map).arg(&n);
+        unsafe { lb.launch(Moments::launch_cfg(filled)) }.expect("quantize_blockwise");
+        self.base += filled;
+        self.filled = 0;
+    }
+
+    /// Zero-fill to `upto`, quantize what is staged, and hand back the bytes and scales.
+    fn finish(mut self) -> (CudaSlice<u8>, CudaSlice<f32>) {
+        self.push(None, self.upto - self.pos());
+        if self.filled > 0 {
+            self.flush();
+        }
+        assert_eq!(self.base, self.upto, "packed {} moment elements, expected {}", self.base, self.upto);
+        (self.q, self.scale)
+    }
+}
+
 impl ParamArena {
-    /// Allocate one arena buffer and move every slot's tensor for `role` into it, in
-    /// slot order. Each tensor is copied and then re-pointed at its window, which drops
-    /// the allocation it came from.
-    fn pack(gpu: &Gpu, slots: &mut [ParamSlot<'_>], total: usize, role: usize) -> CudaSlice<f32> {
-        let mut base = if role == 0 {
-            // SAFETY: every element is written by the copies below before any read.
-            unsafe { gpu.stream.alloc::<f32>(total) }.expect("param arena alloc")
-        } else {
-            gpu.stream
-                .alloc_zeros::<f32>(total)
-                .expect("param arena alloc")
-        };
-        let mut off = 0;
-        for s in slots.iter_mut() {
+    /// Allocate one arena buffer and move every slot's tensor for `role` into it at
+    /// its [`ArenaLayout`] offset. Each tensor is copied and then re-pointed at its
+    /// window, which drops the allocation it came from.
+    fn pack(
+        gpu: &Gpu,
+        slots: &mut [ParamSlot<'_>],
+        layout: &ArenaLayout,
+        role: usize,
+    ) -> CudaSlice<f32> {
+        let mut base = gpu
+            .stream
+            .alloc_zeros::<f32>(layout.total)
+            .expect("param arena alloc");
+        for (s, &off) in slots.iter_mut().zip(&layout.offsets) {
             let n = s.param.len();
             let dims = s.param.dims().to_vec();
             let t = s.role_mut(role);
@@ -537,87 +659,34 @@ impl ParamArena {
                     .expect("arena copy");
             }
             *t = GTensor::view(gpu, &base, off, &dims);
-            off += n;
         }
         base
     }
 
-    /// Quantize every slot's tensor for `role` into one byte-per-element arena, in slot
-    /// order, and repoint the tensor at the shared dummy.
+    /// Quantize every slot's tensor for `role` below `upto` into one byte-per-element
+    /// arena at its [`ArenaLayout`] offset, and repoint the tensor at the shared dummy.
     fn pack_q8(
         gpu: &Gpu,
         slots: &mut [ParamSlot<'_>],
+        layout: &ArenaLayout,
         upto: usize,
         role: usize,
         map: &CudaSlice<f32>,
         dummy: &CudaSlice<f32>,
     ) -> (CudaSlice<u8>, CudaSlice<f32>) {
-        /// Staging window, 8 MB of f32. A whole number of quantization ranges, so a
-        /// window boundary is never a range boundary.
-        const STAGE: usize = 1 << 21;
-
-        // SAFETY: every element below `upto` is written by the quantize launches; the
-        // partial tail of the last range is never read (the kernel bounds on `n`).
-        let mut q = unsafe { gpu.stream.alloc::<u8>(upto.max(1)) }.expect("moment arena alloc");
-        let mut scale = gpu
-            .stream
-            .alloc_zeros::<f32>(upto.div_ceil(QBLOCK).max(1))
-            .expect("moment scale alloc");
-        let stage_len = upto.clamp(1, STAGE);
-        // SAFETY: only the `filled` prefix each launch reads is ever copied into.
-        let mut stage = unsafe { gpu.stream.alloc::<f32>(stage_len) }.expect("moment staging alloc");
-
-        let mut base = 0; // arena element offset of stage[0]
-        let mut filled = 0;
-        let flush = |gpu: &Gpu,
-                     stage: &CudaSlice<f32>,
-                     q: &mut CudaSlice<u8>,
-                     scale: &mut CudaSlice<f32>,
-                     base: usize,
-                     filled: usize| {
-            let f = gpu.kernels.get("quantize_blockwise");
-            let n = filled as i32;
-            let mut qw = q.slice_mut(base..base + filled);
-            let mut sw = scale.slice_mut(base / QBLOCK..(base + filled).div_ceil(QBLOCK));
-            let mut lb = gpu.stream.launch_builder(&f);
-            lb.arg(stage).arg(&mut qw).arg(&mut sw).arg(map).arg(&n);
-            unsafe { lb.launch(Moments::launch_cfg(filled)) }.expect("quantize_blockwise");
-        };
-
-        for s in slots.iter_mut() {
+        let mut stager = MomentStager::new(gpu, map, upto);
+        for (s, &off) in slots.iter_mut().zip(&layout.offsets) {
             let n = s.param.len();
             let t = s.role_mut(role);
-            if base + filled < upto {
-                let mut done = 0;
-                while done < n {
-                    let take = (stage_len - filled).min(n - done);
-                    let mut dst = stage.slice_mut(filled..filled + take);
-                    if t.is_empty() {
-                        // Unmaterialized: the moment is at its zero init.
-                        gpu.stream.memset_zeros(&mut dst)
-                    } else {
-                        gpu.stream
-                            .memcpy_dtod(&t.buf.slice(done..done + take), &mut dst)
-                    }
-                    .expect("moment staging copy");
-                    filled += take;
-                    done += take;
-                    if filled == stage_len {
-                        flush(gpu, &stage, &mut q, &mut scale, base, filled);
-                        base += filled;
-                        filled = 0;
-                    }
-                }
+            if off < upto {
+                stager.push(None, off - stager.pos());
+                // Unmaterialized: the moment is at its zero init.
+                stager.push((!t.is_empty()).then_some(&*t), n);
             }
             // Drops the tensor's own allocation, which the staged copy has consumed.
             *t = GTensor::view(gpu, dummy, 0, &[1]);
         }
-        if filled > 0 {
-            flush(gpu, &stage, &mut q, &mut scale, base, filled);
-            base += filled;
-        }
-        assert_eq!(base, upto, "packed {base} moment elements, expected {upto}");
-        (q, scale)
+        stager.finish()
     }
 }
 

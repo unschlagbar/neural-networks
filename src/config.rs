@@ -20,14 +20,14 @@ pub const MAX_WINDOW_TOKENS: usize = WORDS_PER_SEQ * 7;
 
 // Training schedule
 
-pub const LR: f32 = 2e-4;
+pub const LR: f32 = 1e-4;
 // WSD schedule: warmup, then `LR` held until a cooldown is branched off a
 // checkpoint. Warmup counts *windows* (data seen), not optimizer steps, so
 // BATCH_SIZE does not reshape the curve over the corpus.
 pub const WARMUP_WINDOWS: usize = 1000;
 // Windows accumulated per optimizer step. AdamW is scale-invariant (up to eps),
 // so summed grads need no rescale.
-pub const BATCH_SIZE: usize = 16;
+pub const BATCH_SIZE: usize = 8;
 // Windows over which a resumed GPU pretraining run ramps its rate up again from 0.
 // Checkpoints carry no AdamW moments; see `LrSchedule::rewarm_windows`.
 pub const RESUME_WARMUP_WINDOWS: usize = 1000;
@@ -85,8 +85,8 @@ pub const LOGIT_SOFTCAP: f32 = 30.0;
 
 /// Number of backbone blocks in the hierarchical word model.
 pub const WORD_BLOCKS: usize = 46;
-/// Backbone heads; a KronLSTM head is at most `gpu::kron::KRON_MAX_DH` (128) wide.
-pub const WORD_HEADS: usize = 16;
+/// Backbone heads; a KronLSTM head is at most `gpu::kron::KRON_MAX_DH` (160) wide.
+pub const WORD_HEADS: usize = 8;
 /// GPU pretraining builds the backbone from KronLSTM blocks instead of mLSTM.
 pub const KRON_BACKBONE: bool = true;
 
@@ -136,7 +136,7 @@ pub const PARQUET_LANGUAGE_COLUMN: &str = "language";
 /// writing into the empty mount directory.
 pub const MODEL_DIR: &str = "/run/media/erik/fine/model";
 
-pub const TRAIN_DATA: &str = "data/mix/pretrain_v2";
+pub const TRAIN_DATA: &str = "/run/media/erik/fine/mix/pretrain_v4_q1";
 pub const VAL_DATA: &str = "data/mix/val_fineweb/val.txt";
 /// LAMBADA, the OpenAI test split (`EleutherAI/lambada_openai`): one `{"text": …}` per line.
 pub const LAMBADA_DATA: &str = "/run/media/erik/fine/eval/lambada/lambada_test_en.jsonl";

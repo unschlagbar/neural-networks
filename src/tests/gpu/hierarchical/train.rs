@@ -40,15 +40,8 @@ fn memorizes_and_checkpoints(kron: bool) {
     let mut layout = Layout::standard(&cfg);
     layout.backbone[0] = BlockKind::SLstm;
     if kron {
-        // Both tags: with and without the SiLU on q, k, v.
-        layout.backbone[1] = BlockKind::KronLstm {
-            heads: cfg.heads,
-            silu: true,
-        };
-        layout.decoder[0] = BlockKind::KronLstm {
-            heads: crate::checkpoint::CHAR_HEADS,
-            silu: false,
-        };
+        layout.backbone[1] = BlockKind::KronLstm { heads: cfg.heads };
+        layout.decoder[0] = BlockKind::KronLstm { heads: crate::checkpoint::CHAR_HEADS };
     }
     let mut model = Hierarchical::with_layout(&gpu, cfg, layout);
 

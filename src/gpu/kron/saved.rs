@@ -25,7 +25,8 @@ pub struct KronSaved {
     /// `[BH, T]`.
     pub(super) u: GTensor<f32>,
     pub(super) p: GTensor<f32>,
-    /// Chunk-entry states past the first.
+    /// Chunk-entry states past the first, unless the backward scans for them again
+    /// (see [`KronLstm::rebuilds_states`]).
     pub(super) states: Option<GTensor<f32>>,
     /// The state the call started from, when it continues a previous one.
     pub(super) s_entry: Option<GTensor<f32>>,
@@ -77,11 +78,19 @@ impl KronLstm {
             ytil: f.f32(gpu, &[rows, d]),
             u: f.f32(gpu, &[s.steps()]),
             p: f.f32(gpu, &[s.steps()]),
-            states: (s.saved_states() > 0).then(|| f.f32(gpu, &[s.saved_states()])),
+            states: (s.saved_states() > 0 && !self.rebuilds_states(gpu))
+                .then(|| f.f32(gpu, &[s.saved_states()])),
             s_entry: self.carry.then(|| f.f32(gpu, &[s.bh() * s.state()])),
             mats: keep.then(|| f.f32(gpu, &[s.mats_len()])),
             tinv: keep.then(|| f.f32(gpu, &[s.tinv_len()])),
         }
+    }
+
+    /// Whether the frame leaves the chunk states out for the backward to scan for
+    /// again: with `recompute`, where the cluster scan runs. They are most of an
+    /// offloaded frame at wide heads, and the scan costs less than their transfers.
+    pub(super) fn rebuilds_states(&self, gpu: &Gpu) -> bool {
+        self.recompute && super::KronKernels::has_state_rebuild(gpu)
     }
 
     /// Pool temporaries for the tensors `sv` leaves out, but for `fpre`.
