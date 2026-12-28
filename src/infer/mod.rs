@@ -5,6 +5,7 @@ pub mod audio_sample;
 pub(crate) mod layers;
 mod load;
 mod nucleus;
+mod scratch;
 pub mod sampling;
 
 use std::io;
@@ -14,9 +15,10 @@ use crate::checkpoint::{self, ModelCfg, Seen};
 use crate::segment;
 use crate::tokenizer_utf8::{BYTE_TOKENS, TOOL_CLOSE_TOKEN, TOOL_OPEN_TOKEN, Utf8Tokenizer};
 
-use layers::{Block, Linear, RmsRows, State};
+use layers::{Linear, RmsRows, Stage};
 use load::Load;
 pub use nucleus::Nucleus;
+use scratch::Scratch;
 
 /// Words encoded together; bounds the encoder's per-row state.
 const ENCODE_BATCH: usize = 64;
@@ -42,17 +44,22 @@ pub struct Hierarchical {
     tokenizer: Utf8Tokenizer,
     /// tied char table `[vocab, hc]`
     table: Vec<f32>,
-    encoder: Vec<Block>,
+    encoder: Stage,
     bb_front: Linear,
-    backbone: Vec<Block>,
+    backbone: Stage,
     bb_back: Linear,
-    decoder: Vec<Block>,
+    decoder: Stage,
     dec_norm: Vec<f32>,
     head: Linear,
-    bb_state: Vec<State>,
     /// The next word's first decoder input: the backbone's output for the last
     /// word it read.
     ctx: Vec<f32>,
+    /// One row in the backbone, and one in the decoder.
+    bb_x: Vec<f32>,
+    dec_x: Vec<f32>,
+    /// The last decoder step's capped logits.
+    logits: Vec<f32>,
+    scratch: Scratch,
 }
 
 impl Hierarchical {
@@ -92,7 +99,6 @@ impl Hierarchical {
         let head = l.linear(hc, cfg.vocab)?;
         l.r.finish()
             .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
-        let bb_state = backbone.iter().map(|b| b.state(1)).collect();
         Ok(Self {
             cfg,
             step: step as usize,
@@ -107,8 +113,11 @@ impl Hierarchical {
             decoder,
             dec_norm,
             head,
-            bb_state,
             ctx: vec![0.0; hc],
+            bb_x: vec![0.0; wh],
+            dec_x: vec![0.0; hc],
+            logits: vec![0.0; cfg.vocab],
+            scratch: Scratch::default(),
         })
     }
 
@@ -118,26 +127,27 @@ impl Hierarchical {
 
     /// Forget everything the backbone has read.
     pub fn reset(&mut self) {
-        self.bb_state = self.backbone.iter().map(|b| b.state(1)).collect();
+        self.backbone.restart(1);
         self.ctx.fill(0.0);
     }
 
     /// Every word's `e_w` (`[n, hc]`): its chars then `[W]`, read out at `[W]`.
-    pub fn encode(&self, words: &[&[u16]]) -> Vec<f32> {
+    pub fn encode(&mut self, words: &[&[u16]]) -> Vec<f32> {
         let hc = self.cfg.hc;
         let w_tok = self.cfg.w_token;
         let mut out = vec![0.0; words.len() * hc];
+        let mut x = vec![0.0; words.len().min(ENCODE_BATCH) * hc];
         for (batch, dst) in words.chunks(ENCODE_BATCH).zip(out.chunks_mut(ENCODE_BATCH * hc)) {
             let rows = batch.len();
             let steps = batch.iter().map(|w| w.len()).max().unwrap_or(0) + 1;
-            let mut states: Vec<State> = self.encoder.iter().map(|b| b.state(rows)).collect();
-            let mut x = vec![0.0; rows * hc];
+            let x = &mut x[..rows * hc];
+            self.encoder.restart(rows);
             for t in 0..steps {
                 for (r, w) in batch.iter().enumerate() {
                     let tok = w.get(t).map_or(w_tok, |&c| c as usize);
                     x[r * hc..(r + 1) * hc].copy_from_slice(self.embed(tok));
                 }
-                Block::step_all(&self.encoder, &mut x, rows, &mut states);
+                self.encoder.step(x, rows, &mut self.scratch);
                 for (r, w) in batch.iter().enumerate() {
                     if w.len() == t {
                         dst[r * hc..(r + 1) * hc].copy_from_slice(&x[r * hc..(r + 1) * hc]);
@@ -150,12 +160,11 @@ impl Hierarchical {
 
     /// Step the backbone on one word embedding, leaving its output in `ctx`.
     fn advance(&mut self, e_w: &[f32]) {
-        let mut x = vec![0.0; self.cfg.wh];
-        self.bb_front.forward(e_w, 1, &mut x);
-        Block::step_all(&self.backbone, &mut x, 1, &mut self.bb_state);
-        let mut ctx = vec![0.0; self.cfg.hc];
-        self.bb_back.forward(&x, 1, &mut ctx);
-        self.ctx = ctx;
+        let tmp = &mut self.scratch;
+        let x = self.bb_x.as_mut_slice();
+        self.bb_front.forward(e_w, 1, x, &mut tmp.cell.partial);
+        self.backbone.step(x, 1, tmp);
+        self.bb_back.forward(x, 1, &mut self.ctx, &mut tmp.cell.partial);
     }
 
     fn encode_advance(&mut self, word: &[u16]) {
@@ -206,10 +215,10 @@ impl Hierarchical {
         for (j, w) in words.iter().enumerate() {
             let word = &tokens[w.start..w.end];
             if j > 0 && !doc_starts.contains(&j) && !doc_starts.contains(&(j + 1)) {
-                let mut states = self.dec_states();
+                self.decoder.restart(1);
                 let mut x = self.ctx.clone();
                 for target in word.iter().map(|&t| t as usize).chain([w_tok]) {
-                    let logits = self.decode_step(&x, &mut states);
+                    let logits = self.decode_step(&x);
                     let max = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
                     let lse = max + logits.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln();
                     s.nll += lse - logits[target] as f64;
@@ -233,21 +242,18 @@ impl Hierarchical {
     }
 
     /// One decoder step from `x`, returning the capped logits.
-    fn decode_step(&self, x: &[f32], states: &mut [State]) -> Vec<f32> {
-        let mut h = x.to_vec();
-        Block::step_all(&self.decoder, &mut h, 1, states);
+    fn decode_step(&mut self, x: &[f32]) -> &[f32] {
+        let h = self.dec_x.as_mut_slice();
+        h.copy_from_slice(x);
+        self.decoder.step(h, 1, &mut self.scratch);
         h.rms_norm(&self.dec_norm, self.cfg.hc);
-        let mut logits = vec![0.0; self.cfg.vocab];
-        self.head.forward(&h, 1, &mut logits);
+        let partial = &mut self.scratch.cell.partial;
+        self.head.forward(h, 1, &mut self.logits, partial);
         let cap = self.cfg.cap;
-        for v in logits.iter_mut() {
+        for v in &mut self.logits {
             *v = cap * (*v / cap).tanh();
         }
-        logits
-    }
-
-    fn dec_states(&self) -> Vec<State> {
-        self.decoder.iter().map(|b| b.state(1)).collect()
+        &self.logits
     }
 
     /// Continue `prefix`. Its last word may be cut off (`fn ma`), so it is
@@ -304,14 +310,14 @@ impl Hierarchical {
         let mut out = Vec::with_capacity(max_len);
         let mut word: Vec<u16> = Vec::new();
         let mut empty_words = 0;
-        let mut states = self.dec_states();
+        self.decoder.restart(1);
         let mut x = self.ctx.clone();
         let nucleus = Nucleus::new(temperature, top_p);
         loop {
-            let logits = self.decode_step(&x, &mut states);
+            let logits = self.decode_step(&x);
             let (tok, was_forced) = match forced.next() {
                 Some(t) => (t, true),
-                None => (nucleus.sample(&logits) as u16, false),
+                None => (nucleus.sample(logits) as u16, false),
             };
             if tok as usize == w_tok {
                 if word.is_empty() {
@@ -324,7 +330,7 @@ impl Hierarchical {
                     word.clear();
                     empty_words = 0;
                 }
-                states = self.dec_states();
+                self.decoder.restart(1);
                 x.copy_from_slice(&self.ctx);
                 continue;
             }
@@ -376,12 +382,12 @@ impl Hierarchical {
         let mut word: Vec<u16> = Vec::new();
         let mut empty_words = 0;
         let mut in_tool = false;
-        let mut states = self.dec_states();
+        self.decoder.restart(1);
         let mut x = self.ctx.clone();
         loop {
-            let logits = self.decode_step(&x, &mut states);
+            let logits = self.decode_step(&x);
             let temp = if in_tool { tool_temperature } else { temperature };
-            let tok = Nucleus::new(temp, top_p).sample(&logits) as u16;
+            let tok = Nucleus::new(temp, top_p).sample(logits) as u16;
             match tok {
                 TOOL_OPEN_TOKEN => in_tool = true,
                 TOOL_CLOSE_TOKEN => in_tool = false,
@@ -401,7 +407,7 @@ impl Hierarchical {
                     word.clear();
                     empty_words = 0;
                 }
-                states = self.dec_states();
+                self.decoder.restart(1);
                 x.copy_from_slice(&self.ctx);
                 continue;
             }

@@ -114,7 +114,7 @@ impl Gemm {
     }
 
     /// Single-threaded [`nn`](Self::nn).
-    fn nn_serial(self, a: &[f32], b: &[f32], c: &mut [f32], beta: f32) {
+    pub(crate) fn nn_serial(self, a: &[f32], b: &[f32], c: &mut [f32], beta: f32) {
         let Self { m, k, n } = self;
         Self::scale_beta(c, beta);
 

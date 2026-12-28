@@ -2,7 +2,7 @@
 
 use std::io;
 
-use super::layers::{Block, Cell, KronLstm, Linear, MLstm, SLstm};
+use super::layers::{Block, Cell, KronLstm, Linear, MLstm, SLstm, Stage};
 use crate::checkpoint::{self, BlockKind};
 use crate::config::up_of;
 
@@ -62,7 +62,8 @@ impl Load {
         })
     }
 
-    pub(super) fn stage(&mut self, kinds: &[BlockKind], h: usize) -> io::Result<Vec<Block>> {
-        kinds.iter().map(|&k| self.block(k, h)).collect()
+    pub(super) fn stage(&mut self, kinds: &[BlockKind], h: usize) -> io::Result<Stage> {
+        let blocks: io::Result<_> = kinds.iter().map(|&k| self.block(k, h)).collect();
+        Ok(Stage::new(blocks?))
     }
 }

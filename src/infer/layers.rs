@@ -4,6 +4,7 @@ use std::io;
 
 use rayon::prelude::*;
 
+use super::scratch::{Buf, CellScratch, Scratch};
 use crate::tensor::activation::Activation;
 use crate::tensor::{FloatSlice, gemm::Gemm};
 
@@ -38,51 +39,61 @@ pub(super) struct Linear {
     pub(super) b: Vec<f32>,
 }
 
-/// Fewest weight rows a task of a single-row product takes.
+/// Fewest weight rows a task takes when a product is split along them.
 const SLAB_MIN: usize = 16;
 /// Below this many weights a product runs on the calling thread.
 pub(super) const PAR_MIN: usize = 1 << 16;
 
 impl Gemm {
     /// `y = x · W` for `x` `[m, k]` and `W` `[k, n]`, overwriting `y`, spread
-    /// over threads once the product is large enough.
-    pub(super) fn par_nn(self, x: &[f32], w: &[f32], y: &mut [f32]) {
+    /// over threads once `W` is large enough.
+    pub(super) fn par_nn(self, x: &[f32], w: &[f32], y: &mut [f32], partial: &mut Buf) {
         let Gemm { m: rows, k, n } = self;
         debug_assert_eq!(x.len(), rows * k);
         debug_assert_eq!(w.len(), k * n);
         debug_assert_eq!(y.len(), rows * n);
+        let threads = rayon::current_num_threads();
         if k * n < PAR_MIN {
-            Gemm::new(rows, k, n).nn(x, w, y, 0.0);
-        } else if rows == 1 {
-            // One slab per thread: finer slabs for work stealing measured slower.
-            let per = k.div_ceil(rayon::current_num_threads()).max(SLAB_MIN);
-            let partial = x
-                .par_chunks(per)
-                .zip(w.par_chunks(per * n))
-                .map(|(xs, ws)| {
-                    let mut acc = vec![0.0; n];
-                    Gemm::vec_mat_acc(xs, ws, &mut acc);
-                    acc
-                })
-                .reduce_with(|mut a, b| {
-                    a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
-                    a
-                })
-                .unwrap();
-            y.copy_from_slice(&partial);
+            self.nn_serial(x, w, y, 0.0);
         } else {
-            let per = rows.div_ceil(rayon::current_num_threads()).max(1);
-            y.par_chunks_mut(per * n)
-                .zip(x.par_chunks(per * k))
-                .for_each(|(yc, xc)| Gemm::new(xc.len() / k, k, n).nn(xc, w, yc, 0.0));
+            // One slab per thread: finer slabs for work stealing measured slower.
+            let per = k.div_ceil(threads).max(SLAB_MIN);
+            let partial = partial.take(k.div_ceil(per) * rows * n);
+            partial
+                .par_chunks_mut(rows * n)
+                .zip(w.par_chunks(per * n))
+                .enumerate()
+                .for_each(|(s, (acc, ws))| {
+                    acc.fill(0.0);
+                    let cols = s * per..s * per + ws.len() / n;
+                    for (row, acc) in x.chunks_exact(k).zip(acc.chunks_exact_mut(n)) {
+                        Gemm::vec_mat_acc(&row[cols.clone()], ws, acc);
+                    }
+                });
+            let sum = |at: usize, y: &mut [f32]| {
+                y.fill(0.0);
+                for acc in partial.chunks_exact(rows * n) {
+                    let acc = &acc[at..at + y.len()];
+                    y.iter_mut().zip(acc).for_each(|(y, a)| *y += a);
+                }
+            };
+            // A second fork costs one row more than the sum itself.
+            if rows == 1 {
+                sum(0, y);
+            } else {
+                let per = (rows * n).div_ceil(threads);
+                y.par_chunks_mut(per)
+                    .enumerate()
+                    .for_each(|(i, y)| sum(i * per, y));
+            }
         }
     }
 }
 
 impl Linear {
     /// `y = x · W + b` over `rows` rows.
-    pub(super) fn forward(&self, x: &[f32], rows: usize, y: &mut [f32]) {
-        Gemm::new(rows, self.inp, self.out).par_nn(x, &self.w, y);
+    pub(super) fn forward(&self, x: &[f32], rows: usize, y: &mut [f32], partial: &mut Buf) {
+        Gemm::new(rows, self.inp, self.out).par_nn(x, &self.w, y, partial);
         for row in y.chunks_mut(self.out) {
             for (o, &b) in row.iter_mut().zip(&self.b) {
                 *o += b;
@@ -156,15 +167,24 @@ pub(super) enum State {
 }
 
 impl SLstm {
-    pub(super) fn step(&self, x: &[f32], rows: usize, st: &mut State, y: &mut [f32]) {
-        let State::S { h, c, n, m } = st else { unreachable!() };
+    pub(super) fn step(
+        &self,
+        x: &[f32],
+        rows: usize,
+        st: &mut State,
+        y: &mut [f32],
+        tmp: &mut CellScratch,
+    ) {
+        let State::S { h, c, n, m } = st else {
+            unreachable!()
+        };
         let (hd, h4) = (self.h, 4 * self.h);
         let inp = x.len() / rows;
-        let mut g = vec![0.0; rows * h4];
-        let mut gh = vec![0.0; rows * h4];
-        Gemm::new(rows, inp, h4).par_nn(x, &self.wx, &mut g);
-        Gemm::new(rows, hd, h4).par_nn(h, &self.whr, &mut gh);
-        for (a, b) in g.iter_mut().zip(&gh) {
+        let g = tmp.proj.take(rows * h4);
+        let gh = tmp.recur.take(rows * h4);
+        Gemm::new(rows, inp, h4).par_nn(x, &self.wx, g, &mut tmp.partial);
+        Gemm::new(rows, hd, h4).par_nn(h, &self.whr, gh, &mut tmp.partial);
+        for (a, b) in g.iter_mut().zip(gh.iter()) {
             *a += b;
         }
         for r in 0..rows {
@@ -196,17 +216,26 @@ impl MLstm {
         self.heads * self.dhv
     }
 
-    pub(super) fn step(&self, x: &[f32], rows: usize, st: &mut State, y: &mut [f32]) {
-        let State::M { c, n, m } = st else { unreachable!() };
+    pub(super) fn step(
+        &self,
+        x: &[f32],
+        rows: usize,
+        st: &mut State,
+        y: &mut [f32],
+        tmp: &mut CellScratch,
+    ) {
+        let State::M { c, n, m } = st else {
+            unreachable!()
+        };
         let (heads, dqk, dhv, d) = (self.heads, self.dqk, self.dhv, self.d());
         let dq = heads * dqk;
         let w = self.qkvo.out;
-        let mut proj = vec![0.0; rows * w];
-        self.qkvo.forward(x, rows, &mut proj);
-        let mut gates = vec![0.0; rows * 2 * heads];
-        self.gates.forward(x, rows, &mut gates);
+        let proj = tmp.proj.take(rows * w);
+        self.qkvo.forward(x, rows, proj, &mut tmp.partial);
+        let gates = tmp.gates.take(rows * 2 * heads);
+        self.gates.forward(x, rows, gates, &mut tmp.partial);
 
-        let mut hcat = vec![0.0; rows * d];
+        let hcat = tmp.heads.take(rows * d);
         for r in 0..rows {
             let p = &proj[r * w..(r + 1) * w];
             let (q, rest) = p.split_at(dq);
@@ -251,7 +280,7 @@ impl MLstm {
                 *hv *= ov.sigmoid();
             }
         }
-        self.out.forward(&hcat, rows, y);
+        self.out.forward(hcat, rows, y, &mut tmp.partial);
     }
 }
 
@@ -296,31 +325,40 @@ impl KronLstm {
     }
 
     /// One step of `rows` independent sequences; `s` holds `rows · state_len()`.
-    pub(crate) fn step(&self, x: &[f32], rows: usize, s: &mut [f32], y: &mut [f32]) {
+    pub(crate) fn step(
+        &self,
+        x: &[f32],
+        rows: usize,
+        s: &mut [f32],
+        y: &mut [f32],
+        tmp: &mut CellScratch,
+    ) {
         let (heads, dh) = (self.heads, self.dh);
         let d = heads * dh;
-        let mut proj = vec![0.0; rows * 4 * d];
-        self.qkvo.forward(x, rows, &mut proj);
-        let mut bc = vec![0.0; rows * 2 * heads];
-        self.bc.forward(x, rows, &mut bc);
-        let mut low = vec![0.0; rows * dh];
-        self.f1.forward(x, rows, &mut low);
-        let mut fpre = vec![0.0; rows * d];
-        self.f2.forward(&low, rows, &mut fpre);
+
+        let proj = tmp.proj.take(rows * 4 * d);
+        self.qkvo.forward(x, rows, proj, &mut tmp.partial);
+        let bc = tmp.gates.take(rows * 2 * heads);
+        self.bc.forward(x, rows, bc, &mut tmp.partial);
+        let low = tmp.low.take(rows * dh);
+        self.f1.forward(x, rows, low, &mut tmp.partial);
+        let fpre = tmp.decay.take(rows * d);
+        self.f2.forward(low, rows, fpre, &mut tmp.partial);
 
         // SiLU, then the L2 norm.
-        let unit = |v: &[f32]| -> Vec<f32> {
-            let a: Vec<f32> = v.iter().map(|&x| x * x.sigmoid()).collect();
-            let inv = 1.0 / (a.sum_sq() + 1e-6).sqrt();
-            a.iter().map(|x| x * inv).collect()
+        let unit = |v: &mut [f32]| {
+            v.iter_mut().for_each(|x| *x *= x.sigmoid());
+            let inv = 1.0 / (v.sum_sq() + 1e-6).sqrt();
+            v.iter_mut().for_each(|x| *x *= inv);
         };
         let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
-        let mut hcat = vec![0.0; rows * d];
+        let hcat = tmp.heads.take(rows * d);
         for r in 0..rows {
-            let p = &proj[r * 4 * d..(r + 1) * 4 * d];
+            let p = &mut proj[r * 4 * d..(r + 1) * 4 * d];
+            p[..3 * d].chunks_exact_mut(dh).for_each(unit);
             for hh in 0..heads {
                 let at = |part: usize| &p[part * d + hh * dh..part * d + (hh + 1) * dh];
-                let (q, k, v) = (unit(at(0)), unit(at(1)), unit(at(2)));
+                let (q, k, v) = (at(0), at(1), at(2));
                 let beta = bc[r * 2 * heads + hh].sigmoid();
                 let c = bc[r * 2 * heads + heads + hh].sigmoid();
                 let a = self.a_log[hh].exp();
@@ -330,7 +368,7 @@ impl KronLstm {
                 for (i, row) in sm.chunks_mut(dh).enumerate() {
                     let decay = (-a * softplus(f[i])).exp();
                     let mut rv = 0.0;
-                    for (e, &vj) in row.iter_mut().zip(&v) {
+                    for (e, &vj) in row.iter_mut().zip(v) {
                         *e *= decay;
                         rv = e.algebraic_mul(vj).algebraic_add(rv);
                     }
@@ -341,7 +379,7 @@ impl KronLstm {
                 out.fill(0.0);
                 for (i, row) in sm.chunks_mut(dh).enumerate() {
                     let (uk, qi) = (u * k[i], q[i]);
-                    for ((e, &vj), o) in row.iter_mut().zip(&v).zip(out.iter_mut()) {
+                    for ((e, &vj), o) in row.iter_mut().zip(v).zip(out.iter_mut()) {
                         *e = uk.mul_add(vj, *e);
                         *o = qi.algebraic_mul(*e).algebraic_add(*o);
                     }
@@ -353,7 +391,7 @@ impl KronLstm {
                 *hv *= ov.sigmoid();
             }
         }
-        self.out.forward(&hcat, rows, y);
+        self.out.forward(hcat, rows, y, &mut tmp.partial);
     }
 }
 
@@ -374,60 +412,105 @@ impl Block {
     }
 
     pub(super) fn state(&self, rows: usize) -> State {
-        let z = |n: usize| vec![0.0; rows * n];
-        match &self.cell {
-            Cell::S(s) => State::S {
-                h: z(s.h),
-                c: z(s.h),
-                n: z(s.h),
-                m: z(s.h),
+        let mut st = match &self.cell {
+            Cell::S(_) => State::S {
+                h: Vec::new(),
+                c: Vec::new(),
+                n: Vec::new(),
+                m: Vec::new(),
             },
-            Cell::M(c) => State::M {
-                c: z(c.heads * c.dhv * c.dqk),
-                n: z(c.heads * c.dqk),
-                m: z(c.heads),
+            Cell::M(_) => State::M {
+                c: Vec::new(),
+                n: Vec::new(),
+                m: Vec::new(),
             },
-            Cell::K(k) => State::K { s: z(k.state_len()) },
+            Cell::K(_) => State::K { s: Vec::new() },
+        };
+        self.restart(rows, &mut st);
+        st
+    }
+
+    /// Make `st` the state of `rows` sequences that have read nothing.
+    pub(super) fn restart(&self, rows: usize, st: &mut State) {
+        let zero = |v: &mut Vec<f32>, per_row: usize| {
+            v.clear();
+            v.resize(rows * per_row, 0.0);
+        };
+        match (&self.cell, st) {
+            (Cell::S(cell), State::S { h, c, n, m }) => {
+                for v in [h, c, n, m] {
+                    zero(v, cell.h);
+                }
+            }
+            (Cell::M(cell), State::M { c, n, m }) => {
+                zero(c, cell.d() * cell.dqk);
+                zero(n, cell.heads * cell.dqk);
+                zero(m, cell.heads);
+            }
+            (Cell::K(cell), State::K { s }) => zero(s, cell.state_len()),
+            _ => unreachable!(),
         }
     }
 
     /// `x` `[rows, H]` in, the block's output written back into it.
-    pub(super) fn step(&self, x: &mut [f32], rows: usize, st: &mut State) {
+    pub(super) fn step(&self, x: &mut [f32], rows: usize, st: &mut State, tmp: &mut Scratch) {
         let h = self.hidden();
-        let mut xn = x.to_vec();
-        xn.rms_norm(&self.norm1, h);
-        let mut cell = vec![0.0; rows * h];
+        let normed = tmp.normed.take(rows * h);
+        let out = tmp.out.take(rows * h);
+        normed.copy_from_slice(x);
+        normed.rms_norm(&self.norm1, h);
         match &self.cell {
-            Cell::S(s) => s.step(&xn, rows, st, &mut cell),
-            Cell::M(m) => m.step(&xn, rows, st, &mut cell),
+            Cell::S(s) => s.step(normed, rows, st, out, &mut tmp.cell),
+            Cell::M(m) => m.step(normed, rows, st, out, &mut tmp.cell),
             Cell::K(k) => {
                 let State::K { s } = st else { unreachable!() };
-                k.step(&xn, rows, s, &mut cell)
+                k.step(normed, rows, s, out, &mut tmp.cell)
             }
         }
-        for (z, c) in x.iter_mut().zip(&cell) {
+        for (z, c) in x.iter_mut().zip(out.iter()) {
             *z += c;
         }
-        let mut zn = x.to_vec();
-        zn.rms_norm(&self.norm2, h);
+        normed.copy_from_slice(x);
+        normed.rms_norm(&self.norm2, h);
         let u = self.gate.out;
-        let mut gate = vec![0.0; rows * u];
-        let mut value = vec![0.0; rows * u];
-        self.gate.forward(&zn, rows, &mut gate);
-        self.value.forward(&zn, rows, &mut value);
-        for (g, v) in gate.iter_mut().zip(&value) {
+        let gate = tmp.gate.take(rows * u);
+        let value = tmp.value.take(rows * u);
+        let partial = &mut tmp.cell.partial;
+        self.gate.forward(normed, rows, gate, partial);
+        self.value.forward(normed, rows, value, partial);
+        for (g, v) in gate.iter_mut().zip(value.iter()) {
             *g = *g * (*g).sigmoid() * v;
         }
-        self.down.forward(&gate, rows, &mut cell);
-        for (z, d) in x.iter_mut().zip(&cell) {
+        self.down.forward(gate, rows, out, partial);
+        for (z, d) in x.iter_mut().zip(out.iter()) {
             *z += d;
         }
     }
+}
 
-    /// Steps `blocks` in order, each with its own entry of `states`.
-    pub(super) fn step_all(blocks: &[Block], x: &mut [f32], rows: usize, states: &mut [State]) {
-        for (b, s) in blocks.iter().zip(states) {
-            b.step(x, rows, s);
+/// A run of blocks and the recurrent state of each.
+pub(super) struct Stage {
+    blocks: Vec<Block>,
+    states: Vec<State>,
+}
+
+impl Stage {
+    pub(super) fn new(blocks: Vec<Block>) -> Self {
+        let states = blocks.iter().map(|b| b.state(1)).collect();
+        Self { blocks, states }
+    }
+
+    /// Start `rows` sequences that have read nothing.
+    pub(super) fn restart(&mut self, rows: usize) {
+        for (b, s) in self.blocks.iter().zip(&mut self.states) {
+            b.restart(rows, s);
+        }
+    }
+
+    /// Step the blocks in order on `x` `[rows, H]`, in place.
+    pub(super) fn step(&mut self, x: &mut [f32], rows: usize, tmp: &mut Scratch) {
+        for (b, s) in self.blocks.iter().zip(&mut self.states) {
+            b.step(x, rows, s, tmp);
         }
     }
 }

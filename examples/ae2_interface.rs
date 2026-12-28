@@ -39,11 +39,11 @@ fn main() {
     g.eval_loss(&gpu, &tokens, &words);
     let teacher = g.last_word_loss();
 
-    let c = Hierarchical::load(&path).unwrap();
+    let mut c = Hierarchical::load(&path).unwrap();
     let slices = |words: &[Range<usize>], raw: &[u16]| -> Vec<Vec<u16>> {
         words.iter().map(|w| raw[w.start..w.end].to_vec()).collect()
     };
-    let encode = |words: &[Vec<u16>]| {
+    let mut encode = |words: &[Vec<u16>]| {
         let refs: Vec<&[u16]> = words.iter().map(|w| w.as_slice()).collect();
         c.encode(&refs)
     };
