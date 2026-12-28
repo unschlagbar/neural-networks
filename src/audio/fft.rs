@@ -56,7 +56,8 @@ impl Fft {
         self.im.fill(0.0);
         self.transform();
         for (k, p) in out.iter_mut().enumerate() {
-            *p = self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            let (r, i) = (self.re[k], self.im[k]);
+            *p = r.algebraic_mul(r).algebraic_add(i.algebraic_mul(i));
         }
     }
 
@@ -92,7 +93,7 @@ impl Fft {
         }
         self.transform();
         for (o, &r) in out.iter_mut().zip(&self.re) {
-            *o = r / n as f32;
+            *o = r.algebraic_div(n as f32);
         }
     }
 
@@ -115,9 +116,13 @@ impl Fft {
         for (k, p) in prod.iter_mut().enumerate() {
             let m = (n - k) % n;
             let (zr, zi, cr, ci) = (self.re[k], self.im[k], self.re[m], -self.im[m]);
-            let (ar, ai) = (0.5 * (zr + cr), 0.5 * (zi + ci));
-            let (br, bi) = (0.5 * (zi - ci), -0.5 * (zr - cr));
-            *p = (ar * br - ai * bi, ar * bi + ai * br);
+            let (ar, ai) = (zr.algebraic_add(cr), zi.algebraic_add(ci));
+            let (br, bi) = (zi.algebraic_sub(ci), cr.algebraic_sub(zr));
+            // Each spectrum is half of its sum or difference.
+            *p = (
+                ar.algebraic_mul(br).algebraic_sub(ai.algebraic_mul(bi)).algebraic_mul(0.25),
+                ar.algebraic_mul(bi).algebraic_add(ai.algebraic_mul(br)).algebraic_mul(0.25),
+            );
         }
         // The inverse as a forward transform of the conjugate.
         for (k, &(r, i)) in prod.iter().enumerate() {
@@ -125,7 +130,7 @@ impl Fft {
             self.im[k] = -i;
         }
         self.transform();
-        self.re[..len].iter().map(|&r| r / n as f32).collect()
+        self.re[..len].iter().map(|&r| r.algebraic_div(n as f32)).collect()
     }
 
     /// In-place decimation-in-time transform of `re`/`im`.
@@ -145,12 +150,13 @@ impl Fft {
                 for j in 0..half {
                     let (wr, wi) = self.twiddles[j * stride];
                     let (a, b) = (start + j, start + j + half);
-                    let vr = self.re[b] * wr - self.im[b] * wi;
-                    let vi = self.re[b] * wi + self.im[b] * wr;
-                    self.re[b] = self.re[a] - vr;
-                    self.im[b] = self.im[a] - vi;
-                    self.re[a] += vr;
-                    self.im[a] += vi;
+                    let (ar, ai, br, bi) = (self.re[a], self.im[a], self.re[b], self.im[b]);
+                    let vr = br.algebraic_mul(wr).algebraic_sub(bi.algebraic_mul(wi));
+                    let vi = br.algebraic_mul(wi).algebraic_add(bi.algebraic_mul(wr));
+                    self.re[b] = ar.algebraic_sub(vr);
+                    self.im[b] = ai.algebraic_sub(vi);
+                    self.re[a] = ar.algebraic_add(vr);
+                    self.im[a] = ai.algebraic_add(vi);
                 }
             }
             half *= 2;

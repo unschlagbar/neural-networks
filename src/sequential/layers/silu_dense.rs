@@ -115,7 +115,7 @@ impl SiluDenseLayer {
 
         // y = z · σ(z)
         for (y, &z) in cache.output.iter_mut().zip(&cache.pre_activation) {
-            *y = z * z.sigmoid();
+            *y = z.silu();
         }
     }
 
@@ -123,8 +123,7 @@ impl SiluDenseLayer {
     ///     silu'(z) = σ(z) · (1 + z · (1 − σ(z)))
     pub fn backward(&mut self, delta: &mut [f32], cache: &mut SiluDenseCache) {
         for (d, &z) in delta.iter_mut().zip(cache.pre_activation.iter()) {
-            let s = z.sigmoid();
-            *d *= s * (1.0 + z * (1.0 - s));
+            *d = d.algebraic_mul(z.silu_prime());
         }
 
         self.grads.weights.matrix().add_outer(&cache.input, delta);

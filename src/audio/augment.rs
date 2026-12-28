@@ -92,12 +92,14 @@ impl Room {
         let split = 1500.0.one_pole(sample_rate);
 
         let mut ir = vec![0.0; len];
-        let mut low = 0.0;
+        let mut low: f32 = 0.0;
         for (i, h) in ir.iter_mut().enumerate().skip(1) {
             let n = random_range(-1.0..1.0);
-            low += split * (n - low);
+            low = low.algebraic_add(split.algebraic_mul(n - low));
             let t = i as f32 / sr;
-            *h = low * (-t / tau_low).exp() + (n - low) * (-t / tau_high).exp();
+            *h = low
+                .algebraic_mul((-t / tau_low).exp())
+                .algebraic_add((n - low).algebraic_mul((-t / tau_high).exp()));
         }
         for _ in 0..random_range(3..=8) {
             let i = random_range(1..early);
@@ -105,7 +107,7 @@ impl Room {
             ir[i] += sign * random_range(0.2..0.7) * (-(i as f32 / sr) / tau_low).exp();
         }
 
-        let reverb: f32 = ir.iter().map(|h| h * h).sum();
+        let reverb = ir.sum_sq();
         if reverb > 0.0 {
             let gain = (10f32.powf(-drr_db / 10.0) / reverb).sqrt();
             ir.iter_mut().for_each(|h| *h *= gain);
@@ -129,9 +131,9 @@ impl Room {
     }
 
     fn normalized(mut ir: Vec<f32>) -> Self {
-        let energy = ir.iter().map(|h| h * h).sum::<f32>().sqrt();
+        let energy = ir.sum_sq().sqrt();
         if energy > 0.0 {
-            ir.iter_mut().for_each(|h| *h /= energy);
+            ir.iter_mut().for_each(|h| *h = h.algebraic_div(energy));
         }
         Self { ir }
     }
@@ -165,12 +167,14 @@ impl MicColor {
     }
 
     pub fn apply(&self, audio: &mut [f32]) {
-        let (mut rumble, mut low) = (0.0, 0.0);
+        let (mut rumble, mut low): (f32, f32) = (0.0, 0.0);
         for s in audio.iter_mut() {
-            rumble += self.highpass * (*s - rumble);
+            rumble = rumble.algebraic_add(self.highpass.algebraic_mul(*s - rumble));
             let x = *s - rumble;
-            low += self.split * (x - low);
-            *s = low / self.half_tilt + (x - low) * self.half_tilt;
+            low = low.algebraic_add(self.split.algebraic_mul(x - low));
+            *s = low
+                .algebraic_div(self.half_tilt)
+                .algebraic_add((x - low).algebraic_mul(self.half_tilt));
         }
     }
 }
@@ -265,7 +269,7 @@ impl NoiseBank {
         }
         let rms = out.rms();
         if rms > 0.0 {
-            out.iter_mut().for_each(|s| *s /= rms);
+            out.iter_mut().for_each(|s| *s = s.algebraic_div(rms));
         }
         out
     }
@@ -317,7 +321,7 @@ impl Augment {
             let snr_db = random_range(c.snr_db.0..c.snr_db.1);
             let gain = speech / (noise.rms().max(1e-9) * 10f32.powf(snr_db / 20.0));
             for (s, n) in audio.iter_mut().zip(&noise) {
-                *s += n * gain;
+                *s = s.algebraic_add(n.algebraic_mul(gain));
             }
         }
         if !self.babble.is_empty() && random_range(0.0..1.0) < c.p_babble {
@@ -327,7 +331,7 @@ impl Augment {
             let snr_db = random_range(c.babble_snr_db.0..c.babble_snr_db.1);
             let gain = speech / (other.rms().max(1e-9) * 10f32.powf(snr_db / 20.0));
             for (s, n) in audio.iter_mut().zip(&other) {
-                *s += n * gain;
+                *s = s.algebraic_add(n.algebraic_mul(gain));
             }
         }
         if random_range(0.0..1.0) < c.p_mic {

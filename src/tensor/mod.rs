@@ -57,7 +57,7 @@ impl FloatSlice for [f32] {
         if self.is_empty() {
             return 0.0;
         }
-        (self.iter().map(|s| s * s).sum::<f32>() / self.len() as f32).sqrt()
+        (self.sum_sq() / self.len() as f32).sqrt()
     }
 }
 

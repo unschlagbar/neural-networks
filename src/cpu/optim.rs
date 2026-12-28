@@ -84,9 +84,11 @@ impl AdamState {
             self.v = vec![0.0; n];
         }
         let (b1, b2) = (cfg.beta1, cfg.beta2);
-        let bc1 = 1.0 - b1.powi(cfg.t as i32);
-        let bc2 = 1.0 - b2.powi(cfg.t as i32);
-        let wd = if decay { cfg.weight_decay } else { 0.0 };
+        let (c1, c2) = (1.0 - b1, 1.0 - b2);
+        let inv_bc1 = (1.0 - b1.powi(cfg.t as i32)).recip();
+        let inv_bc2 = (1.0 - b2.powi(cfg.t as i32)).recip();
+        // Decoupled decay on the raw parameter.
+        let wd = if decay { cfg.lr * cfg.weight_decay } else { 0.0 };
         for k in 0..n {
             let g = grad[k];
             let g = if g > cfg.clip {
@@ -96,14 +98,12 @@ impl AdamState {
             } else {
                 g
             };
-            self.m[k] = b1 * self.m[k] + (1.0 - b1) * g;
-            self.v[k] = b2 * self.v[k] + (1.0 - b2) * g * g;
-            let mh = self.m[k] / bc1;
-            let vh = self.v[k] / bc2;
-            let mut p = param[k];
-            p -= cfg.lr * wd * p; // decoupled decay on the raw parameter
-            p -= cfg.lr * mh / (vh.sqrt() + cfg.eps);
-            param[k] = p;
+            self.m[k] = b1.algebraic_mul(self.m[k]).algebraic_add(c1.algebraic_mul(g));
+            self.v[k] = b2.algebraic_mul(self.v[k]).algebraic_add(c2.algebraic_mul(g).algebraic_mul(g));
+            let mh = self.m[k].algebraic_mul(inv_bc1);
+            let vh = self.v[k].algebraic_mul(inv_bc2);
+            let step = cfg.lr.algebraic_mul(mh).algebraic_div(vh.sqrt().algebraic_add(cfg.eps));
+            param[k] = param[k].algebraic_sub(wd.algebraic_mul(param[k]).algebraic_add(step));
         }
     }
 }

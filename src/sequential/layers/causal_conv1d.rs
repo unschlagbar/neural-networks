@@ -133,7 +133,7 @@ impl CausalConv1dLayer {
             }
         }
         for (y, &z) in cache.output.iter_mut().zip(pre.iter()) {
-            *y = z * z.sigmoid();
+            *y = z.silu();
         }
 
         self.ring_pos = (pos + 1) % k;
@@ -146,8 +146,7 @@ impl CausalConv1dLayer {
 
         // Swish gradient: d/dz [z·σ(z)] = σ(z)·(1 + z·(1 − σ(z)))
         for ((dp, &d), &z) in d_pre.iter_mut().zip(delta.iter()).zip(cache.pre_swish.iter()) {
-            let s = z.sigmoid();
-            *dp = d * s * (1.0 + z * (1.0 - s));
+            *dp = d.algebraic_mul(z.silu_prime());
         }
 
         // db += d_pre;  dw[k] += d_pre ⊙ x[t-k].

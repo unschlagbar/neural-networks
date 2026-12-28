@@ -5,6 +5,8 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
 
+use crate::tensor::FloatSlice;
+
 /// A mono clip.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clip {
@@ -165,9 +167,8 @@ impl Clip {
             .map(|n| {
                 let from = (n - half).max(0);
                 let to = (n + half).min(input.len() as isize - 1);
-                (from..=to)
-                    .map(|k| input[k as usize] * taps[(k - n + half) as usize])
-                    .sum()
+                let tap = |k: isize| (k - n + half) as usize;
+                input[from as usize..=to as usize].dot(&taps[tap(from)..=tap(to)])
             })
             .collect()
     }
@@ -189,7 +190,7 @@ impl Channels {
             return;
         }
         let inv = 1.0 / self.0 as f32;
-        out.extend(data.chunks(self.0).map(|c| c.iter().sum::<f32>() * inv));
+        out.extend(data.chunks(self.0).map(|c| c.sum() * inv));
     }
 
     /// [`mix_f32`](Self::mix_f32) for 16-bit integer samples.
@@ -233,7 +234,9 @@ impl Resampler {
             let idx = pos as usize;
             let a = input[idx];
             let b = input.get(idx + 1).copied().unwrap_or(a);
-            a + (pos - idx as f32) * (b - a)
+            // The fraction stays plain: it belongs to the rounded `pos` that `idx` came from.
+            let frac = pos - idx as f32;
+            a.algebraic_add(frac.algebraic_mul(b.algebraic_sub(a)))
         }));
     }
 }

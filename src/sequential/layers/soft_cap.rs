@@ -6,6 +6,7 @@ use crate::{
     cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
     data::bytes::WriteLe,
+    tensor::activation::Activation,
 };
 
 pub struct SoftCapCache {
@@ -62,7 +63,7 @@ impl NnLayer for SoftCapLayer {
             .downcast_mut::<SoftCapCache>()
             .expect("SoftCapLayer::forward — expected SoftCapCache");
         for i in 0..self.size {
-            c.output[i] = self.cap * (input[i] / self.cap).tanh();
+            c.output[i] = self.cap.algebraic_mul(input[i].algebraic_div(self.cap).tanh());
         }
     }
 
@@ -73,8 +74,8 @@ impl NnLayer for SoftCapLayer {
             .expect("SoftCapLayer::backward — expected SoftCapCache");
         // d/dx (cap · tanh(x/cap)) = 1 − tanh²(x/cap) = 1 − (y/cap)²
         for i in 0..self.size {
-            let t = c.output[i] / self.cap;
-            c.dx[i] = delta[i] * (1.0 - t * t);
+            let t = c.output[i].algebraic_div(self.cap);
+            c.dx[i] = delta[i].algebraic_mul(t.tanh_prime_at());
         }
     }
 
