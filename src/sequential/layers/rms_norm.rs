@@ -3,8 +3,9 @@
 use std::{any::Any, io};
 
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
-    sequential::optim::GradVec,
+    sequential::grad::GradVec,
     data::bytes::WriteLe,
     tensor::FloatSlice,
 };
@@ -72,8 +73,8 @@ impl RMSNorm {
         let rms = (ss / n as f32 + EPS).sqrt();
         *inv_rms = 1.0 / rms;
         for i in 0..n {
-            x_hat[i] = input[i] * *inv_rms;
-            normed[i] = gamma[i] * x_hat[i];
+            x_hat[i] = input[i].algebraic_mul(*inv_rms);
+            normed[i] = gamma[i].algebraic_mul(x_hat[i]);
         }
     }
 
@@ -123,7 +124,10 @@ impl RMSNorm {
         }
         let s_n = s / n as f32;
         for i in 0..n {
-            cache.dx[i] = irms * (self.gamma[i] * delta[i] - cache.x_hat[i] * s_n);
+            cache.dx[i] = self.gamma[i]
+                .algebraic_mul(delta[i])
+                .algebraic_sub(cache.x_hat[i].algebraic_mul(s_n))
+                .algebraic_mul(irms);
         }
     }
 
@@ -173,7 +177,10 @@ impl NnLayer for RMSNorm {
         let s_over_n = s / n as f32;
 
         for i in 0..n {
-            d_normed[i] = inv_rms * (self.gamma[i] * d_normed[i] - c.x_hat[i] * s_over_n);
+            d_normed[i] = self.gamma[i]
+                .algebraic_mul(d_normed[i])
+                .algebraic_sub(c.x_hat[i].algebraic_mul(s_over_n))
+                .algebraic_mul(inv_rms);
         }
     }
 
@@ -203,9 +210,9 @@ impl NnLayer for RMSNorm {
         self.norm_size
     }
 
-    fn apply_grads(&mut self, lr: f32, _weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         // Norm scale (gamma): never weight-decayed.
-        self.grads_gamma.apply_to(&mut self.gamma, lr);
+        self.grads_gamma.apply_to(&mut self.gamma, cfg);
     }
     fn clear_grads(&mut self) {
         self.grads_gamma.clear();

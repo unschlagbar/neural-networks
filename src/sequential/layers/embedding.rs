@@ -4,9 +4,10 @@ use iron_oxide::collections::Matrix;
 
 use crate::data::bytes::WriteLe;
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::SliceOps,
-    sequential::optim::GradMatrix,
+    sequential::grad::GradMatrix,
 };
 
 pub struct EmbeddingCache {
@@ -143,9 +144,9 @@ impl NnLayer for EmbeddingLayer {
         self.weights.cols()
     }
 
-    fn apply_grads(&mut self, lr: f32, _weight_decay: f32) {
-        // Embedding table: never weight-decayed (pass 0.0).
-        self.grads.weights.apply_to(&mut self.weights, lr, 0.0);
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
+        // Embedding table: never weight-decayed.
+        self.grads.weights.apply_to(&mut self.weights, cfg, false);
     }
 
     fn clear_grads(&mut self) {

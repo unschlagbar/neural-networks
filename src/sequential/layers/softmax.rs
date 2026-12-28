@@ -18,9 +18,9 @@ impl Logits for [f32] {
         let mut sum = 0.0;
         for v in self.iter_mut() {
             *v = (*v - max).exp();
-            sum += *v;
+            sum = v.algebraic_add(sum);
         }
-        self.iter_mut().for_each(|v| *v /= sum);
+        self.iter_mut().for_each(|v| *v = v.algebraic_div(sum));
     }
 
     fn softmax(&self) -> Box<[f32]> {
@@ -30,11 +30,11 @@ impl Logits for [f32] {
             .iter()
             .map(|&x| {
                 let e = (x - max).exp();
-                sum += e;
+                sum = e.algebraic_add(sum);
                 e
             })
             .collect();
-        out.iter_mut().for_each(|x| *x /= sum);
+        out.iter_mut().for_each(|x| *x = x.algebraic_div(sum));
         out
     }
 

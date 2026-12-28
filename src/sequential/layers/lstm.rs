@@ -2,10 +2,11 @@ use iron_oxide::collections::Matrix;
 
 use crate::tensor::activation::Activation;
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{MatrixOps, SliceOps},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 use std::{any::Any, io};
@@ -188,18 +189,20 @@ impl LSTMLayer {
         self.wo.matvec_into(&cache.xh, &mut cache.ot);
 
         for j in 0..h {
-            cache.ft[j] = (cache.ft[j] + self.b[F][j]).sigmoid_naive();
-            cache.it[j] = (cache.it[j] + self.b[I][j]).sigmoid_naive();
-            cache.ct[j] = (cache.ct[j] + self.b[C][j]).tanh();
-            cache.ot[j] = (cache.ot[j] + self.b[O][j]).sigmoid_naive();
+            cache.ft[j] = cache.ft[j].algebraic_add(self.b[F][j]).sigmoid_naive();
+            cache.it[j] = cache.it[j].algebraic_add(self.b[I][j]).sigmoid_naive();
+            cache.ct[j] = cache.ct[j].algebraic_add(self.b[C][j]).tanh();
+            cache.ot[j] = cache.ot[j].algebraic_add(self.b[O][j]).sigmoid_naive();
         }
 
         for j in 0..h {
-            self.c[j] = cache.ft[j] * cache.c_prev[j] + cache.it[j] * cache.ct[j];
+            self.c[j] = cache.ft[j]
+                .algebraic_mul(cache.c_prev[j])
+                .algebraic_add(cache.it[j].algebraic_mul(cache.ct[j]));
         }
         for j in 0..h {
             let tanh_c = self.c[j].tanh();
-            self.h[j] = cache.ot[j] * tanh_c;
+            self.h[j] = cache.ot[j].algebraic_mul(tanh_c);
             cache.c[j] = tanh_c;
         }
 
@@ -211,22 +214,33 @@ impl LSTMLayer {
         let r = self.input_size + h;
 
         for j in 0..h {
-            delta[j] += self.dh_bptt[j];
+            delta[j] = delta[j].algebraic_add(self.dh_bptt[j]);
         }
 
         for i in 0..h {
-            self.do_[i] = delta[i] * cache.c[i] * cache.ot[i].sigmoid_prime_at();
+            self.do_[i] = delta[i]
+                .algebraic_mul(cache.c[i])
+                .algebraic_mul(cache.ot[i].sigmoid_prime_at());
         }
 
         for i in 0..h {
-            delta[i] = delta[i] * cache.ot[i] * cache.c[i].tanh_prime_at() + self.dc_bptt[i];
+            delta[i] = delta[i]
+                .algebraic_mul(cache.ot[i])
+                .algebraic_mul(cache.c[i].tanh_prime_at())
+                .algebraic_add(self.dc_bptt[i]);
         }
 
         for i in 0..h {
             let dc = delta[i];
-            self.df[i] = dc * cache.c_prev[i] * cache.ft[i].sigmoid_prime_at();
-            self.di[i] = dc * cache.ct[i] * cache.it[i].sigmoid_prime_at();
-            self.dct[i] = dc * cache.it[i] * cache.ct[i].tanh_prime_at();
+            self.df[i] = dc
+                .algebraic_mul(cache.c_prev[i])
+                .algebraic_mul(cache.ft[i].sigmoid_prime_at());
+            self.di[i] = dc
+                .algebraic_mul(cache.ct[i])
+                .algebraic_mul(cache.it[i].sigmoid_prime_at());
+            self.dct[i] = dc
+                .algebraic_mul(cache.it[i])
+                .algebraic_mul(cache.ct[i].tanh_prime_at());
         }
 
         let g = &mut self.grads;
@@ -253,7 +267,7 @@ impl LSTMLayer {
         self.dh_bptt
             .copy_from_slice(&cache.dconcat[self.input_size..]);
         for i in 0..h {
-            self.dc_bptt[i] = delta[i] * cache.ft[i];
+            self.dc_bptt[i] = delta[i].algebraic_mul(cache.ft[i]);
         }
     }
 
@@ -330,22 +344,15 @@ impl NnLayer for LSTMLayer {
         self.hidden_size
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
-        self.grads.wf.clip();
-        self.grads.wi.clip();
-        self.grads.wc.clip();
-        self.grads.wo.clip();
-        self.grads.b.clip();
-        self.grads.h_init_grad.clip();
-        self.grads.c_init_grad.clip();
-        self.grads.wf.apply_to(&mut self.wf, lr, weight_decay);
-        self.grads.wi.apply_to(&mut self.wi, lr, weight_decay);
-        self.grads.wc.apply_to(&mut self.wc, lr, weight_decay);
-        self.grads.wo.apply_to(&mut self.wo, lr, weight_decay);
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
+        self.grads.wf.apply_to(&mut self.wf, cfg, true);
+        self.grads.wi.apply_to(&mut self.wi, cfg, true);
+        self.grads.wc.apply_to(&mut self.wc, cfg, true);
+        self.grads.wo.apply_to(&mut self.wo, cfg, true);
         // `b` is a bias (stored as a matrix): never decayed.
-        self.grads.b.apply_to(&mut self.b, lr, 0.0);
-        self.grads.h_init_grad.apply_to(&mut self.h_init, lr);
-        self.grads.c_init_grad.apply_to(&mut self.c_init, lr);
+        self.grads.b.apply_to(&mut self.b, cfg, false);
+        self.grads.h_init_grad.apply_to(&mut self.h_init, cfg);
+        self.grads.c_init_grad.apply_to(&mut self.c_init, cfg);
     }
 
     fn clear_grads(&mut self) {

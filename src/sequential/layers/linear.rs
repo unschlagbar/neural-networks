@@ -5,9 +5,10 @@ use rand::random_range;
 
 use crate::data::bytes::WriteLe;
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{GRAD_BLOCK, MatrixOps, SliceOps},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 
@@ -206,12 +207,12 @@ impl NnLayer for LinearLayer {
         self.weights.cols()
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         self.flush_grads();
         self.grads
             .weights
-            .apply_to(&mut self.weights, lr, weight_decay);
-        self.grads.biases.apply_to(&mut self.biases, lr);
+            .apply_to(&mut self.weights, cfg, true);
+        self.grads.biases.apply_to(&mut self.biases, cfg);
     }
 
     fn accumulate_init_grad(&mut self) {

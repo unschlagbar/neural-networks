@@ -6,9 +6,10 @@ use iron_oxide::collections::Matrix;
 
 use super::SliceOps;
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
 };
 use crate::tensor::activation::Activation;
 
@@ -132,7 +133,7 @@ impl CausalConv1dLayer {
             }
         }
         for (y, &z) in cache.output.iter_mut().zip(pre.iter()) {
-            *y = z * z.sigmoid();
+            *y = z.silu();
         }
 
         self.ring_pos = (pos + 1) % k;
@@ -145,8 +146,7 @@ impl CausalConv1dLayer {
 
         // Swish gradient: d/dz [z·σ(z)] = σ(z)·(1 + z·(1 − σ(z)))
         for ((dp, &d), &z) in d_pre.iter_mut().zip(delta.iter()).zip(cache.pre_swish.iter()) {
-            let s = z.sigmoid();
-            *dp = d * s * (1.0 + z * (1.0 - s));
+            *dp = d.algebraic_mul(z.silu_prime());
         }
 
         // db += d_pre;  dw[k] += d_pre ⊙ x[t-k].
@@ -233,11 +233,9 @@ impl NnLayer for CausalConv1dLayer {
         self.channels
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
-        self.dw.clip();
-        self.db.clip();
-        self.dw.apply_to(&mut self.weights, lr, weight_decay);
-        self.db.apply_to(&mut self.bias, lr);
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
+        self.dw.apply_to(&mut self.weights, cfg, true);
+        self.db.apply_to(&mut self.bias, cfg);
     }
 
     fn clear_grads(&mut self) {

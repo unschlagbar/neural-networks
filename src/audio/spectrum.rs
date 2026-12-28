@@ -51,7 +51,7 @@ impl Spectrogram {
     pub fn frame(&mut self, samples: &[f32]) -> &[f32] {
         assert_eq!(samples.len(), self.window.len(), "Spectrogram::frame takes one window");
         for (o, (&s, &w)) in self.windowed.iter_mut().zip(samples.iter().zip(&self.window)) {
-            *o = s * w;
+            *o = s.algebraic_mul(w);
         }
         self.fft.power(&self.windowed, &mut self.power);
         &self.power

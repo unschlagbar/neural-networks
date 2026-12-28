@@ -6,15 +6,15 @@ use iron_oxide::collections::Matrix;
 use rand::random_range;
 use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
 
+pub mod grad;
 pub mod io;
 pub mod layer;
 pub mod layers;
-pub mod optim;
 
 pub use layer::{DynCache, NnLayer, SequentialBuilder};
 
 use layers::softmax::Logits;
-use crate::tensor::activation::Activation;
+use crate::{cpu::optim::AdamCfg, tensor::activation::Activation};
 
 pub struct Sequential {
     pub input_size: usize,
@@ -251,11 +251,10 @@ impl Sequential {
         });
     }
 
-    /// Optimizer step for every layer. `weight_decay` is the decoupled decay
-    /// (λ); `0.0` is plain Adam.
-    pub fn step(&mut self, lr: f32, weight_decay: f32) {
+    /// AdamW step of every layer. Clears the gradients.
+    pub fn step(&mut self, cfg: &AdamCfg) {
         self.layers.par_iter_mut().for_each(|layer| {
-            layer.apply_grads(lr, weight_decay);
+            layer.apply_grads(cfg);
             layer.clear_grads();
         });
     }

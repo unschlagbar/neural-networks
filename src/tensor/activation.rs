@@ -26,16 +26,16 @@ impl Activation for f32 {
     #[inline]
     fn sigmoid(self) -> f32 {
         if self >= 0.0 {
-            1.0 / (1.0 + (-self).exp())
+            self.sigmoid_naive()
         } else {
             let e = self.exp();
-            e / (1.0 + e)
+            e.algebraic_div(e.algebraic_add(1.0))
         }
     }
 
     #[inline]
     fn sigmoid_naive(self) -> f32 {
-        1.0 / (1.0 + (-self).exp())
+        (-self).exp().algebraic_add(1.0).recip()
     }
 
     #[inline]
@@ -58,13 +58,13 @@ impl Activation for f32 {
 
     #[inline]
     fn silu(self) -> f32 {
-        self * self.sigmoid()
+        self.algebraic_mul(self.sigmoid())
     }
 
     #[inline]
     fn silu_prime(self) -> f32 {
         let s = self.sigmoid();
-        s * (1.0 + self * (1.0 - s))
+        s.algebraic_mul(self.algebraic_mul(1.0 - s).algebraic_add(1.0))
     }
 
     #[inline]
@@ -78,11 +78,11 @@ impl Activation for f32 {
 
     #[inline]
     fn sigmoid_prime_at(self) -> f32 {
-        self * (1.0 - self)
+        self.algebraic_mul(1.0 - self)
     }
 
     #[inline]
     fn tanh_prime_at(self) -> f32 {
-        1.0 - self * self
+        (-self).algebraic_mul(self).algebraic_add(1.0)
     }
 }

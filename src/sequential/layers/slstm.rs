@@ -4,12 +4,13 @@ use iron_oxide::collections::Matrix;
 use rand::random_range;
 
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{
         GRAD_BLOCK, MatrixOps, SliceOps,
     },
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 use std::{any::Any, io};
@@ -246,6 +247,7 @@ impl SLSTMLayer {
             let ot = cache.ot_pre[j].sigmoid();
             let log_f = cache.ft_pre[j].log_sigmoid_1p();
 
+            // Plain ops up to the exponents: fm − m has to cancel to exactly 0.
             let fm = log_f + cache.m_prev[j];
             let np = cache.n_prev[j];
             let first = np == 0.0;
@@ -258,8 +260,10 @@ impl SLSTMLayer {
             let i_prime = (cache.it_pre[j] - m).exp();
             let f_prime = if first { 0.0 } else { (fm - m).exp() };
 
-            let c = f_prime * cache.c_prev[j] + i_prime * zt;
-            let n = f_prime * np + i_prime;
+            let c = f_prime
+                .algebraic_mul(cache.c_prev[j])
+                .algebraic_add(i_prime.algebraic_mul(zt));
+            let n = f_prime.algebraic_mul(np).algebraic_add(i_prime);
 
             cache.zt[j] = zt;
             cache.ot[j] = ot;
@@ -270,7 +274,7 @@ impl SLSTMLayer {
             cache.c[j] = c;
             cache.n[j] = n;
             // h = o·c/n — c and n both carry exp(−m), so it cancels in the ratio.
-            cache.h[j] = ot * c / n;
+            cache.h[j] = ot.algebraic_mul(c).algebraic_div(n);
         }
 
         // Propagate persistent state
@@ -293,33 +297,41 @@ impl SLSTMLayer {
         let dob = &mut self.pend_do[slot * h..(slot + 1) * h];
 
         for j in 0..h {
-            let d = delta[j] + self.dh_bptt[j];
+            let d = delta[j].algebraic_add(self.dh_bptt[j]);
             delta[j] = d;
             let ot = cache.ot[j];
-            let n = cache.n[j];
+            let inv_n = cache.n[j].recip();
+            // dL/d(c/n)
+            let dr = d.algebraic_mul(ot);
+            let ratio = cache.c[j].algebraic_mul(inv_n);
 
             //   h = o · (c / n)   →   do/dõ = δh · c/n · o·(1-o)
-            dob[j] = d * (cache.c[j] / n) * ot * (1.0 - ot);
+            dob[j] = d.algebraic_mul(ratio).algebraic_mul(ot.sigmoid_prime_at());
 
-            let dc = d * ot / n + self.dc_bptt[j];
-            let dn = d * ot * (-cache.c[j]) / (n * n) + self.dn_bptt[j];
+            let dc_h = dr.algebraic_mul(inv_n);
+            let dc = dc_h.algebraic_add(self.dc_bptt[j]);
+            let dn = self.dn_bptt[j].algebraic_sub(dc_h.algebraic_mul(ratio));
 
-            let df_prime = dc * cache.c_prev[j] + dn * cache.n_prev[j];
-            let di_prime = dc * cache.zt[j] + dn;
-            let dz_post = dc * cache.i_prime[j]; // dL/dz (post-tanh)
+            let df_prime = dc
+                .algebraic_mul(cache.c_prev[j])
+                .algebraic_add(dn.algebraic_mul(cache.n_prev[j]));
+            let di_prime = dc.algebraic_mul(cache.zt[j]).algebraic_add(dn);
+            let dz_post = dc.algebraic_mul(cache.i_prime[j]); // dL/dz (post-tanh)
 
             // tanh derivative for z
-            dz[j] = dz_post * (1.0 - cache.zt[j] * cache.zt[j]);
+            dz[j] = dz_post.algebraic_mul(cache.zt[j].tanh_prime_at());
 
             // i' = exp(ĩ − m)   →   dĩ = di' · i'     (m treated as constant — see header)
-            di[j] = di_prime * cache.i_prime[j];
+            di[j] = di_prime.algebraic_mul(cache.i_prime[j]);
 
             let sigm_f = cache.ft_pre[j].sigmoid();
-            df[j] = df_prime * cache.f_prime[j] * (1.0 - sigm_f);
+            df[j] = df_prime
+                .algebraic_mul(cache.f_prime[j])
+                .algebraic_mul(1.0 - sigm_f);
 
             // BPTT channels for t-1
-            self.dc_bptt[j] = dc * cache.f_prime[j];
-            self.dn_bptt[j] = dn * cache.f_prime[j];
+            self.dc_bptt[j] = dc.algebraic_mul(cache.f_prime[j]);
+            self.dn_bptt[j] = dn.algebraic_mul(cache.f_prime[j]);
         }
 
         // ── 4. Bias gradients (per step — h-sized, cheap)
@@ -476,19 +488,17 @@ impl NnLayer for SLSTMLayer {
         self.hidden_size
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         self.flush_grads();
-        self.grads.wi.clip();
-        self.grads.wo.clip();
 
-        self.grads.wz.apply_to(&mut self.wz, lr, weight_decay);
-        self.grads.wi.apply_to(&mut self.wi, lr, weight_decay);
-        self.grads.wf.apply_to(&mut self.wf, lr, weight_decay);
-        self.grads.wo.apply_to(&mut self.wo, lr, weight_decay);
-        self.grads.bz.apply_to(&mut self.bz, lr);
-        self.grads.bi.apply_to(&mut self.bi, lr);
-        self.grads.bf.apply_to(&mut self.bf, lr);
-        self.grads.bo.apply_to(&mut self.bo, lr);
+        self.grads.wz.apply_to(&mut self.wz, cfg, true);
+        self.grads.wi.apply_to(&mut self.wi, cfg, true);
+        self.grads.wf.apply_to(&mut self.wf, cfg, true);
+        self.grads.wo.apply_to(&mut self.wo, cfg, true);
+        self.grads.bz.apply_to(&mut self.bz, cfg);
+        self.grads.bi.apply_to(&mut self.bi, cfg);
+        self.grads.bf.apply_to(&mut self.bf, cfg);
+        self.grads.bo.apply_to(&mut self.bo, cfg);
 
     }
 

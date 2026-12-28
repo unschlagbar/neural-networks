@@ -1,5 +1,7 @@
 //! Mel filterbanks over a power spectrum.
 
+use crate::tensor::FloatSlice;
+
 /// Floor under every energy before the log, about -100 dB.
 const ENERGY_FLOOR: f32 = 1e-10;
 
@@ -133,7 +135,7 @@ impl MelFilterBank {
         assert_eq!(power.len(), self.bins, "MelFilterBank: power spectrum length");
         assert_eq!(out.len(), self.filters.len(), "MelFilterBank: one output per filter");
         for (o, (first, weights)) in out.iter_mut().zip(&self.filters) {
-            let e: f32 = weights.iter().zip(&power[*first..]).map(|(w, p)| w * p).sum();
+            let e = weights.dot(&power[*first..first + weights.len()]);
             *o = (e + ENERGY_FLOOR).ln();
         }
     }
@@ -147,24 +149,24 @@ impl MelFilterBank {
         assert_eq!(power.len(), self.bins, "MelFilterBank::invert: power spectrum length");
         let mut back = vec![0.0; self.bins];
         self.transpose(energies, &mut back);
-        let mut sq = vec![0.0; self.bins];
+        let mut sq: Vec<f32> = vec![0.0; self.bins];
         for (first, weights) in &self.filters {
             for (s, w) in sq[*first..].iter_mut().zip(weights) {
-                *s += w * w;
+                *s = s.algebraic_add(w.algebraic_mul(*w));
             }
         }
         for ((p, &b), &s) in power.iter_mut().zip(&back).zip(&sq) {
-            *p = if s > 0.0 { b / s } else { 0.0 };
+            *p = if s > 0.0 { b.algebraic_div(s) } else { 0.0 };
         }
         let mut fit = vec![0.0; self.filters.len()];
         let mut fit_back = vec![0.0; self.bins];
         for _ in 0..iters {
             for (f, (first, weights)) in fit.iter_mut().zip(&self.filters) {
-                *f = weights.iter().zip(&power[*first..]).map(|(w, p)| w * p).sum();
+                *f = weights.dot(&power[*first..first + weights.len()]);
             }
             self.transpose(&fit, &mut fit_back);
             for ((p, &b), &f) in power.iter_mut().zip(&back).zip(&fit_back) {
-                *p *= b / (f + ENERGY_FLOOR);
+                *p = p.algebraic_mul(b.algebraic_div(f.algebraic_add(ENERGY_FLOOR)));
             }
         }
     }
@@ -174,14 +176,14 @@ impl MelFilterBank {
         out.fill(0.0);
         for (&e, (first, weights)) in e.iter().zip(&self.filters) {
             for (o, w) in out[*first..].iter_mut().zip(weights) {
-                *o += w * e;
+                *o = o.algebraic_add(w.algebraic_mul(e));
             }
         }
     }
 
     /// `ln` of a spectrum's total energy, floored like the filter energies.
     pub fn log_total_energy(power: &[f32]) -> f32 {
-        (power.iter().sum::<f32>() + ENERGY_FLOOR).ln()
+        (power.sum() + ENERGY_FLOOR).ln()
     }
 }
 
