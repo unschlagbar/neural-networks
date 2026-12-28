@@ -456,7 +456,7 @@ impl Corpus {
     /// `SCALE_UTTERANCES` training transcripts: where the backbone is used to
     /// reading its input. On the CPU, so it needs no room on the device.
     pub(super) fn text_scale(&self, model_path: &str) -> Vec<f32> {
-        let text = crate::infer::Hierarchical::load(model_path)
+        let mut text = crate::infer::Hierarchical::load(model_path)
             .unwrap_or_else(|e| panic!("{model_path}: {e}"));
         let words: Vec<Vec<u16>> = self
             .train()

@@ -380,6 +380,7 @@ fn kron_cell_matches_infer() {
     let got = y.to_host(&gpu).data;
 
     let mut st = vec![0.0; b * reference.state_len()];
+    let mut tmp = Default::default();
     let mut want = vec![0.0; b * t * d];
     for ti in 0..t {
         let xs: Vec<f32> = (0..b)
@@ -390,7 +391,7 @@ fn kron_cell_matches_infer() {
             })
             .collect();
         let mut ys = vec![0.0; b * d];
-        reference.step(&xs, b, &mut st, &mut ys);
+        reference.step(&xs, b, &mut st, &mut ys, &mut tmp);
         for bi in 0..b {
             want[(bi * t + ti) * d..(bi * t + ti + 1) * d]
                 .copy_from_slice(&ys[bi * d..(bi + 1) * d]);

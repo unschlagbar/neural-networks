@@ -1,4 +1,5 @@
-use super::layers::{Cell, MLstm, PAR_MIN, SLstm};
+use super::layers::{Block, Cell, MLstm, PAR_MIN, SLstm};
+use super::scratch::Buf;
 use super::*;
 use crate::config::up_of;
 use crate::cpu;
@@ -115,12 +116,13 @@ fn check(mut cpu: impl FnMut(&Tensor) -> Tensor, blk: &Block) {
     let x = Tensor::random(&[b, t, h], 1.0);
     let want = cpu(&x);
     let mut st = blk.state(b);
+    let mut tmp = Scratch::default();
     let mut got = vec![0.0; b * t * h];
     for s in 0..t {
         let mut row: Vec<f32> = (0..b)
             .flat_map(|r| x.data[(r * t + s) * h..(r * t + s + 1) * h].to_vec())
             .collect();
-        blk.step(&mut row, b, &mut st);
+        blk.step(&mut row, b, &mut st, &mut tmp);
         for r in 0..b {
             got[(r * t + s) * h..(r * t + s + 1) * h].copy_from_slice(&row[r * h..(r + 1) * h]);
         }
@@ -168,22 +170,27 @@ fn mlstm_block_steps_like_cpu() {
     check(|x| b.forward(x), &blk);
 }
 
+/// One row, fewer rows than threads, and more, all through one partial buffer.
 #[test]
-fn single_row_parallel_matmul() {
+fn parallel_matmul() {
     let (k, n) = (1023, 97);
     assert!(k * n >= PAR_MIN);
-    let x = Tensor::random(&[1, k], 1.0);
-    let w = Tensor::random(&[k, n], 1.0);
-    let mut got = vec![0.0; n];
-    Gemm::new(1, k, n).par_nn(&x.data, &w.data, &mut got);
-    for (j, g) in got.iter().enumerate() {
-        let want: f64 = (0..k)
-            .map(|p| x.data[p] as f64 * w.data[p * n + j] as f64)
-            .sum();
-        assert!(
-            (*g as f64 - want).abs() < 1e-3 * want.abs().max(1.0),
-            "{j}: {g} vs {want}"
-        );
+    let mut partial = Buf::default();
+    for m in [1, 3, 2 * rayon::current_num_threads() + 1] {
+        let x = Tensor::random(&[m, k], 1.0);
+        let w = Tensor::random(&[k, n], 1.0);
+        let mut got = vec![f32::NAN; m * n];
+        Gemm::new(m, k, n).par_nn(&x.data, &w.data, &mut got, &mut partial);
+        for (at, g) in got.iter().enumerate() {
+            let (r, j) = (at / n, at % n);
+            let want: f64 = (0..k)
+                .map(|p| x.data[r * k + p] as f64 * w.data[p * n + j] as f64)
+                .sum();
+            assert!(
+                (*g as f64 - want).abs() < 1e-3 * want.abs().max(1.0),
+                "{m} rows, {r},{j}: {g} vs {want}"
+            );
+        }
     }
 }
 
