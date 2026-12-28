@@ -35,3 +35,17 @@ fn matches_the_direct_dft() {
         );
     }
 }
+
+#[test]
+fn inverse_real_undoes_spectrum() {
+    let n = 32;
+    let x: Vec<f32> = (0..n).map(|i| ((i * 13) % 9) as f32 - 4.0).collect();
+    let mut fft = Fft::new(n);
+    let (mut re, mut im) = (vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]);
+    fft.spectrum(&x, &mut re, &mut im);
+    let mut back = vec![0.0; n];
+    fft.inverse_real(&re, &im, &mut back);
+    for (k, (&a, &b)) in x.iter().zip(&back).enumerate() {
+        assert!((a - b).abs() < 1e-4, "sample {k}: {a} vs {b}");
+    }
+}

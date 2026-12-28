@@ -138,6 +138,47 @@ impl MelFilterBank {
         }
     }
 
+    /// A non-negative power spectrum (`n_fft / 2 + 1` bins) whose filter
+    /// energies approach `energies`: least squares by multiplicative updates
+    /// (Lee & Seung), which keep every bin non-negative. Bins no filter covers
+    /// stay zero.
+    pub fn invert(&self, energies: &[f32], iters: usize, power: &mut [f32]) {
+        assert_eq!(energies.len(), self.filters.len(), "MelFilterBank::invert: one energy per filter");
+        assert_eq!(power.len(), self.bins, "MelFilterBank::invert: power spectrum length");
+        let mut back = vec![0.0; self.bins];
+        self.transpose(energies, &mut back);
+        let mut sq = vec![0.0; self.bins];
+        for (first, weights) in &self.filters {
+            for (s, w) in sq[*first..].iter_mut().zip(weights) {
+                *s += w * w;
+            }
+        }
+        for ((p, &b), &s) in power.iter_mut().zip(&back).zip(&sq) {
+            *p = if s > 0.0 { b / s } else { 0.0 };
+        }
+        let mut fit = vec![0.0; self.filters.len()];
+        let mut fit_back = vec![0.0; self.bins];
+        for _ in 0..iters {
+            for (f, (first, weights)) in fit.iter_mut().zip(&self.filters) {
+                *f = weights.iter().zip(&power[*first..]).map(|(w, p)| w * p).sum();
+            }
+            self.transpose(&fit, &mut fit_back);
+            for ((p, &b), &f) in power.iter_mut().zip(&back).zip(&fit_back) {
+                *p *= b / (f + ENERGY_FLOOR);
+            }
+        }
+    }
+
+    /// `Mᵀ · e` of the filter matrix `M`, one value per bin.
+    fn transpose(&self, e: &[f32], out: &mut [f32]) {
+        out.fill(0.0);
+        for (&e, (first, weights)) in e.iter().zip(&self.filters) {
+            for (o, w) in out[*first..].iter_mut().zip(weights) {
+                *o += w * e;
+            }
+        }
+    }
+
     /// `ln` of a spectrum's total energy, floored like the filter energies.
     pub fn log_total_energy(power: &[f32]) -> f32 {
         (power.iter().sum::<f32>() + ENERGY_FLOOR).ln()

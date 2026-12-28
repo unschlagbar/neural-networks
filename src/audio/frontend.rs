@@ -20,8 +20,13 @@ impl LogMel {
     pub fn new() -> Self {
         Self {
             spectrum: Spectrogram::new(AUDIO_WIN, AUDIO_N_FFT, Window::Hann),
-            bank: MelFilterBank::slaney(AUDIO_N_MELS, AUDIO_SR, AUDIO_N_FFT, 0.0, AUDIO_SR as f32 / 2.0),
+            bank: Self::bank(),
         }
+    }
+
+    /// The filterbank behind the mel bins.
+    pub fn bank() -> MelFilterBank {
+        MelFilterBank::slaney(AUDIO_N_MELS, AUDIO_SR, AUDIO_N_FFT, 0.0, AUDIO_SR as f32 / 2.0)
     }
 
     /// Features of one `AUDIO_WIN`-sample window into `out` (`AUDIO_FEATS` long):

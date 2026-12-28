@@ -60,6 +60,42 @@ impl Fft {
         }
     }
 
+    /// `X_k` for `k = 0..=n/2` of `input` zero-padded to the transform length,
+    /// into `re` and `im` (`n/2 + 1` each).
+    pub fn spectrum(&mut self, input: &[f32], re: &mut [f32], im: &mut [f32]) {
+        assert!(input.len() <= self.n, "Fft::spectrum: input longer than the transform");
+        let bins = self.n / 2 + 1;
+        assert!(re.len() == bins && im.len() == bins, "Fft::spectrum: output is n/2 + 1 bins");
+        self.re[..input.len()].copy_from_slice(input);
+        self.re[input.len()..].fill(0.0);
+        self.im.fill(0.0);
+        self.transform();
+        re.copy_from_slice(&self.re[..bins]);
+        im.copy_from_slice(&self.im[..bins]);
+    }
+
+    /// The real signal (`n` samples) whose half spectrum is `re`/`im`
+    /// (`n/2 + 1` bins): the inverse of [`spectrum`](Self::spectrum).
+    pub fn inverse_real(&mut self, re: &[f32], im: &[f32], out: &mut [f32]) {
+        let n = self.n;
+        assert!(re.len() == n / 2 + 1 && im.len() == n / 2 + 1, "Fft::inverse_real: n/2 + 1 bins");
+        assert_eq!(out.len(), n, "Fft::inverse_real: output is n samples");
+        // The inverse as a forward transform of the conjugate of the full,
+        // Hermitian spectrum.
+        for k in 0..=n / 2 {
+            self.re[k] = re[k];
+            self.im[k] = -im[k];
+        }
+        for k in n / 2 + 1..n {
+            self.re[k] = re[n - k];
+            self.im[k] = im[n - k];
+        }
+        self.transform();
+        for (o, &r) in out.iter_mut().zip(&self.re) {
+            *o = r / n as f32;
+        }
+    }
+
     /// The linear convolution of `a` and `b`, `a.len() + b.len() − 1` long;
     /// the transform must be at least that long. Both real inputs ride in one
     /// complex transform (`a + ib`), whose spectrum separates them by symmetry.
