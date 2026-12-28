@@ -115,7 +115,7 @@ impl SiluDenseLayer {
 
         // y = z · σ(z)
         for (y, &z) in cache.output.iter_mut().zip(&cache.pre_activation) {
-            *y = z.silu();
+            *y = z.silu_fast();
         }
     }
 
@@ -123,7 +123,7 @@ impl SiluDenseLayer {
     ///     silu'(z) = σ(z) · (1 + z · (1 − σ(z)))
     pub fn backward(&mut self, delta: &mut [f32], cache: &mut SiluDenseCache) {
         for (d, &z) in delta.iter_mut().zip(cache.pre_activation.iter()) {
-            *d = d.algebraic_mul(z.silu_prime());
+            *d = d.algebraic_mul(z.silu_prime_fast());
         }
 
         self.grads.weights.matrix().add_outer(&cache.input, delta);
@@ -197,3 +197,7 @@ impl NnLayer for SiluDenseLayer {
         self.grads.biases.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/sequential/layers/silu_dense.rs"]
+mod tests;
