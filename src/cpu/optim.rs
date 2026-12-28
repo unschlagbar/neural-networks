@@ -1,4 +1,4 @@
-//! AdamW for the `cpu` layers.
+//! AdamW for the `cpu` and `sequential` layers.
 
 use crate::config::{BETA2_BASE, BETA2_BASE_BATCH};
 
@@ -17,7 +17,7 @@ pub struct AdamCfg {
     pub t: u64,
 }
 
-/// Default per-element gradient clip, matching `sequential::optim`.
+/// Default per-element gradient clip.
 pub const GRAD_CLIP: f32 = 5.0;
 
 impl AdamCfg {

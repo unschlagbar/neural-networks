@@ -6,9 +6,10 @@ use iron_oxide::collections::Matrix;
 
 use super::SliceOps;
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
 };
 use crate::tensor::activation::Activation;
 
@@ -233,11 +234,9 @@ impl NnLayer for CausalConv1dLayer {
         self.channels
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
-        self.dw.clip();
-        self.db.clip();
-        self.dw.apply_to(&mut self.weights, lr, weight_decay);
-        self.db.apply_to(&mut self.bias, lr);
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
+        self.dw.apply_to(&mut self.weights, cfg, true);
+        self.db.apply_to(&mut self.bias, cfg);
     }
 
     fn clear_grads(&mut self) {

@@ -4,9 +4,10 @@ use iron_oxide::collections::Matrix;
 
 use crate::data::bytes::WriteLe;
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{GRAD_BLOCK, MatrixOps, SliceOps},
-    sequential::optim::GradMatrix,
+    sequential::grad::GradMatrix,
     tensor::FloatSlice,
 };
 
@@ -178,11 +179,10 @@ impl NnLayer for LinearNBLayer {
         self.weights.cols()
     }
 
-    fn apply_grads(&mut self, lr: f32, _weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         self.flush_grads();
-        self.grads.weights.clip();
-        // No-bias logit / embedding-like head: never weight-decayed (pass 0.0).
-        self.grads.weights.apply_to(&mut self.weights, lr, 0.0);
+        // No-bias logit / embedding-like head: never weight-decayed.
+        self.grads.weights.apply_to(&mut self.weights, cfg, false);
     }
 
     fn accumulate_init_grad(&mut self) {

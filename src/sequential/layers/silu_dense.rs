@@ -5,9 +5,10 @@ use rand::random_range;
 
 use crate::data::bytes::WriteLe;
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{MatrixOps, SliceOps},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 use crate::tensor::activation::Activation;
@@ -185,11 +186,11 @@ impl NnLayer for SiluDenseLayer {
         self.weights.cols()
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         self.grads
             .weights
-            .apply_to(&mut self.weights, lr, weight_decay);
-        self.grads.biases.apply_to(&mut self.biases, lr);
+            .apply_to(&mut self.weights, cfg, true);
+        self.grads.biases.apply_to(&mut self.biases, cfg);
     }
 
     fn clear_grads(&mut self) {

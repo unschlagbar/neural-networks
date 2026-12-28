@@ -2,10 +2,11 @@ use iron_oxide::collections::Matrix;
 
 use crate::tensor::activation::Activation;
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{MatrixOps, SliceOps},
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 use std::{any::Any, io};
@@ -330,22 +331,15 @@ impl NnLayer for LSTMLayer {
         self.hidden_size
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
-        self.grads.wf.clip();
-        self.grads.wi.clip();
-        self.grads.wc.clip();
-        self.grads.wo.clip();
-        self.grads.b.clip();
-        self.grads.h_init_grad.clip();
-        self.grads.c_init_grad.clip();
-        self.grads.wf.apply_to(&mut self.wf, lr, weight_decay);
-        self.grads.wi.apply_to(&mut self.wi, lr, weight_decay);
-        self.grads.wc.apply_to(&mut self.wc, lr, weight_decay);
-        self.grads.wo.apply_to(&mut self.wo, lr, weight_decay);
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
+        self.grads.wf.apply_to(&mut self.wf, cfg, true);
+        self.grads.wi.apply_to(&mut self.wi, cfg, true);
+        self.grads.wc.apply_to(&mut self.wc, cfg, true);
+        self.grads.wo.apply_to(&mut self.wo, cfg, true);
         // `b` is a bias (stored as a matrix): never decayed.
-        self.grads.b.apply_to(&mut self.b, lr, 0.0);
-        self.grads.h_init_grad.apply_to(&mut self.h_init, lr);
-        self.grads.c_init_grad.apply_to(&mut self.c_init, lr);
+        self.grads.b.apply_to(&mut self.b, cfg, false);
+        self.grads.h_init_grad.apply_to(&mut self.h_init, cfg);
+        self.grads.c_init_grad.apply_to(&mut self.c_init, cfg);
     }
 
     fn clear_grads(&mut self) {

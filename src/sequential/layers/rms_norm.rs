@@ -3,8 +3,9 @@
 use std::{any::Any, io};
 
 use crate::{
+    cpu::optim::AdamCfg,
     sequential::layer::{DynCache, NnLayer},
-    sequential::optim::GradVec,
+    sequential::grad::GradVec,
     data::bytes::WriteLe,
     tensor::FloatSlice,
 };
@@ -203,9 +204,9 @@ impl NnLayer for RMSNorm {
         self.norm_size
     }
 
-    fn apply_grads(&mut self, lr: f32, _weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         // Norm scale (gamma): never weight-decayed.
-        self.grads_gamma.apply_to(&mut self.gamma, lr);
+        self.grads_gamma.apply_to(&mut self.gamma, cfg);
     }
     fn clear_grads(&mut self) {
         self.grads_gamma.clear();

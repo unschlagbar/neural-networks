@@ -68,11 +68,11 @@ Interior projections are weight-decayed; embeddings and the logit head are not, 
 
 ### Sequential (`src/sequential/`)
 
-A flat per-timestep layer stack used by `smart-light`'s wake-word detector. Layers own weights and gradients and step on per-tensor AdamW (`optim.rs`). The `NNM1` file format (`io.rs`) must stay byte-compatible.
+A flat per-timestep layer stack used by `smart-light`'s wake-word detector. Layers own weights and gradients and step on AdamW from an `AdamCfg`, like the CPU layers (`cpu::optim`). The `NNM1` file format (`io.rs`) must stay byte-compatible.
 
 ### Optimizer (`src/gpu/arena.rs`)
 
-CPU: AdamW per layer (`cpu::optim`). `BATCH_SIZE` windows accumulate per step. GPU: every parameter, gradient and moment lives in a **parameter arena**, one per stage (encoder incl. char table, backbone, decoder) so each stage gets its own `AdamCfg` (`ENCODER_LR_SCALE`, `DECODER_LR_SCALE`, per-stack weight decay). Layers hold non-owning windows into it; a step is one `adamw_arena_q8` launch per arena, and every weight has a fixed device address. Layers enumerate their tensors once in `param_slots` with a `ParamKind` (`Decay`/`NoDecay`/`Frozen`). `bind` carries parameters across and gives back zeroed grads and moments; nothing allocates what the arena will provide. Moments are **8-bit** (arXiv 2110.02861): a byte per element into a 256-entry non-uniform map, one fp32 scale per 2048-element block, dequantized into registers per step; `v` rounds up. The fp32 reference is `arena::step_slots`.
+CPU: AdamW per layer (`cpu::optim`), shared by `Sequential`. `BATCH_SIZE` windows accumulate per step. GPU: every parameter, gradient and moment lives in a **parameter arena**, one per stage (encoder incl. char table, backbone, decoder) so each stage gets its own `AdamCfg` (`ENCODER_LR_SCALE`, `DECODER_LR_SCALE`, per-stack weight decay). Layers hold non-owning windows into it; a step is one `adamw_arena_q8` launch per arena, and every weight has a fixed device address. Layers enumerate their tensors once in `param_slots` with a `ParamKind` (`Decay`/`NoDecay`/`Frozen`). `bind` carries parameters across and gives back zeroed grads and moments; nothing allocates what the arena will provide. Moments are **8-bit** (arXiv 2110.02861): a byte per element into a 256-entry non-uniform map, one fp32 scale per 2048-element block, dequantized into registers per step; `v` rounds up. The fp32 reference is `arena::step_slots`.
 
 ### Saved activations and offload (`src/gpu/offload.rs`)
 

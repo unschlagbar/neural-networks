@@ -4,12 +4,13 @@ use iron_oxide::collections::Matrix;
 use rand::random_range;
 
 use crate::{
+    cpu::optim::AdamCfg,
     data::bytes::WriteLe,
     sequential::layer::{DynCache, NnLayer},
     sequential::layers::{
         GRAD_BLOCK, MatrixOps, SliceOps,
     },
-    sequential::optim::{GradMatrix, GradVec},
+    sequential::grad::{GradMatrix, GradVec},
     tensor::FloatSlice,
 };
 use std::{any::Any, io};
@@ -476,19 +477,17 @@ impl NnLayer for SLSTMLayer {
         self.hidden_size
     }
 
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32) {
+    fn apply_grads(&mut self, cfg: &AdamCfg) {
         self.flush_grads();
-        self.grads.wi.clip();
-        self.grads.wo.clip();
 
-        self.grads.wz.apply_to(&mut self.wz, lr, weight_decay);
-        self.grads.wi.apply_to(&mut self.wi, lr, weight_decay);
-        self.grads.wf.apply_to(&mut self.wf, lr, weight_decay);
-        self.grads.wo.apply_to(&mut self.wo, lr, weight_decay);
-        self.grads.bz.apply_to(&mut self.bz, lr);
-        self.grads.bi.apply_to(&mut self.bi, lr);
-        self.grads.bf.apply_to(&mut self.bf, lr);
-        self.grads.bo.apply_to(&mut self.bo, lr);
+        self.grads.wz.apply_to(&mut self.wz, cfg, true);
+        self.grads.wi.apply_to(&mut self.wi, cfg, true);
+        self.grads.wf.apply_to(&mut self.wf, cfg, true);
+        self.grads.wo.apply_to(&mut self.wo, cfg, true);
+        self.grads.bz.apply_to(&mut self.bz, cfg);
+        self.grads.bi.apply_to(&mut self.bi, cfg);
+        self.grads.bf.apply_to(&mut self.bf, cfg);
+        self.grads.bo.apply_to(&mut self.bo, cfg);
 
     }
 

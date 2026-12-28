@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::io;
 
+use crate::cpu::optim::AdamCfg;
 use super::Sequential;
 use super::layers::{
     causal_conv1d::CausalConv1dLayer, dropout::DropoutLayer, embedding::EmbeddingLayer,
@@ -56,12 +57,9 @@ pub trait NnLayer: Dyn + Send + Sync {
     fn input_size(&self) -> usize;
     fn output_size(&self) -> usize;
 
-    /// Apply accumulated gradients. `weight_decay` is the per-step decoupled
-    /// decay coefficient (λ) applied to this layer's *decay-eligible* weight
-    /// matrices (interior projections); embedding tables, no-bias logit heads,
-    /// biases and norm scales are never decayed regardless of λ. Pass `0.0` for
-    /// plain Adam, a positive λ for AdamW.
-    fn apply_grads(&mut self, lr: f32, weight_decay: f32);
+    /// One AdamW step from the accumulated gradients. Only interior projections
+    /// decay; embedding tables, no-bias logit heads, biases and norm scales never do.
+    fn apply_grads(&mut self, cfg: &AdamCfg);
 
     /// Every learnable tensor, in `save` order.
     fn params_mut(&mut self) -> Vec<&mut [f32]>;
