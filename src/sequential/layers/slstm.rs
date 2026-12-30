@@ -242,39 +242,41 @@ impl SLSTMLayer {
         self.wf.matvec_acc(&cache.xh, &mut cache.ft_pre);
         self.wo.matvec_acc(&cache.xh, &mut cache.ot_pre);
 
+        for (z, &pre) in cache.zt.iter_mut().zip(&cache.zt_pre) {
+            *z = pre.tanh_fast();
+        }
+        for (o, &pre) in cache.ot.iter_mut().zip(&cache.ot_pre) {
+            *o = pre.sigmoid_fast();
+        }
+        for (f, &pre) in cache.log_f.iter_mut().zip(&cache.ft_pre) {
+            *f = pre.log_sigmoid_fast();
+        }
+
+        // Equal-length slices, so the loops below vectorize.
+        let (n_prev, c_prev, m_prev) = (&cache.n_prev[..h], &cache.c_prev[..h], &cache.m_prev[..h]);
+        let (it_pre, log_f) = (&cache.it_pre[..h], &cache.log_f[..h]);
+        let (i_prime, f_prime) = (&mut cache.i_prime[..h], &mut cache.f_prime[..h]);
+        let m = &mut cache.m[..h];
         for j in 0..h {
-            let zt = cache.zt_pre[j].tanh();
-            let ot = cache.ot_pre[j].sigmoid();
-            let log_f = cache.ft_pre[j].log_sigmoid_1p();
+            // Plain ops up to the exponents: m − fm has to cancel to exactly 0.
+            let fm = log_f[j] + m_prev[j];
+            let first = n_prev[j] == 0.0;
+            m[j] = if first { it_pre[j] } else { fm.max(it_pre[j]) };
+            i_prime[j] = (m[j] - it_pre[j]).exp_neg_fast();
+            let kept = (m[j] - fm).exp_neg_fast();
+            f_prime[j] = if first { 0.0 } else { kept };
+        }
 
-            // Plain ops up to the exponents: fm − m has to cancel to exactly 0.
-            let fm = log_f + cache.m_prev[j];
-            let np = cache.n_prev[j];
-            let first = np == 0.0;
-            let m = if first {
-                cache.it_pre[j]
-            } else {
-                fm.max(cache.it_pre[j])
-            };
-
-            let i_prime = (cache.it_pre[j] - m).exp();
-            let f_prime = if first { 0.0 } else { (fm - m).exp() };
-
-            let c = f_prime
-                .algebraic_mul(cache.c_prev[j])
-                .algebraic_add(i_prime.algebraic_mul(zt));
-            let n = f_prime.algebraic_mul(np).algebraic_add(i_prime);
-
-            cache.zt[j] = zt;
-            cache.ot[j] = ot;
-            cache.log_f[j] = log_f;
-            cache.m[j] = m;
-            cache.i_prime[j] = i_prime;
-            cache.f_prime[j] = f_prime;
-            cache.c[j] = c;
-            cache.n[j] = n;
+        let (zt, ot) = (&cache.zt[..h], &cache.ot[..h]);
+        let (c, n) = (&mut cache.c[..h], &mut cache.n[..h]);
+        let out = &mut cache.h[..h];
+        for j in 0..h {
+            c[j] = f_prime[j]
+                .algebraic_mul(c_prev[j])
+                .algebraic_add(i_prime[j].algebraic_mul(zt[j]));
+            n[j] = f_prime[j].algebraic_mul(n_prev[j]).algebraic_add(i_prime[j]);
             // h = o·c/n — c and n both carry exp(−m), so it cancels in the ratio.
-            cache.h[j] = ot.algebraic_mul(c).algebraic_div(n);
+            out[j] = ot[j].algebraic_mul(c[j]).algebraic_div(n[j]);
         }
 
         // Propagate persistent state
@@ -295,6 +297,11 @@ impl SLSTMLayer {
         let di = &mut self.pend_di[slot * h..(slot + 1) * h];
         let df = &mut self.pend_df[slot * h..(slot + 1) * h];
         let dob = &mut self.pend_do[slot * h..(slot + 1) * h];
+
+        // d(log σ(f̃))/df̃ = 1 − σ(f̃), completed into dL/df̃ below.
+        for (d, &pre) in df.iter_mut().zip(&cache.ft_pre) {
+            *d = 1.0 - pre.sigmoid_fast();
+        }
 
         for j in 0..h {
             let d = delta[j].algebraic_add(self.dh_bptt[j]);
@@ -324,10 +331,9 @@ impl SLSTMLayer {
             // i' = exp(ĩ − m)   →   dĩ = di' · i'     (m treated as constant — see header)
             di[j] = di_prime.algebraic_mul(cache.i_prime[j]);
 
-            let sigm_f = cache.ft_pre[j].sigmoid();
             df[j] = df_prime
                 .algebraic_mul(cache.f_prime[j])
-                .algebraic_mul(1.0 - sigm_f);
+                .algebraic_mul(df[j]);
 
             // BPTT channels for t-1
             self.dc_bptt[j] = dc.algebraic_mul(cache.f_prime[j]);
@@ -535,3 +541,7 @@ impl NnLayer for SLSTMLayer {
     }
 
 }
+
+#[cfg(test)]
+#[path = "../../tests/sequential/layers/slstm.rs"]
+mod tests;
