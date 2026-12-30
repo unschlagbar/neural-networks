@@ -240,10 +240,19 @@ impl Hierarchical {
     }
 
     /// Declare that no backward will follow the backbone's forwards (evaluation), so
-    /// a chunked sweep keeps no frames beyond the chunk being run.
+    /// a chunked sweep keeps no frames beyond the chunk being run. A resident
+    /// backbone's blocks then share one frame, since each is done with it when its
+    /// forward ends; turning it off gives each block its own again.
     pub fn set_forward_only(&mut self, on: bool) {
+        let resident = self.offload.is_none();
+        let shared = crate::gpu::SharedFrames::default();
         for blk in self.bb_blocks.iter_mut() {
             blk.set_forward_only(on);
+            if resident && on {
+                blk.share_frames(shared.clone());
+            } else if resident {
+                blk.set_offload(None);
+            }
         }
     }
 
