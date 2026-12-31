@@ -11,6 +11,7 @@ pub mod silu_dense;
 pub mod slstm;
 pub mod soft_cap;
 pub mod softmax;
+pub mod swiglu;
 
 /// How many backward steps of (xh, gate-delta) outer products are buffered
 /// before being folded into the grad matrices. Amortizes the grad-matrix

@@ -10,7 +10,7 @@ use super::layer::NnLayer;
 use super::layers::{
     causal_conv1d::CausalConv1dLayer, dropout::DropoutLayer, embedding::EmbeddingLayer,
     linear::LinearLayer, linear_nb::LinearNBLayer, lstm::LSTMLayer, rms_norm::RMSNorm,
-    silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer,
+    silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer, swiglu::SwiGluLayer,
 };
 use crate::data::bytes::{Malformed, ReadLe, WriteLe};
 
@@ -199,6 +199,12 @@ impl Sequential {
                 ))
             }
             17 => Box::new(SoftCapLayer::new(input, r.read_f32()?)),
+            18 => Box::new(SwiGluLayer::from_loaded(
+                input,
+                output,
+                r.read_matrix()?,
+                r.read_f32_vec()?,
+            )),
             o => return Err(format!("unknown layer tag {o}").malformed()),
         };
         Ok(Some(layer))

@@ -10,6 +10,7 @@ fn container_roundtrips() {
         .embedding(16)
         .rms_norm()
         .silu_dense(12)
+        .swiglu(9)
         .slstm(10)
         .lstm(6)
         .causal_conv1d(3)

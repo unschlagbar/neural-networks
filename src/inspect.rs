@@ -10,7 +10,7 @@ use crate::{
         layers::{
             causal_conv1d::CausalConv1dLayer, dropout::DropoutLayer, embedding::EmbeddingLayer,
             linear::LinearLayer, linear_nb::LinearNBLayer, lstm::LSTMLayer, rms_norm::RMSNorm,
-            silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer,
+            silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer, swiglu::SwiGluLayer,
         },
     },
 };
@@ -155,6 +155,8 @@ impl dyn NnLayer {
             ("LinearNoBias", String::new())
         } else if any.is::<SiluDenseLayer>() {
             ("SiluDense", String::new())
+        } else if any.is::<SwiGluLayer>() {
+            ("SwiGLU", String::new())
         } else if any.is::<LSTMLayer>() {
             ("LSTM", String::new())
         } else if any.is::<SLSTMLayer>() {

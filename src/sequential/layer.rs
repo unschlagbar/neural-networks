@@ -6,7 +6,7 @@ use super::Sequential;
 use super::layers::{
     causal_conv1d::CausalConv1dLayer, dropout::DropoutLayer, embedding::EmbeddingLayer,
     linear::LinearLayer, linear_nb::LinearNBLayer, lstm::LSTMLayer, rms_norm::RMSNorm,
-    silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer,
+    silu_dense::SiluDenseLayer, slstm::SLSTMLayer, soft_cap::SoftCapLayer, swiglu::SwiGluLayer,
 };
 
 /// Type-erased per-timestep forward cache.
@@ -100,6 +100,13 @@ impl SequentialBuilder {
 
     pub fn silu_dense(mut self, hidden: usize) -> Self {
         let layer = SiluDenseLayer::new(self.output_size, hidden);
+        self.layer(Box::new(layer), hidden);
+        self
+    }
+
+    /// `silu(gate) ⊙ value`, `hidden` wide.
+    pub fn swiglu(mut self, hidden: usize) -> Self {
+        let layer = SwiGluLayer::new(self.output_size, hidden);
         self.layer(Box::new(layer), hidden);
         self
     }
