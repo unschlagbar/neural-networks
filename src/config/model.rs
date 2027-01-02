@@ -30,8 +30,7 @@ pub const KRON_BACKBONE: bool = true;
 /// cut from one packed stream, so every window but a chunk's first continues the one
 /// before it and the whole chunk is autoregressed as a single sequence, with the
 /// state zeroed only where a document begins. The state crosses a window border, the
-/// gradient does not — truncated BPTT, exactly what already happens at a
-/// `BACKBONE_CHUNK` border inside a window.
+/// gradient does not.
 pub const CARRY_WINDOW_STATE: bool = true;
 
 /// Backbone sweep chunk length in words (`0` = one whole-sequence sweep), which
